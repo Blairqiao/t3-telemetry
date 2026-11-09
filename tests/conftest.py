@@ -12,3 +12,11 @@ def isolated_home(tmp_path_factory, monkeypatch):
     for name in _PATH_VARS:
         monkeypatch.delenv(name, raising=False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    def reject(*args, **kwargs):
+        raise AssertionError("network access in tests")
+
+    monkeypatch.setattr("urllib.request.urlopen", reject)
