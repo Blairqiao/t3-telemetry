@@ -6,14 +6,16 @@ import hashlib
 import json
 import os
 import time
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from t3_telemetry.limits import Observation
+from t3_telemetry.limits import Observation, read_settings_instances
 
 QUOTA_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
 HttpPost = Callable[[str, bytes, dict[str, str]], tuple[int, bytes]]
@@ -108,3 +110,66 @@ class AgyQuotaClient:
 
 def offline_mode(flag: bool) -> bool:
     return flag or os.environ.get("T3_TELEMETRY_OFFLINE", "").lower() in {"1", "true", "yes"}
+
+
+@dataclass(frozen=True)
+class AgyResult:
+    observation: Observation | None
+    error: str | None
+
+
+class AgyQuotaPoller:
+    def __init__(self, t3_dir: Path, client: AgyQuotaClient | None = None, interval: float = 60.0):
+        self.t3_dir = Path(t3_dir)
+        self.client = client if client is not None else AgyQuotaClient(self.t3_dir)
+        self.interval = interval
+        self._lock = threading.Lock()
+        self._results: dict[str, AgyResult] = {}
+        self._version = 0
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def instances(self) -> list[str]:
+        return [instance for instance, cfg in read_settings_instances(self.t3_dir).items()
+                if cfg.get("driver") == "antigravity" and cfg.get("enabled") is not False]
+
+    def poll_once(self) -> None:
+        for instance in self.instances():
+            try:
+                result = self.client.fetch(instance, datetime.now(timezone.utc))
+            except Exception:
+                result = "quota fetch failed"
+            with self._lock:
+                previous = self._results.get(instance)
+                if isinstance(result, Observation):
+                    self._results[instance] = AgyResult(result, None)
+                else:
+                    self._results[instance] = AgyResult(previous.observation if previous else None, result)
+        with self._lock:
+            self._version += 1
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        def run() -> None:
+            while not self._stop.is_set():
+                self.poll_once()
+                if self._stop.wait(self.interval):
+                    break
+        self._thread = threading.Thread(target=run, name="agy-quota", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+    def result(self, instance_id: str) -> AgyResult | None:
+        with self._lock:
+            return self._results.get(instance_id)

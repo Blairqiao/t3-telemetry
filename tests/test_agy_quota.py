@@ -96,3 +96,50 @@ def test_offline_mode(monkeypatch):
         assert offline_mode(False)
     monkeypatch.setenv("T3_TELEMETRY_OFFLINE", "0")
     assert not offline_mode(False)
+
+
+def test_poller_results_and_failures(tmp_path):
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    (tmp_path / "settings.json").write_text(json.dumps({"providerInstances": {
+        "enabled": {"driver": "antigravity"},
+        "disabled": {"driver": "antigravity", "enabled": False},
+        "other": {"driver": "codex"},
+    }}))
+    observation = Observation(.4, NOW, NOW)
+    class Client:
+        value = observation
+        calls = []
+        def fetch(self, instance, now):
+            self.calls.append(instance)
+            if isinstance(self.value, Exception):
+                raise self.value
+            return self.value
+    client = Client()
+    poller = AgyQuotaPoller(tmp_path, client=client)
+    assert poller.instances() == ["enabled"]
+    assert poller.result("enabled") is None
+    poller.poll_once()
+    assert poller.version == 1 and poller.result("enabled").observation == observation
+    assert poller.result("enabled").error is None
+    client.value = "network unavailable"
+    poller.poll_once()
+    assert poller.version == 2 and poller.result("enabled").observation == observation
+    assert poller.result("enabled").error == "network unavailable"
+    client.value = RuntimeError("sensitive")
+    poller.poll_once()
+    assert poller.result("enabled").error == "quota fetch failed"
+    assert client.calls == ["enabled"] * 3
+
+
+def test_poller_start_stop(tmp_path):
+    import time
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    poller = AgyQuotaPoller(tmp_path, interval=.01)
+    poller.stop()  # Safe before start.
+    start = time.monotonic()
+    poller.start()
+    poller.stop()
+    assert time.monotonic() - start < 1
+    assert not poller._thread.is_alive()
