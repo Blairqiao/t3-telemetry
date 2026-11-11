@@ -18,7 +18,7 @@ from rich.text import Text
 from t3_telemetry.activity import DETAIL_FIELD_LABELS, TOOL_VERBS, ActivityEntry, build_activity_entries, describe_tool, neutralize
 from t3_telemetry.insights import Kpi, _usd as format_usd, headline, kind_values, kpis, share_label
 from t3_telemetry.limits import FETCHING_NOTE, WINDOW, LimitRow
-from t3_telemetry.models import ModelStep, ThreadTelemetryNode, ToolCallDetail, TurnItem
+from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary, ToolCallDetail, TurnItem
 from t3_telemetry.prices import KINDS, CostBreakdown
 from t3_telemetry.providers import family_label, provider_key
 from t3_telemetry.tui import window_start
@@ -1296,6 +1296,80 @@ def build_activity_table(
 
     if interactive and not entries:
         table.add_row("No recorded activity for this agent.", *([""] * (len(table.columns) - 1)))
+    return table
+
+
+def build_subagents_table(
+    children: Sequence[ThreadTelemetryNode] | list,
+    selected_id: str | None = None,
+    focused: bool = False,
+    width: int = 80,
+    measure: str = "tokens",
+    show_header: bool = True,
+) -> Table:
+    """Dedicated interactive table for child subagents."""
+    table = Table(
+        box=None,
+        expand=True,
+        padding=(0, 1),
+        show_header=show_header,
+        pad_edge=False,
+        show_edge=False,
+        header_style="dim",
+    )
+    tokens_col = "Cost" if measure == "usd" else "Tokens"
+    show_thinking_response = width >= 76
+
+    table.add_column("", ratio=2, no_wrap=True, overflow="ellipsis")
+    table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
+    table.add_column("Steps", justify="right", no_wrap=True)
+    if show_thinking_response:
+        table.add_column("Thinking", justify="right", no_wrap=True)
+        table.add_column("Response", justify="right", no_wrap=True)
+    table.add_column(tokens_col, justify="right", no_wrap=True)
+    table.add_column("Time", justify="right", no_wrap=True)
+
+    for child in children:
+        is_sel = child.thread_id == selected_id
+        highlighted = is_sel and focused
+        title = Text()
+        title.append("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
+        title.append(child.title or child.thread_id, style="" if highlighted else (get_status_style(child.status) or "bold"))
+
+        m = child.rollup_metrics or TokenMetricsSummary()
+        step_count = str(getattr(m, "step_count", 0))
+
+        th = getattr(m, "thinking_tokens", 0) or 0
+        if th > 0:
+            thinking_cell = magnitude_text(format_tokens(th))
+        else:
+            thinking_cell = Text("-", style="dim")
+
+        resp = getattr(m, "response_tokens", 0) or 0
+        response_cell = magnitude_text(format_tokens(resp))
+
+        if measure == "usd":
+            cost = node_cost(child)
+            if cost.total <= 0 and cost.unpriced_tokens:
+                cost_str = "unpriced"
+            else:
+                cost_str = format_usd(cost.total)
+        else:
+            cost_str = format_tokens(getattr(m, "total_tokens", 0))
+        cost_cell = magnitude_text(cost_str)
+
+        duration_cell = format_duration(getattr(m, "duration_seconds", 0.0))
+
+        row_cells = [
+            title,
+            child.model or "unknown",
+            step_count,
+        ]
+        if show_thinking_response:
+            row_cells.extend([thinking_cell, response_cell])
+        row_cells.extend([cost_cell, duration_cell])
+
+        table.add_row(*row_cells, style=SELECTED_ROW_STYLE if highlighted else "")
     return table
 
 
