@@ -25,12 +25,13 @@ class ScreenState:
     detail_scroll: int = 0
     max_detail_scroll: int = 0
     detail_prompt_expanded: bool = False
-    # "What it did" list inside the detail: W/S moves the highlighted item while
-    # focus is "actions"; Tab switches to "page", where W/S scrolls the page.
+    # Deprecated dual-focus state: unified vertical scrolling navigates the entire page.
     detail_focus: str = "actions"
     detail_item: int = 0
     detail_item_scroll: int = 0
     detail_item_count: int = 0
+    action_positions: list[int] = field(default_factory=list)
+    view_height: int = 0
     # Full-text page for the highlighted action (E/Enter opens, Esc closes).
     action_open: bool = False
     action_scroll: int = 0
@@ -45,6 +46,8 @@ class ScreenState:
         self.detail_item = 0
         self.detail_item_scroll = 0
         self.detail_item_count = 0
+        self.action_positions = []
+        self.view_height = 0
         self.close_action()
 
     def close_action(self) -> None:
@@ -187,10 +190,14 @@ class NavigationState:
             if screen.detail_activity_id and screen.action_open:
                 screen.action_scroll = max(0, min(screen.max_action_scroll, screen.action_scroll + delta))
             elif screen.detail_activity_id:
-                if screen.detail_focus == "actions" and screen.detail_item_count > 0:
-                    screen.detail_item = max(0, min(screen.detail_item_count - 1, screen.detail_item + delta))
-                else:
-                    screen.detail_scroll = max(0, min(screen.max_detail_scroll, screen.detail_scroll + delta))
+                screen.detail_scroll = max(0, min(screen.max_detail_scroll, screen.detail_scroll + delta))
+                if screen.action_positions:
+                    vh = screen.view_height if screen.view_height > 0 else 18
+                    center = screen.detail_scroll + vh / 2
+                    screen.detail_item = min(
+                        range(len(screen.action_positions)),
+                        key=lambda i: (abs(screen.action_positions[i] - center), i),
+                    )
             elif screen.focus == "activity":
                 if screen.activity_ids:
                     ids = screen.activity_ids
@@ -222,8 +229,8 @@ class NavigationState:
         if self.stack:
             screen = self.stack[-1]
             if screen.detail_activity_id:
-                if screen.detail_item_count > 0 and not screen.action_open:
-                    screen.detail_focus = "page" if screen.detail_focus == "actions" else "actions"
+                if not screen.action_open:
+                    self.toggle_prompt()
                 return
             if screen.child_ids:
                 if screen.focus == "overview":
@@ -263,7 +270,7 @@ class NavigationState:
                 target = screen.activity_targets.get(screen.detail_activity_id)
                 if target and target in screen.child_ids:
                     self.stack.append(ScreenState(node_id=target))
-                elif not screen.action_open and screen.detail_focus == "actions" and screen.detail_item_count > 0:
+                elif not screen.action_open and screen.detail_item_count > 0:
                     screen.action_open = True
                     screen.action_scroll = 0
                 return
