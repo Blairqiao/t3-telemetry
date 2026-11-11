@@ -1360,7 +1360,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert len(lines_act) == 24
     out_act = chr(10).join(lines_act)
     assert "Activity" in out_act
-    assert "Subagents" not in out_act
+    assert "Subagents (1)" in out_act
     assert "Worker Subagent" not in out_act
     # Default selection is the most recent entry
     assert any("tool_5" in line or "Model step #5" in line for line in lines_act)
@@ -1388,6 +1388,8 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert "Activity" in out_sub
 
     # 4. 120x40 geometry: both subagents and activity tables fully visible
+    nav.tab()
+    assert nav.current_screen.focus == "overview"
     layout_120 = _browser_frame([parent], node=parent, nav=nav, height=40, width=120)
     buf_120 = io.StringIO()
     Console(file=buf_120, width=120, height=40, force_terminal=True, color_system=None).print(layout_120)
@@ -2241,3 +2243,126 @@ def test_usage_graph_axis_labels_are_evenly_spaced_and_legend_has_no_glyph():
         gaps = {b - a for a, b in zip(starts, starts[1:])}
         assert len(gaps) == 1, (width, axis)  # one stride: no 9 10 · 12 · 14 jumps
         assert axis[starts[0]] == "1"
+
+
+def test_dedicated_subagents_table_and_tab_body():
+    from t3_telemetry.ui import build_subagents_table
+    from t3_telemetry.cli import _subagents_tab_body, _tab_strip
+
+    # 1. build_subagents_table column structure and rendering (wide >= 76)
+    c1 = ThreadTelemetryNode(
+        thread_id="c1",
+        title="Subagent One",
+        driver="antigravity",
+        provider_instance_id="p1",
+        model="gemini-3.8-flash",
+        status="running",
+        rollup_metrics=TokenMetricsSummary(
+            step_count=5,
+            thinking_tokens=1500,
+            response_tokens=600,
+            input_tokens=2000,
+            output_tokens=2100,
+            duration_seconds=12.5,
+        ),
+    )
+    c2 = ThreadTelemetryNode(
+        thread_id="c2",
+        title="Subagent Two No Think",
+        driver="codex",
+        provider_instance_id="p1",
+        model="gpt-5-codex",
+        status="completed",
+        rollup_metrics=TokenMetricsSummary(
+            step_count=2,
+            thinking_tokens=0,
+            response_tokens=400,
+            input_tokens=800,
+            output_tokens=400,
+            duration_seconds=3.2,
+        ),
+    )
+    table_tokens = build_subagents_table([c1, c2], selected_id="c1", focused=True, width=100, measure="tokens")
+    col_names = [col.header for col in table_tokens.columns]
+    assert col_names == ["", "Model", "Steps", "Thinking", "Response", "Tokens", "Time"]
+
+    console = Console(width=100, record=True)
+    console.print(table_tokens)
+    text_tokens = console.export_text()
+    assert "▶ Subagent One" in text_tokens
+    assert "gemini-3.8-flash" in text_tokens
+    assert "1.5k" in text_tokens  # Thinking tokens for c1
+    assert "600" in text_tokens   # Response tokens for c1
+    assert "-" in text_tokens     # Thinking tokens for c2 (dim -)
+    assert "400" in text_tokens   # Response tokens for c2
+
+    # Verify USD measure switches header to Cost
+    table_usd = build_subagents_table([c1, c2], selected_id="c2", focused=False, width=100, measure="usd")
+    col_names_usd = [col.header for col in table_usd.columns]
+    assert col_names_usd == ["", "Model", "Steps", "Thinking", "Response", "Cost", "Time"]
+
+    # Verify narrow width (< 76) drops Thinking and Response columns
+    table_narrow = build_subagents_table([c1, c2], selected_id="c1", focused=True, width=70, measure="tokens")
+    col_names_narrow = [col.header for col in table_narrow.columns]
+    assert col_names_narrow == ["", "Model", "Steps", "Tokens", "Time"]
+
+    # 2. _tab_strip 3-tab rendering
+    s_ov = ScreenState("th", focus="overview")
+    s_act = ScreenState("th", focus="activity")
+    s_sub = ScreenState("th", focus="subagents")
+
+    t_ov = _tab_strip(s_ov, 10, 80, subagent_count=2)
+    assert "▌ Overview" in t_ov.plain
+    assert "Activity (10)" in t_ov.plain
+    assert "Subagents (2)" in t_ov.plain
+
+    t_act = _tab_strip(s_act, 10, 80, subagent_count=2)
+    assert "▌ Activity (10)" in t_act.plain
+    assert "Overview" in t_act.plain
+    assert "Subagents (2)" in t_act.plain
+
+    t_sub = _tab_strip(s_sub, 10, 80, subagent_count=2)
+    assert "▌ Subagents (2)" in t_sub.plain
+    assert "Overview" in t_sub.plain
+    assert "Activity (10)" in t_sub.plain
+
+    # When subagent_count == 0, returns 2 tabs
+    t_zero = _tab_strip(s_sub, 10, 80, subagent_count=0)
+    assert "Subagents" not in t_zero.plain
+
+    # 3. _subagents_tab_body rendering
+    parent = ThreadTelemetryNode(
+        thread_id="p-sub-test",
+        title="Parent Thread",
+        driver="antigravity",
+        provider_instance_id="p1",
+        model="gemini-3.8-flash",
+        status="running",
+        subagents=[c1, c2],
+    )
+    nav = NavigationState()
+    nav.reconcile(["p-sub-test"])
+    nav.enter()
+    nav.current_screen.focus = "subagents"
+    nav.current_screen.child_ids = ["c1", "c2"]
+    nav.current_screen.selected_child_id = "c1"
+
+    body = _subagents_tab_body(parent, nav, nav.current_screen, inner_height=20, inner_width=100)
+    c_sub = Console(width=100, record=True)
+    for item in body:
+        c_sub.print(item)
+    out_sub = c_sub.export_text()
+    assert "Subagents · 1–2 of 2" in out_sub
+    assert "Subagent One" in out_sub
+    assert "Subagent Two No Think" in out_sub
+    assert "Thinking" in out_sub
+    assert "Response" in out_sub
+
+    # 4. _browser_frame routing to _subagents_tab_body when focus == 'subagents'
+    frame = _browser_frame([parent], node=parent, nav=nav, height=24, width=100)
+    c_frame = Console(width=100, record=True)
+    c_frame.print(frame)
+    frame_text = c_frame.export_text()
+    assert "Subagents · 1–2 of 2" in frame_text
+    assert "Subagent One" in frame_text
+

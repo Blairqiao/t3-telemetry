@@ -62,6 +62,7 @@ from t3_telemetry.ui import (
     activity_range_label,
     build_activity_detail_lines,
     build_activity_table,
+    build_subagents_table,
     build_dashboard_renderable,
     context_graph_lines,
     context_graph_min_height,
@@ -736,17 +737,38 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
     return table
 
 
-def _tab_strip(screen: ScreenState, activity_count: int, width: int) -> Text:
-    """Two-tab strip for an agent screen: Overview and Activity (N)."""
+def _tab_strip(screen: ScreenState, activity_count: int, width: int, subagent_count: int = 0) -> Text:
+    """Tab strip for an agent screen: Overview, Activity (N), and optionally Subagents (N)."""
     strip = Text()
+    if subagent_count <= 0:
+        if screen.focus == "activity":
+            strip.append(" Overview", style="dim")
+            strip.append("  ")
+            strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
+        else:
+            strip.append("▌ Overview", style="bold cyan")
+            strip.append("   ")
+            strip.append(f"Activity ({activity_count}) ", style="dim")
+        return _fit(strip, width)
+
     if screen.focus == "activity":
         strip.append(" Overview", style="dim")
         strip.append("  ")
         strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
+        strip.append("  ")
+        strip.append(f"Subagents ({subagent_count}) ", style="dim")
+    elif screen.focus == "subagents":
+        strip.append(" Overview", style="dim")
+        strip.append("   ")
+        strip.append(f"Activity ({activity_count})", style="dim")
+        strip.append("  ")
+        strip.append(f"▌ Subagents ({subagent_count}) ", style="bold cyan")
     else:
         strip.append("▌ Overview", style="bold cyan")
         strip.append("   ")
-        strip.append(f"Activity ({activity_count}) ", style="dim")
+        strip.append(f"Activity ({activity_count})", style="dim")
+        strip.append("   ")
+        strip.append(f"Subagents ({subagent_count}) ", style="dim")
     return _fit(strip, width)
 
 
@@ -760,7 +782,7 @@ def _activity_tab_body(
 ) -> list:
     """Full-height activity tab for an agent screen."""
     identity = _identity_line(node, inner_width, nav.measure)
-    tab_strip = _tab_strip(screen, len(entries), inner_width)
+    tab_strip = _tab_strip(screen, len(entries), inner_width, subagent_count=len(node.subagents))
     lines = max(0, inner_height - 3)
 
     entry_ids = [e.entry_id for e in entries]
@@ -807,6 +829,63 @@ def _activity_tab_body(
         identity,
         tab_strip,
         section_rule("Activity", inner_width, note=note, focused=True),
+        Viewport(table, height=lines, width=inner_width),
+    ]
+
+
+def _subagents_tab_body(
+    node: ThreadTelemetryNode,
+    nav: NavigationState,
+    screen: ScreenState,
+    inner_height: int,
+    inner_width: int,
+    entries: list | None = None,
+) -> list:
+    """Full-height subagents tab for an agent screen."""
+    identity = _identity_line(node, inner_width, nav.measure)
+    children = list(node.subagents)
+    act_count = len(entries) if entries is not None else len(build_activity_entries(node, 20))
+    tab_strip = _tab_strip(screen, act_count, inner_width, subagent_count=len(children))
+    lines = max(0, inner_height - 3)
+
+    child_ids = [c.thread_id for c in children]
+    sub_total = len(children)
+    child_sel = child_ids.index(screen.selected_child_id) if screen.selected_child_id in child_ids else 0
+
+    if not children:
+        note = "0 of 0"
+        table = build_subagents_table(
+            [],
+            selected_id=None,
+            focused=True,
+            width=inner_width,
+            measure=nav.measure,
+            show_header=True,
+        )
+        return [
+            identity,
+            tab_strip,
+            section_rule("Subagents", inner_width, note=note, focused=True),
+            Viewport(table, height=lines, width=inner_width),
+        ]
+
+    header_lines, rows = table_geometry(lines)
+    start = window_start(sub_total, child_sel, screen.child_scroll, rows)
+    screen.child_scroll = start
+    window = children[start : start + rows]
+    note = activity_range_label(start, len(window), sub_total)
+    table = build_subagents_table(
+        window,
+        selected_id=screen.selected_child_id,
+        focused=True,
+        width=inner_width,
+        measure=nav.measure,
+        show_header=header_lines > 0,
+    )
+    return [
+        identity,
+        tab_strip,
+        section_rule("Subagents", inner_width, note=note, focused=True),
         Viewport(table, height=lines, width=inner_width),
     ]
 
@@ -892,7 +971,7 @@ def _overview_body(
     block = [] if syncing else breakdown_lines(stats, nav.measure, inner_width, scope="this chat's",
                                                 headline_on=alloc["headline"],
                                                 legend="compact" if alloc["legend"] else "none")
-    body: list = [identity, _tab_strip(screen, len(entries), inner_width),
+    body: list = [identity, _tab_strip(screen, len(entries), inner_width, subagent_count=len(children)),
                   section_rule("Usage", inner_width), *scope_lines, *block,
                   section_rule("Context", inner_width),
                   render_context_graph(node, width=inner_width, as_panel=False, height=alloc["graph"], min_plot_rows=3),
@@ -1244,6 +1323,8 @@ def _browser_frame(
             body = _activity_detail_body(node, screen, detail_entry, inner_height, inner_width, nav.measure)
         elif screen.focus == "activity":
             body = _activity_tab_body(node, nav, screen, entries, inner_height, inner_width)
+        elif screen.focus == "subagents":
+            body = _subagents_tab_body(node, nav, screen, inner_height, inner_width, entries=entries)
         else:
             body = _overview_body(node, nav, screen, entries, inner_height, inner_width, width)
         title = Text(_breadcrumb(nav, max(10, width - 8)), style="bold cyan")
