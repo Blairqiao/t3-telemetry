@@ -27,7 +27,7 @@ from t3_telemetry.aggregator import (
     snapshot_thread_status,
 )
 from datetime import datetime, timezone, timedelta
-from t3_telemetry.usage import PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, node_cost, read_store_usage_report, stats_for_node
+from t3_telemetry.usage import filter_period_stats, PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, node_cost, read_store_usage_report, stats_for_node
 from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader
@@ -40,6 +40,7 @@ from t3_telemetry.models import AppThreadRecord, ContextSample, ThreadTelemetryN
 from t3_telemetry import paths
 from t3_telemetry.prices import PRICES_CHECKED
 from t3_telemetry.tui import (
+    HOME_PROVIDERS, home_roots,
     NavigationState,
     ScreenState,
     TelemetryBrowser,
@@ -338,7 +339,7 @@ def run_live_loop(
             nav.list_scroll,
             nav.notice,
             nav.home_focus, nav.selected_period, nav.period, nav.selected_top_id, nav.top_scroll,
-            nav.chats_tab,
+            nav.chats_tab, nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded,
         )
         return (
@@ -394,7 +395,7 @@ def run_live_loop(
                         roots.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
                         cached_roots = roots
 
-                        browser.navigation.reconcile([t.thread_id for t in roots])
+                        browser.navigation.reconcile_roots(roots)
 
                         if args.thread_query and not query_resolved:
                             chosen_id = resolve_thread_id_in_snapshot(snapshot, args.thread_query)
@@ -651,9 +652,9 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
     else:
         chats = "M T3 chats" if nav.chats_tab == "external" else "M other chats"
         if nav.chats_tab == "external" and nav.home_focus == "threads":
-            keys = f"Tab section  {chats}  {money}  q quit"  # the summary has nothing to move to or open
+            keys = f"1-4 provider  Tab section  {chats}  {money}  q quit"  # the summary has nothing to move to or open
         else:
-            keys = f"Tab section  W/S move  E/Enter open  {chats}  {money}  q quit"
+            keys = f"1-4 provider  Tab section  W/S move  E/Enter open  {chats}  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -1175,18 +1176,29 @@ def _root_list_body(roots: list[AppThreadRecord], nav: NavigationState, inner_he
 
 
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
+    nav.reconcile_roots(roots)
+    roots = home_roots(roots, nav.home_provider)
+    if limits is not None and nav.home_provider != "all":
+        limits = [row for row in limits if row.provider.lower() == nav.home_provider]
     # The limits section only shows while the thread list keeps a few rows.
     limit_rows = limit_lines(limits, now, inner_width) if limits is not None else []
     if limit_rows and inner_height - (len(limit_rows) + 1) < 12:
         limit_rows = []
-    result = []
+    strip = Text()
+    for i, provider in enumerate(HOME_PROVIDERS, 1):
+        if i > 1:
+            strip.append(" · ", style="dim")
+        strip.append(f"{i}: {provider.capitalize()}", style="bold cyan" if provider == nav.home_provider else "dim")
+    result = [_fit(strip, inner_width)]
     if limit_rows:
         result.append(section_rule("Limits", inner_width, note="5h · week"))
         result.extend(limit_rows)
     result.append(section_rule("Usage", inner_width, note="est. $" if nav.measure == "usd" else "tokens", focused=nav.home_focus == "usage"))
     for key in ("today", "week", "month"):
         selected = key == nav.selected_period
-        total = format_measure(usage.periods[key].total_value(nav.measure), nav.measure) if usage else "…"
+        stats = filter_period_stats(usage.periods[key].stats, nav.home_provider) if usage else None
+        total = (format_measure(stats.cost.total if nav.measure == "usd" else stats.tokens.total, nav.measure)
+                 if stats is not None else "…")
         line = Text()
         line.append("▶ " if selected else "  ", style="bold cyan" if nav.home_focus == "usage" else "dim")
         line.append(PERIOD_LABELS[key].ljust(11))
@@ -1201,7 +1213,9 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
         if selected and nav.home_focus == "usage":
             line.stylize(SELECTED_ROW_STYLE)
         result.append(_fit(line, inner_width))
-    result.append(_chats_body(roots, nav, max(1, inner_height - len(result)), inner_width, snapshot, usage, syncing))
+        if stats is not None and stats.thinking_tokens:
+            result.append(_fit(Text(f"    Thinking {format_tokens(stats.thinking_tokens)}", style="dim"), inner_width))
+    result.append(_chats_body(roots, nav, max(3, inner_height - len(result)), inner_width, snapshot, usage, syncing))
     return result
 
 
