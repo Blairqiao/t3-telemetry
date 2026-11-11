@@ -887,7 +887,7 @@ def _graph_parts(node: ThreadTelemetryNode, width: int, plot_rows: int) -> dict[
         prov_label = "Unknown"
 
     def _limit_parts(with_drop: bool = True) -> list[tuple[str, str]]:
-        parts = [("Limit: ", "")]
+        parts = [("Limit: ", "dim")]
         if limit_val is not None and limit_val > 0:
             parts.append((format_tokens(limit_val), "bold"))
         else:
@@ -898,19 +898,20 @@ def _graph_parts(node: ThreadTelemetryNode, width: int, plot_rows: int) -> dict[
 
     head = [
         (prov_label, prov_style),
-        ("  ·  Current: ", ""),
+        ("  ·  ", "dim"),
+        ("Current: ", "dim"),
         (format_tokens(current_val), "bold"),
     ]
-    peak = [("Peak: ", ""), (format_tokens(peak_val), "bold")]
-    head += [("  ·  ", "")] + peak
+    peak = [("Peak: ", "dim"), (format_tokens(peak_val), "bold")]
+    head += [("  ·  ", "dim")] + peak
     def _header(with_drop: bool) -> list[Text]:
         limit = _limit_parts(with_drop)
         if width >= 75:
-            return [Text.assemble(*head, ("  ·  ", ""), *limit)]
+            return [Text.assemble(*head, ("  ·  ", "dim"), *limit)]
         first = Text.assemble(*head)
         if first.cell_len <= width:
             return [first, Text.assemble(*limit)]
-        return [Text.assemble(*head[:3]), Text.assemble(*peak, ("  ·  ", ""), *limit)]
+        return [Text.assemble(*head[:4]), Text.assemble(*peak, ("  ·  ", "dim"), *limit)]
 
     header = _header(with_drop=True)
 
@@ -1398,11 +1399,23 @@ def section_rule(title: str, width: int, *, note: str = "", focused: bool = Fals
     A focused section (the one W/S acts on) starts with ``▌`` and is drawn in
     bold cyan; every other rule is dim. The rule always fills ``width``.
     """
-    label = f" {title}" + (f" · {note}" if note else "") + " "
-    style = "bold cyan" if focused else "dim"
-    rule = Text("▌" if focused else "─", style=style)
-    rule.append(label, style=style)
-    rule.append("─" * max(3, width - 1 - len(label)), style=style)
+    rule = Text()
+    if focused:
+        rule.append("▌", style="bold cyan")
+        rule.append(f" {title}", style="bold cyan")
+        if note:
+            rule.append(f" · {note}", style="cyan")
+        rule.append(" ")
+        dashes = max(3, width - rule.cell_len)
+        rule.append("─" * dashes, style="dim cyan")
+    else:
+        rule.append("─", style="dim")
+        rule.append(f" {title}", style="bold")
+        if note:
+            rule.append(f" · {note}", style="dim")
+        rule.append(" ")
+        dashes = max(3, width - rule.cell_len)
+        rule.append("─" * dashes, style="dim")
     rule.no_wrap = True
     rule.truncate(max(1, width), overflow="ellipsis")
     return rule
@@ -1984,7 +1997,10 @@ def _launch_detail_lines(entry: ActivityEntry, node: ThreadTelemetryNode | None,
     field("Tokens", "not applicable (launch marker)")
     lines.append(Text(""))
     if entry.child_thread_id:
-        lines.append(Text("Enter: Open subagent (full overview)", style="bold green"))
+        hint = Text()
+        hint.append("Enter: ", style="bold cyan")
+        hint.append("Open subagent (full overview)", style="bold")
+        lines.append(hint)
     else:
         lines.append(Text("Child telemetry not found; this launch can be inspected but not opened.", style="dim"))
     return lines
@@ -2034,7 +2050,7 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
         lines: list[Text] = []
         for i, (label, th, amt, tm) in enumerate([header, *rows]):
             line = Text()
-            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold cyan")
+            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold")
             line.append("  ")
             if i == 0:
                 line.append(th.rjust(th_w), style="dim")
@@ -2074,7 +2090,7 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
         lines: list[Text] = []
         for i, (label, amt, tm) in enumerate([header, *rows]):
             line = Text()
-            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold cyan")
+            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold")
             line.append("  ")
             if i == 0:
                 line.append(amt.rjust(amt_w), style="dim")
@@ -2281,7 +2297,7 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> tuple[str, str]:
     if state == "current":
         reset = row.resets_at.astimezone(now.tzinfo)
         left = format_countdown((row.resets_at - now).total_seconds())
-        return (f"  resets {reset:%H:%M} · in {left}", f"  resets in {left}", f"  {left}")[variant], ""
+        return (f"  resets {reset:%H:%M} · in {left}", f"  resets in {left}", f"  {left}")[variant], "dim"
     if state in ("reset", "no_data"):
         return ("  reset time unknown", "  unknown", "  unknown")[variant], "dim"
     return "", ""
@@ -2298,17 +2314,17 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
         tail.append(f"{tag}--%", style="dim")
         return tail
     used = row.weekly_used
-    tail.append(tag)
-    tail.append(f"{round(used * 100):>3d}%", style="bold")
+    tail.append(tag, style="dim")
+    tail.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
     tail.append_text(_session_pace(row, now, weekly=True))
     left = format_countdown((row.weekly_resets_at - now).total_seconds())
     if variant < 2:
         tail.append(" ")
         tail.append_text(limit_bar(used, 6))
         reset = row.weekly_resets_at.astimezone(now.tzinfo)
-        tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}")
+        tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}", style="dim")
     elif variant == 2:
-        tail.append(f" {left}")
+        tail.append(f" {left}", style="dim")
     return tail
 
 
@@ -2321,11 +2337,12 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
     label_w = min(20, max(len(r.label) for r in rows)) + 2
 
     def head(row: Any) -> Text:
-        line = Text(row.label[: label_w - 2].ljust(label_w))
+        line = Text(row.label[: label_w - 2].ljust(label_w), style="bold")
         state = row.state(now)
         if state == "current":
-            line.append(f"{round(row.used * 100):>3d}% ", style="bold")
-            line.append_text(limit_bar(row.used))
+            used = row.used if row.used is not None else 0.0
+            line.append(f"{round(used * 100):>3d}% ", style=_limit_color(used))
+            line.append_text(limit_bar(used))
             line.append_text(_session_pace(row, now))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
@@ -2382,24 +2399,25 @@ def limits_strip(
         return Text("", no_wrap=True)
 
     if rows is None:
-        line = Text("t3-top")
+        line = Text("t3-top", style="bold cyan")
         line.append(" · ", style="dim")
         line.append("reading limits…", style="dim")
     elif not rows:
-        line = Text("t3-top")
+        line = Text("t3-top", style="bold cyan")
         line.append(" · ", style="dim")
         line.append("no providers found", style="dim")
     else:
         def _segment(row: LimitRow, with_countdown: bool, with_weekly: bool) -> Text:
             state = row.state(now)
             if state == "current":
-                seg = Text(f"{row.label} ")
+                seg = Text()
+                seg.append(f"{row.label} ", style="bold")
                 used = row.used if row.used is not None else 0.0
                 seg.append(f"{round(used * 100)}%", style=_limit_color(used))
                 seg.append_text(_session_pace(row, now))
                 if with_countdown and row.resets_at is not None:
                     left = format_countdown((row.resets_at - now).total_seconds())
-                    seg.append(f" {left.replace(' ', '')}")
+                    seg.append(f" {left.replace(' ', '')}", style="dim")
             elif state in ("reset", "no_data"):
                 seg = Text(f"{row.label} --%", style="dim")
             elif state == "unavailable":
@@ -2409,10 +2427,10 @@ def limits_strip(
                 return Text(f"{row.label} ?", style="dim")
             if with_weekly and row.weekly_used is not None:
                 if row.weekly_current(now):
-                    seg.append(" (wk ")
+                    seg.append(" (wk ", style="dim")
                     seg.append(f"{round(row.weekly_used * 100)}%", style=_limit_color(row.weekly_used))
                     seg.append_text(_session_pace(row, now, weekly=True))
-                    seg.append(")")
+                    seg.append(")", style="dim")
                 else:
                     seg.append(" (wk --%)", style="dim")
             return seg

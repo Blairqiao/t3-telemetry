@@ -659,7 +659,19 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
         foot.append("  ·  ")
-    foot.append(keys, style="bold")
+
+    items = keys.split("  ")
+    for i, item in enumerate(items):
+        if i > 0:
+            foot.append("  ")
+        parts = item.split(" ", 1)
+        if len(parts) == 2:
+            key, action = parts
+            foot.append(key, style="bold cyan")
+            foot.append(f" {action}", style="bold")
+        else:
+            foot.append(item, style="bold")
+
     if nav.measure == "usd":
         # Costs are list-price estimates; say how fresh the price table is when there's room.
         note = f"  · est. at list prices checked {PRICES_CHECKED}"
@@ -703,9 +715,21 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
         meta.append(f"reasoning: {node.thinking_level}")
     meta_text = "".join(f"  ·  {m}" for m in meta)
     # The total is shown only when the title still fits whole (or keeps 24 cells).
-    if width - tail.cell_len - len(meta_text) - len(total_text) >= min(title.cell_len, 24):
-        tail.append(total_text, style="bold")
-    tail.append(meta_text, style="bold")
+    show_total = width - tail.cell_len - len(meta_text) - len(total_text) >= min(title.cell_len, 24)
+    if show_total:
+        tail.append("  ·  ", style="dim")
+        tail.append("Total ", style="dim")
+        tail.append(total, style="bold")
+        tail.append(unit, style="dim")
+    for m in meta:
+        tail.append("  ·  ", style="dim")
+        if m.startswith("reasoning: "):
+            tail.append("reasoning: ", style="dim")
+            tail.append(m.removeprefix("reasoning: "), style="bold cyan")
+        elif m == node.driver:
+            tail.append(m, style="dim")
+        else:
+            tail.append(m, style="bold")
     _fit(title, max(12, width - tail.cell_len))
     title.append_text(tail)
     return _fit(title, width)
@@ -1073,7 +1097,7 @@ def _chats_tab_strip(nav: NavigationState, t3_count: int, other_count: int | Non
     strip = Text()
     for key, label in (("threads", f"T3 ({t3_count})"), ("external", other)):
         if key == nav.chats_tab:
-            strip.append(f"▌ {label}", style="bold cyan")
+            strip.append(f"● {label}", style="bold cyan")
         else:
             strip.append(f"  {label}", style="dim")
         strip.append("   ")
@@ -1147,27 +1171,38 @@ def _root_list_body(roots: list[AppThreadRecord], nav: NavigationState, inner_he
     body.append("\n")
     if not roots:
         body.append("No app threads found. Waiting for activity.\n", style="italic")
-    for root in roots[start : start + visible_rows]:
+        return body
+
+    window = roots[start : start + visible_rows]
+    totals = []
+    for root in window:
+        row = usage.all_time.get(root.thread_id) if usage is not None else None
+        totals.append(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—"))
+    token_w = max((len(x) for x in totals), default=0)
+
+    models = [f"[{root.model or 'unknown'}]" for root in window]
+    model_w = min(max((len(m) for m in models), default=0), max(0, (inner_width - 2) // 3))
+    if inner_width - 2 - (2 + model_w) - (2 + token_w) < 14:
+        model_w = 0
+    title_w = max(1, inner_width - 2 - (2 + model_w if model_w else 0) - (2 + token_w))
+
+    for root, model_label, total_str in zip(window, models, totals):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
         pt = snapshot.get_provider_thread(root.thread_id) if snapshot else None
         status = pt.status if pt else getattr(root, "status", "idle")
+
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
-        suffix = Text(f"  [{root.model or 'unknown'}]", style="dim")  # optional metadata
-        row = usage.all_time.get(root.thread_id) if usage is not None else None
-        total = Text("  ")
-        total.append_text(magnitude_text(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—")))
-        title = Text(root.title or root.thread_id, style="" if is_selected else (get_status_style(status) or "bold"))
-        room = inner_width - 2 - total.cell_len
-        if room - suffix.cell_len < 12:
-            suffix = Text()
-        _fit(title, max(5, room - suffix.cell_len))
+        title = _fit(Text(root.title or root.thread_id, style="" if is_selected else (get_status_style(status) or "bold")), title_w)
         line.append_text(title)
-        line.append_text(suffix)
-        line.append(" " * max(0, inner_width - line.cell_len - total.cell_len))
-        line.append_text(total)
+        line.append(" " * (title_w - title.cell_len))
+        if model_w:
+            line.append_text(_fit(Text("  " + model_label, style="" if is_selected else "dim"), 2 + model_w))
+        line.append(" " * max(0, inner_width - token_w - line.cell_len))
+        line.append(" " * (token_w - len(total_str)))
+        line.append_text(magnitude_text(total_str))
         if is_selected:
             line.stylize(SELECTED_ROW_STYLE)
         body.append_text(_fit(line, inner_width))
@@ -1188,7 +1223,9 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     for i, provider in enumerate(HOME_PROVIDERS, 1):
         if i > 1:
             strip.append(" · ", style="dim")
-        strip.append(f"{i}: {provider.capitalize()}", style="bold cyan" if provider == nav.home_provider else "dim")
+        is_active = provider == nav.home_provider
+        strip.append(f"{i}: ", style="cyan" if is_active else "dim")
+        strip.append(provider.capitalize(), style="bold cyan" if is_active else "dim")
     result = [_fit(strip, inner_width)]
     if limit_rows:
         result.append(section_rule("Limits", inner_width, note="5h · week"))
@@ -1230,7 +1267,10 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list:
     end = p.window.end - timedelta(days=1)
     date = lambda d: f"{d:%a} {d.day} {d:%b}"
     label = (date(start) if nav.period == "today" else f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}")
-    header = Text(f"{label}  ·  Total ")
+    header = Text()
+    header.append(label, style="bold")
+    header.append("  ·  ", style="dim")
+    header.append("Total ", style="dim")
     header.append(format_measure(p.total_value(nav.measure), nav.measure), style="bold")
     if nav.measure == "usd":
         header.append(" est.", style="dim")
@@ -1291,14 +1331,17 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list:
     provider_w = min(max((len(x) for x in provider_labels), default=0), max(0, (inner_width - 2) // 3))
     title_w = max(1, inner_width - 2 - (2 + provider_w) - (2 + token_w))
     for thread, providers, tokens in zip(window, provider_labels, token_labels):
-        line = Text("▶ " if thread.thread_id == nav.selected_top_id else "  ", style="bold cyan")
-        title = _fit(Text(thread.title, style=get_status_style(thread.status)), title_w)
+        is_selected = thread.thread_id == nav.selected_top_id
+        line = Text("▶ " if is_selected else "  ", style="bold cyan")
+        title = _fit(Text(thread.title, style="" if is_selected else get_status_style(thread.status)), title_w)
         line.append_text(title)
         line.append(" " * (title_w - title.cell_len))
-        line.append_text(_fit(Text("  " + providers, style="dim"), 2 + provider_w) if provider_w else Text())
+        line.append_text(_fit(Text("  " + providers, style="" if is_selected else "dim"), 2 + provider_w) if provider_w else Text())
         line.append(" " * max(0, inner_width - token_w - line.cell_len))
         line.append(" " * (token_w - len(tokens)))
         line.append_text(magnitude_text(tokens))
+        if is_selected:
+            line.stylize(SELECTED_ROW_STYLE)
         result.append(_fit(line, inner_width))
     if not threads:
         result.append(Text("No usage recorded", style="italic"))
@@ -1352,7 +1395,7 @@ def _browser_frame(
     else:
         body_panel = Panel(
             Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, now or datetime.now().astimezone(), syncing, limits)),
-            title="[bold]App Threads[/]",
+            title=Text("App Threads", style="bold cyan"),
             box=box.ROUNDED,
             expand=True,
         )
