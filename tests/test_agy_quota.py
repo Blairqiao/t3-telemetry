@@ -1,14 +1,16 @@
 import json
+import subprocess
 from datetime import datetime, timezone
-from urllib.parse import parse_qs
+from pathlib import Path
 
 import pytest
 
-from t3_telemetry.agy_quota import AgyQuotaClient, QUOTA_URL, account_token_path, offline_mode, parse_quota_summary
+from t3_telemetry.agy_quota import AgyQuotaClient, USAGE_ARGS, load_agy_config, offline_mode, parse_quota_summary
 from t3_telemetry.limits import Observation
 
 NOW = datetime(2026, 11, 9, 18, tzinfo=timezone.utc)
 RESET = "2026-11-09T23:50:01Z"
+RESET_DT = datetime.fromisoformat(RESET.replace("Z", "+00:00"))
 
 
 def summary(remaining=1):
@@ -18,73 +20,120 @@ def summary(remaining=1):
     ]}]}
 
 
+def agy_usage(gemini=0.95, third_party=1):
+    """The shape of `agy -p /usage --output-format json` (trimmed)."""
+    return {"status": "SUCCESS", "response": "...", "command": {"name": "usage", "data": {"groups": [
+        {"name": "Gemini Models", "buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": .78, "reset_time": RESET},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": gemini, "reset_time": RESET}]},
+        {"name": "Claude and GPT models", "buckets": [
+            {"id": "3p-5h", "window": "5h", "remaining_fraction": third_party, "reset_time": RESET}]},
+    ]}}}
+
+
 def test_parse_quota_summary():
     data = summary()
-    assert parse_quota_summary(data, NOW) == Observation(0.0, datetime.fromisoformat(RESET.replace("Z", "+00:00")), NOW)
+    assert parse_quota_summary(data, NOW) == Observation(0.0, RESET_DT, NOW, 0.0, RESET_DT)
     del data["groups"][0]["buckets"][1]["remainingFraction"]
     assert parse_quota_summary(data, NOW).used == 1.0
     data = summary(.8)
     data["groups"].append({"buckets": [{"bucketId": "other-5h", "resetTime": RESET, "remainingFraction": .3}]})
     assert parse_quota_summary(data, NOW).used == pytest.approx(.7)
+    data["groups"][0]["buckets"][0]["remainingFraction"] = .4
+    assert parse_quota_summary(data, NOW).weekly_used == pytest.approx(.6)
     assert parse_quota_summary({"groups": [{"buckets": [{"window": "weekly", "resetTime": RESET}]}]}, NOW) is None
 
 
-def test_account_token_path(tmp_path):
-    assert str(account_token_path(tmp_path, "antigravity_gemini_main")).endswith(
-        "f3c3562a9fbf96915c33c1cefe626637858de223c1f66b706a3e65d8e9b23b67/antigravity-acp/acp_token.json")
+def test_parse_agy_snake_case():
+    obs = parse_quota_summary(agy_usage(gemini=.6)["command"]["data"], NOW)
+    assert obs.used == pytest.approx(.4) and obs.resets_at == RESET_DT
+    assert obs.weekly_used == pytest.approx(.22) and obs.weekly_resets_at == RESET_DT
 
 
-def token_file(tmp_path):
-    path = account_token_path(tmp_path, "account")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"client_id": "id", "client_secret": "secret", "refresh_token": "refresh-private",
-                                "token_uri": "https://example.test/token", "project_id": "project"}))
-    return path
+def test_weekly_only_group_is_a_sub_limit():
+    data = agy_usage(gemini=.6)["command"]["data"]
+    data["groups"].append({"name": "Gemini 4 Argon", "buckets": [
+        {"id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": RESET}]})
+    assert parse_quota_summary(data, NOW).weekly_used == pytest.approx(.22)
 
 
-def test_fetch_and_cache_and_unauthorized(tmp_path):
-    token_file(tmp_path)
+def settings(t3, *instances):
+    t3.mkdir(parents=True, exist_ok=True)
+    (t3 / "settings.json").write_text(json.dumps({"providerInstances": {
+        i: {"driver": "antigravity"} for i in instances}}))
+
+
+def recording_runner(result):
     calls = []
-    status = [200]
-    def post(url, body, headers):
-        calls.append((url, body, headers))
-        if url != QUOTA_URL:
-            return 200, json.dumps({"access_token": "access-private", "expires_in": 3600}).encode()
-        return status[0], json.dumps(summary()).encode()
-    client = AgyQuotaClient(tmp_path, post, clock=lambda: 100)
-    assert isinstance(client.fetch("account", NOW), Observation)
-    assert parse_qs(calls[0][1].decode())["grant_type"] == ["refresh_token"]
-    assert json.loads(calls[1][1]) == {"project": "project"}
-    assert isinstance(client.fetch("account", NOW), Observation)
-    assert len(calls) == 3
-    status[0] = 401
-    assert client.fetch("account", NOW) == "sign-in expired"
-    status[0] = 200
-    assert isinstance(client.fetch("account", NOW), Observation)
-    assert len(calls) == 6
+    def run(argv, env, cwd, timeout):
+        calls.append((argv, env["HOME"]))
+        if isinstance(result, BaseException):
+            raise result
+        return result
+    return run, calls
 
 
-def test_fetch_errors(tmp_path):
-    client = AgyQuotaClient(tmp_path, lambda *args: (400, b""))
-    assert client.fetch("account", NOW) == "not signed in"
-    path = token_file(tmp_path)
-    path.write_text("{")
-    assert client.fetch("account", NOW) == "not signed in"
-    path.unlink()
-    token_file(tmp_path)
-    assert client.fetch("account", NOW) == "sign-in expired"
-    client.http_post = lambda *args: (503, b"")
-    assert client.fetch("account", NOW) == "quota fetch failed (HTTP 503)"
-    def quota_error(url, body, headers):
-        return (503, b"") if url == QUOTA_URL else (200, b'{"access_token":"private","expires_in":3600}')
-    client.http_post = quota_error
-    assert client.fetch("account", NOW) == "quota fetch failed (HTTP 503)"
-    def fail(*args):
-        raise OSError("refresh-private access-private")
-    client.http_post = fail
-    assert client.fetch("account", NOW) == "network unavailable"
-    client.http_post = lambda *args: (200, b'{}')
-    assert client.fetch("account", NOW) == "no 5h window reported"
+def test_fetch_runs_agy_with_mapped_home(tmp_path, monkeypatch):
+    settings(tmp_path / "t3", "main", "secondary")
+    second = tmp_path / "agy-2"
+    second.mkdir()
+    unlocked = []
+    monkeypatch.setattr("t3_telemetry.agy_quota._unlock_keychain", unlocked.append)
+    run, calls = recording_runner((0, json.dumps(agy_usage(gemini=.25)), ""))
+    client = AgyQuotaClient(tmp_path / "t3", run, homes={"main": Path.home(), "secondary": second}, binary="/bin/agy")
+    assert client.fetch("main", NOW) == Observation(.75, RESET_DT, NOW, pytest.approx(.22), RESET_DT)
+    assert client.fetch("secondary", NOW).used == pytest.approx(.75)
+    assert calls == [(["/bin/agy", *USAGE_ARGS], str(Path.home())), (["/bin/agy", *USAGE_ARGS], str(second))]
+    assert unlocked == [second]  # Only the isolated HOME's keychain.
+
+
+def test_home_defaults_only_for_a_single_account(tmp_path):
+    run, calls = recording_runner((0, json.dumps(agy_usage()), ""))
+    settings(tmp_path, "only")
+    client = AgyQuotaClient(tmp_path, run, homes={}, binary="/bin/agy")
+    assert isinstance(client.fetch("only", NOW), Observation) and calls[0][1] == str(Path.home())
+    settings(tmp_path, "a", "b")
+    assert client.fetch("a", NOW) == "no agy HOME configured"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("result, expected", [
+    ((1, "", "Authentication required. Please visit the URL to log in"), "not signed in"),
+    ((2, "boom", ""), "agy failed (exit 2)"),
+    ((0, "not json", ""), "unexpected agy output"),
+    ((0, json.dumps({"status": "SUCCESS", "command": "usage"}), ""), "unexpected agy output"),
+    ((0, json.dumps({"command": {"data": {"groups": []}}}), ""), "no 5h window reported"),
+    (subprocess.TimeoutExpired("agy", 30), "agy timed out"),
+    (FileNotFoundError(), "agy not installed"),
+    (PermissionError(), "agy failed to start"),
+])
+def test_fetch_errors(tmp_path, result, expected):
+    settings(tmp_path, "only")
+    run, _ = recording_runner(result)
+    assert AgyQuotaClient(tmp_path, run, homes={}, binary="/bin/agy").fetch("only", NOW) == expected
+
+
+def test_fetch_missing_home_and_binary(tmp_path, monkeypatch):
+    settings(tmp_path, "only")
+    run, calls = recording_runner((0, "{}", ""))
+    client = AgyQuotaClient(tmp_path, run, homes={"only": tmp_path / "nope"}, binary="/bin/agy")
+    assert client.fetch("only", NOW) == "agy HOME missing"
+    monkeypatch.setattr("t3_telemetry.agy_quota.find_agy", lambda override=None: None)
+    assert AgyQuotaClient(tmp_path, run, homes={}).fetch("only", NOW) == "agy not installed"
+    assert calls == []
+
+
+def test_load_agy_config(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("T3_TELEMETRY_CONFIG", str(cfg))
+    assert load_agy_config() == ({}, None)
+    cfg.write_text('[antigravity]\nbinary = "~/bin/agy"\n[antigravity.homes]\n'
+                   'main = "~"\nsecondary = "~/.config/agent-ping/homes/agy-2"\nbad = 3\n')
+    homes, binary = load_agy_config()
+    assert homes == {"main": Path.home(), "secondary": Path.home() / ".config/agent-ping/homes/agy-2"}
+    assert binary == "~/bin/agy"  # Expanded later by find_agy.
+    cfg.write_text("not = [toml")
+    assert load_agy_config() == ({}, None)
 
 
 def test_offline_mode(monkeypatch):

@@ -170,11 +170,54 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store = TelemetryStore(path)
     assert "turn_id" in {row[1] for row in store.conn.execute("PRAGMA table_info(steps)")}
     assert store.conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
-    assert store.get_meta("schema_version") == "3"
+    assert store.get_meta("schema_version") == "5"
     store.set_file(tmp_path / "new", "claude", 1, 2, 3, None)
     store.close()
     store = TelemetryStore(path)
     assert store.get_file(tmp_path / "new") == (1, 2, 3)
+    store.close()
+
+
+def test_v3_migration_drops_antigravity_files(tmp_path):
+    path = tmp_path / "v3.sqlite"
+    store = TelemetryStore(path)
+    store.set_file(tmp_path / "agy.db", "antigravity", 10, 20, 0, "antigravity:1")
+    store.set_file(tmp_path / "codex.jsonl", "codex", 10, 20, 0, "codex:1")
+    with store.conn:
+        store.conn.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
+    store.close()
+
+    store = TelemetryStore(path)
+    assert store.get_file(tmp_path / "agy.db") is None
+    assert store.get_file(tmp_path / "codex.jsonl") == (10, 20, 0)
+    assert store.get_meta("schema_version") == "5"
+    store.close()
+
+
+def test_v4_migration_cleans_claude_and_synthetic(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord
+
+    path = tmp_path / "v4.sqlite"
+    store = TelemetryStore(path)
+    store.set_file(tmp_path / "agy.db", "antigravity", 10, 20, 0, "antigravity:1")
+    store.set_file(tmp_path / "c.jsonl", "claude", 10, 20, 0, "claude:1")
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1", model="<synthetic>")])
+    store.upsert_steps([
+        StepRecord("claude:s1", "m1", "2026-01-01T00:00:00Z", model="<synthetic>"),
+        StepRecord("claude:s1", "m2", "2026-01-01T00:00:01Z", model="claude-opus-5-5"),
+    ])
+    with store.conn:
+        store.conn.execute("UPDATE meta SET value='4' WHERE key='schema_version'")
+    store.close()
+
+    store = TelemetryStore(path)
+    assert store.get_file(tmp_path / "agy.db") is None
+    assert store.get_file(tmp_path / "c.jsonl") is None
+    assert store.sessions()[0].model is None
+    remaining_steps = store.steps_for(["claude:s1"])
+    assert len(remaining_steps) == 1
+    assert remaining_steps[0]["model"] == "claude-opus-5-5"
+    assert store.get_meta("schema_version") == "5"
     store.close()
 
 

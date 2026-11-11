@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 from threading import Lock
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 
@@ -161,6 +161,12 @@ class TelemetryStore:
                     if "turn_id" not in columns:
                         self.conn.execute("ALTER TABLE steps ADD COLUMN turn_id TEXT")
                     self.conn.execute("DELETE FROM files")
+                if row is not None and int(row[0]) < 4:
+                    self.conn.execute("DELETE FROM files WHERE provider='antigravity'")
+                if row is not None and int(row[0]) < 5:
+                    self.conn.execute("DELETE FROM files WHERE provider IN ('antigravity', 'claude')")
+                    self.conn.execute("DELETE FROM steps WHERE model LIKE '<%'")
+                    self.conn.execute("UPDATE sessions SET model=NULL WHERE model LIKE '<%'")
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
@@ -327,6 +333,21 @@ class TelemetryStore:
                     ON CONFLICT(session_key) DO UPDATE SET thread_id=excluded.thread_id,
                     provider_thread_id=excluded.provider_thread_id""",
                     (binding["session_key"], binding["thread_id"], binding.get("provider_thread_id")))
+
+    def mark_origin_under(self, root: Path, origin: str) -> None:
+        """Give sessions read from files under ``root`` this origin, where none is known yet."""
+        prefix = str(root).rstrip("/") + "/"
+        with self.lock, self.conn:
+            self.conn.execute("""UPDATE sessions SET origin_hint=? WHERE origin_hint='unknown' AND session_key IN
+                (SELECT session_key FROM files WHERE substr(path, 1, ?)=?)""", (origin, len(prefix), prefix))
+
+    def first_prompts(self) -> dict[str, str]:
+        """Each session's earliest recorded prompt, to name sessions that have no title."""
+        with self.lock:
+            # SQLite takes the bare column from the row that holds MIN().
+            rows = self.conn.execute("""SELECT session_key, prompt, MIN(COALESCE(started_at, '')) FROM turns
+                WHERE prompt IS NOT NULL AND TRIM(prompt) != '' GROUP BY session_key""").fetchall()
+        return {row[0]: row[1] for row in rows}
 
     def steps_between(self, start_utc: str, end_utc: str) -> list[sqlite3.Row]:
         with self.lock:

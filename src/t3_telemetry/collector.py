@@ -8,12 +8,12 @@ import sqlite3
 from typing import Callable
 
 from t3_telemetry import paths
-from t3_telemetry.db_agy import read_agy_conversation
+from t3_telemetry.db_agy import read_agy_cli_names, read_agy_conversation
 from t3_telemetry.db_t3 import T3StateSnapshot
 from t3_telemetry.sources.antigravity import parse_antigravity_conversation
 from t3_telemetry.sources.claude import parse_claude_file
 from t3_telemetry.sources.codex import parse_codex_file
-from t3_telemetry.store import TelemetryStore, utc_iso
+from t3_telemetry.store import SessionRecord, TelemetryStore, utc_iso
 from t3_telemetry.t3_mirror import mirror_t3_graph
 
 
@@ -43,10 +43,30 @@ class SyncStats:
 
 
 class Collector:
-    def __init__(self, store: TelemetryStore, roots: SourceRoots, reader: Callable = read_agy_conversation):
+    def __init__(self, store: TelemetryStore, roots: SourceRoots, reader: Callable = read_agy_conversation,
+                 agy_cli_dir: Path | None = None):
         self.store = store
         self.roots = roots
         self.reader = reader
+        # Defaults to the CLI folder named among the roots, so a test's roots never read the real one.
+        self.agy_cli_dir = agy_cli_dir or next(
+            (root.parent for root in roots.antigravity_dirs if root.name == "conversations"
+             and root.parent.name != "antigravity-acp"), None)
+
+    def _name_agy_cli_sessions(self) -> None:
+        """Copy agy CLI titles and workspaces onto stored sessions that have neither."""
+        names = read_agy_cli_names(self.agy_cli_dir) if self.agy_cli_dir is not None else {}
+        if not names:
+            return
+        updates = [
+            SessionRecord(session.session_key, session.provider, session.native_id, title=title, cwd=cwd)
+            for session in self.store.sessions()
+            if session.provider == "antigravity" and not session.title and not session.cwd
+            and session.native_id in names
+            for title, cwd in [names[session.native_id]]
+        ]
+        if updates:
+            self.store.upsert_sessions(updates)
 
     def sync(self, snapshot: T3StateSnapshot | None = None,
              progress: Callable[[int, int], None] | None = None) -> SyncStats:
@@ -100,6 +120,12 @@ class Collector:
                 stats.steps_written += len(result.steps)
             except (OSError, sqlite3.Error, ValueError, json.JSONDecodeError):
                 stats.errors += 1
+        # Antigravity files carry no origin; their folder says whether T3 or the agy CLI wrote them.
+        t3_providers = (self.roots.t3_dir / "providers").resolve()
+        for root in self.roots.antigravity_dirs:
+            resolved = root.resolve()
+            self.store.mark_origin_under(root, "t3" if resolved.is_relative_to(t3_providers) else "cli")
+        self._name_agy_cli_sessions()
         if snapshot is not None:
             mirror_t3_graph(self.store, snapshot)
         self.store.set_meta("last_sync_at", utc_iso(datetime.now(timezone.utc)))

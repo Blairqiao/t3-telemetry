@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 
-from t3_telemetry.aggregator import build_subagent_launches, snapshot_thread_status, resolve_thread_id_in_snapshot
+from t3_telemetry.aggregator import build_subagent_launches, parse_iso_timestamp, snapshot_thread_status, resolve_thread_id_in_snapshot
 from t3_telemetry.context_limits import context_limit_for
 from t3_telemetry.db_t3 import T3StateSnapshot, parse_iso_duration
 from t3_telemetry.models import (
@@ -15,6 +16,7 @@ from t3_telemetry.models import (
 )
 from t3_telemetry.providers import provider_key
 from t3_telemetry.store import TelemetryStore
+from t3_telemetry.usage import session_title
 
 
 def _used(row) -> int:
@@ -142,10 +144,16 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
             key = f"{provider}:{native_id}"
             if key not in sessions:
                 syncing = True
+    thread_model = (
+        (app.model if app and app.model and app.model != "unknown" else None)
+        or next((sessions[k].model for k in keys if k in sessions and sessions[k].model), None)
+        or next((s.model for s in reversed(steps) if s.model), None)
+        or "unknown"
+    )
     node = ThreadTelemetryNode(
         thread_id=thread_id, title=app.title if app else thread_id,
         driver=app.default_provider if app else "", provider_instance_id=app.provider_instance_id if app else None,
-        model=(app.model or "unknown") if app else "unknown", thinking_level=app.thinking_level if app else None,
+        model=thread_model, thinking_level=app.thinking_level if app else None,
         updated_at=app.updated_at if app else None, status=status, native_id=pt.native_id if pt else None,
         active_provider_thread_id=pt.provider_thread_id if pt else None,
         provider=provider_key(app.default_provider, app.provider_instance_id) if app else (sessions[keys[0]].provider if keys else None),
@@ -203,6 +211,75 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
                 launched_at=session.first_ts, launch_time_source="child session start", sources=["C"],
             ))
 
+    node.rollup_metrics = TokenMetricsSummary()
+    node.rollup_metrics.add_summary(node.self_metrics)
+    for child in node.subagents:
+        node.rollup_metrics.add_summary(child.rollup_metrics)
+    total = len(node.subagents) + sum(child.rollup_metrics.total_subagents for child in node.subagents)
+    active = sum((child.status == "running") + child.rollup_metrics.active_subagents for child in node.subagents)
+    node.self_metrics.total_subagents = node.rollup_metrics.total_subagents = total
+    node.self_metrics.active_subagents = node.rollup_metrics.active_subagents = active
+    node.combined_steps = sorted(
+        [*node.steps, *(step for child in node.subagents for step in child.combined_steps)],
+        key=lambda step: (step.started_at or "", step.step_index),
+    )
+    return node
+
+
+SESSION_PREFIX = "session:"
+RECENT_SECONDS = 120  # a session written to this recently reads as running
+
+
+def build_session_node(row_id: str, store: TelemetryStore, now: datetime | None = None) -> ThreadTelemetryNode | None:
+    """Build a tree for a chat run outside T3, from ``session:<root key>``.
+
+    The root session is the node; native child sessions (subagents) nest under
+    their parent session. Returns None when the session is not in the store.
+    """
+    if not row_id.startswith(SESSION_PREFIX):
+        return None
+    sessions = store.sessions_by_key()
+    root_key = row_id[len(SESSION_PREFIX):]
+    if root_key not in sessions:
+        return None
+    ctx = {"store": store, "sessions": sessions, "bindings": store.bindings(),
+           "syncing": store.get_meta("last_sync_at") is None, "prompts": store.first_prompts()}
+    children: dict[str, list[str]] = defaultdict(list)
+    for key, session in sessions.items():
+        if session.parent_session_key and key not in ctx["bindings"]:
+            children[session.parent_session_key].append(key)
+    now = now or datetime.now(timezone.utc)
+    return _build_session_node(root_key, ctx, children, set(), now)
+
+
+def _build_session_node(key, ctx, children, visited, now):
+    visited.add(key)
+    session = ctx["sessions"][key]
+    last = parse_iso_timestamp(session.last_ts)
+    running = last is not None and now.timestamp() - last < RECENT_SECONDS
+    steps, fields, metrics = _own_data([key], ctx, running)
+    node = ThreadTelemetryNode(
+        thread_id=SESSION_PREFIX + key, title=session_title(session, ctx["prompts"].get(key)), driver=session.provider,
+        provider_instance_id=None, provider=session.provider,
+        model=session.model or next((step.model for step in reversed(steps) if step.model), None) or "unknown",
+        updated_at=session.last_ts, status="running" if running else "idle",
+        native_id=session.native_id, active_provider_thread_id=session.native_id,
+        store_state="syncing" if ctx["syncing"] else "ready", steps=steps, combined_steps=list(steps),
+        self_metrics=metrics, rollup_metrics=replace(metrics), **fields,
+    )
+    for child_key in sorted(children.get(key, []), key=lambda k: (ctx["sessions"][k].first_ts or "", k)):
+        if child_key in visited:
+            continue
+        child = _build_session_node(child_key, ctx, children, visited, now)
+        if child.status == "idle":
+            child.status = "completed"
+        node.subagents.append(child)
+        child_session = ctx["sessions"][child_key]
+        node.launches.append(SubagentLaunch(
+            launch_id=f"native:{child_session.native_id}", title=child.title, origin="native", status=child.status,
+            child_thread_id=child.thread_id, child_native_id=child_session.native_id, child_present=True,
+            launched_at=child_session.first_ts, launch_time_source="child session start", sources=["C"],
+        ))
     node.rollup_metrics = TokenMetricsSummary()
     node.rollup_metrics.add_summary(node.self_metrics)
     for child in node.subagents:

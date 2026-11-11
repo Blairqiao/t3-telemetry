@@ -1,15 +1,26 @@
-"""Fetch Antigravity's five-hour quota without modifying its credentials."""
+"""Read Antigravity's five-hour and weekly quotas by running ``agy -p /usage``.
+
+``agy`` keeps its sign-in in the macOS keychain under ``$HOME``, so each
+account runs with its own HOME. T3's own Antigravity credentials are never
+read; map each T3 account to an ``agy`` HOME in the config file::
+
+    [antigravity.homes]
+    antigravity_gemini_main = "~"
+    antigravity_gemini_secondary = "~/.config/agent-ping/homes/agy-2"
+
+With a single Antigravity account and no mapping, the real HOME is used.
+"""
 
 from __future__ import annotations
 
-import hashlib
+import concurrent.futures
 import json
 import os
-import time
+import shutil
+import subprocess
+import tempfile
 import threading
-import urllib.error
-import urllib.parse
-import urllib.request
+import tomllib
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,95 +28,172 @@ from typing import Callable
 
 from t3_telemetry.limits import Observation, read_settings_instances
 
-QUOTA_URL = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
-HttpPost = Callable[[str, bytes, dict[str, str]], tuple[int, bytes]]
+USAGE_ARGS = ["-p", "/usage", "--output-format", "json"]
+TIMEOUT_SECONDS = 30
+AUTH_MARKERS = ("authentication required", "please visit the url to log in", "not logged in",
+                "please log in", "authentication expired")
+# (argv, env, cwd, timeout) -> (returncode, stdout, stderr)
+Runner = Callable[[list[str], dict[str, str], str, float], tuple[int, str, str]]
 
 
-def account_token_path(t3_dir: Path, instance_id: str) -> Path:
-    digest = hashlib.sha256(instance_id.encode()).hexdigest()
-    return Path(t3_dir) / "providers" / "antigravity" / digest / "antigravity-acp" / "acp_token.json"
+def config_path() -> Path:
+    """``T3_TELEMETRY_CONFIG`` or ``~/.t3-telemetry/config.toml``."""
+    custom = os.environ.get("T3_TELEMETRY_CONFIG")
+    return Path(custom).expanduser() if custom else Path.home() / ".t3-telemetry" / "config.toml"
 
 
-def urllib_post(url: str, body: bytes, headers: dict[str, str]) -> tuple[int, bytes]:
-    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+def load_agy_config(path: Path | None = None) -> tuple[dict[str, Path], str | None]:
+    """Return (instance -> HOME, binary override) from the config file; missing or bad file is empty."""
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status, response.read()
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read()
+        data = tomllib.loads((path or config_path()).read_text())
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return {}, None
+    section = data.get("antigravity")
+    if not isinstance(section, dict):
+        return {}, None
+    homes = section.get("homes")
+    mapping = {str(k): Path(v).expanduser() for k, v in homes.items() if isinstance(v, str)} \
+        if isinstance(homes, dict) else {}
+    binary = section.get("binary")
+    return mapping, binary if isinstance(binary, str) and binary else None
+
+
+def find_agy(override: str | None = None) -> str | None:
+    if override:
+        return str(Path(override).expanduser())
+    found = shutil.which("agy")
+    if found:
+        return found
+    fallback = Path.home() / ".local" / "bin" / "agy"
+    return str(fallback) if fallback.exists() else None
+
+
+def subprocess_runner(argv: list[str], env: dict[str, str], cwd: str, timeout: float) -> tuple[int, str, str]:
+    proc = subprocess.run(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=timeout)
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def _unlock_keychain(home: Path) -> None:
+    """Unlock a per-HOME keychain made with an empty password (as agent-ping does); it relocks on reboot."""
+    keychain = home / "Library" / "Keychains" / "login.keychain-db"
+    if not keychain.exists():
+        return
+    try:
+        subprocess.run(["security", "unlock-keychain", "-p", "", str(keychain)],
+                       env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _bucket_field(bucket: dict, snake: str, camel: str):
+    return bucket[snake] if snake in bucket else bucket.get(camel)
+
+
+def _bucket_window(bucket: dict) -> str | None:
+    bucket_id = _bucket_field(bucket, "id", "bucketId")
+    for window in ("5h", "weekly"):
+        if bucket.get("window") == window or (isinstance(bucket_id, str) and bucket_id.endswith(f"-{window}")):
+            return window
+    return None
+
+
+def _bucket_reading(bucket: dict) -> tuple[float, datetime] | None:
+    try:
+        resets = datetime.fromisoformat(_bucket_field(bucket, "reset_time", "resetTime").replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    # Zero-valued proto fields are omitted, so a missing fraction means nothing left.
+    remaining = _bucket_field(bucket, "remaining_fraction", "remainingFraction") or 0
+    if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+        return None
+    if resets.tzinfo is None:
+        resets = resets.replace(tzinfo=timezone.utc)
+    return max(0.0, min(1.0, 1 - remaining)), resets.astimezone(timezone.utc)
 
 
 def parse_quota_summary(data: dict, now: datetime) -> Observation | None:
-    observations = []
+    """Most-used 5h bucket across groups, plus the most-used weekly bucket of a group that
+    also has a 5h bucket. Groups with only a weekly bucket (e.g. a single model's own cap)
+    are sub-limits and would otherwise pin the weekly reading at 100%.
+    Accepts agy's snake_case and Google's camelCase keys."""
+    five_hour: list[tuple[float, datetime]] = []
+    weekly: list[tuple[float, datetime]] = []
     groups = data.get("groups", [])
     if not isinstance(groups, list):
         return None
     for group in groups:
         if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
             continue
+        found: dict[str, list[tuple[float, datetime]]] = {"5h": [], "weekly": []}
         for bucket in group["buckets"]:
             if not isinstance(bucket, dict):
                 continue
-            bucket_id = bucket.get("bucketId")
-            if bucket.get("window") != "5h" and not (isinstance(bucket_id, str) and bucket_id.endswith("-5h")):
-                continue
-            try:
-                resets = datetime.fromisoformat(bucket["resetTime"].replace("Z", "+00:00"))
-                remaining = bucket.get("remainingFraction", 0)
-                if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
-                    continue
-                if resets.tzinfo is None:
-                    resets = resets.replace(tzinfo=timezone.utc)
-                observations.append(Observation(max(0.0, min(1.0, 1 - remaining)), resets.astimezone(timezone.utc), now))
-            except (KeyError, TypeError, ValueError, AttributeError):
-                continue
-    return max(observations, key=lambda obs: obs.used, default=None)
+            window = _bucket_window(bucket)
+            reading = _bucket_reading(bucket) if window else None
+            if window and reading:
+                found[window].append(reading)
+        five_hour.extend(found["5h"])
+        if found["5h"]:
+            weekly.extend(found["weekly"])
+    if not five_hour:
+        return None
+    used, resets = max(five_hour, key=lambda r: r[0])
+    week = max(weekly, key=lambda r: r[0], default=None)
+    return Observation(used, resets, now, week[0] if week else None, week[1] if week else None)
 
 
 class AgyQuotaClient:
-    def __init__(self, t3_dir: Path, http_post: HttpPost = urllib_post, clock=time.time):
+    def __init__(self, t3_dir: Path, runner: Runner | None = None,
+                 homes: dict[str, Path] | None = None, binary: str | None = None):
         self.t3_dir = Path(t3_dir)
-        self.http_post = http_post
-        self.clock = clock
-        self._tokens: dict[str, tuple[str, float]] = {}
+        self.runner = runner  # None: subprocess_runner, looked up per call so tests can block it
+        if homes is None:
+            homes, configured_binary = load_agy_config()
+            binary = binary or configured_binary
+        self.homes = homes
+        self.binary = binary
+
+    def home_for(self, instance_id: str) -> Path | None:
+        if instance_id in self.homes:
+            return self.homes[instance_id]
+        instances = [i for i, cfg in read_settings_instances(self.t3_dir).items()
+                     if cfg.get("driver") == "antigravity" and cfg.get("enabled") is not False]
+        return Path.home() if instances == [instance_id] else None
 
     def fetch(self, instance_id: str, now: datetime) -> Observation | str:
+        home = self.home_for(instance_id)
+        if home is None:
+            return "no agy HOME configured"
+        agy = find_agy(self.binary)
+        if agy is None:
+            return "agy not installed"
+        if home != Path.home():
+            if not home.is_dir():
+                return "agy HOME missing"
+            _unlock_keychain(home)
+        env = dict(os.environ, HOME=str(home))
         try:
-            token_data = json.loads(account_token_path(self.t3_dir, instance_id).read_text())
-            if not isinstance(token_data, dict):
-                return "not signed in"
-        except (OSError, ValueError):
+            run = self.runner or subprocess_runner
+            code, out, err = run([agy, *USAGE_ARGS], env, tempfile.gettempdir(), TIMEOUT_SECONDS)
+        except FileNotFoundError:
+            return "agy not installed"
+        except subprocess.TimeoutExpired:
+            return "agy timed out"
+        except OSError:
+            return "agy failed to start"
+        try:
+            payload = json.loads(out)
+        except ValueError:
+            payload = None
+        command = payload.get("command") if isinstance(payload, dict) else None
+        data = command.get("data") if isinstance(command, dict) else None
+        if isinstance(data, dict):
+            return parse_quota_summary(data, now) or "no 5h window reported"
+        if any(marker in f"{out}\n{err}".lower() for marker in AUTH_MARKERS):
             return "not signed in"
-        try:
-            cached = self._tokens.get(instance_id)
-            if cached and self.clock() < cached[1]:
-                token = cached[0]
-            else:
-                form = urllib.parse.urlencode({key: token_data[key] for key in ("client_id", "client_secret", "refresh_token")}
-                                              | {"grant_type": "refresh_token"}).encode()
-                code, body = self.http_post(token_data["token_uri"], form,
-                                            {"Content-Type": "application/x-www-form-urlencoded"})
-                if code in (400, 401):
-                    return "sign-in expired"
-                if code != 200:
-                    return f"quota fetch failed (HTTP {code})"
-                response = json.loads(body)
-                token = response["access_token"]
-                self._tokens[instance_id] = (token, self.clock() + float(response["expires_in"]) - 60)
-            body = json.dumps({"project": token_data["project_id"]}).encode()
-            code, response_body = self.http_post(QUOTA_URL, body, {
-                "Authorization": f"Bearer {token}", "Content-Type": "application/json", "User-Agent": "t3-top",
-            })
-            if code == 401:
-                self._tokens.pop(instance_id, None)
-                return "sign-in expired"
-            if code != 200:
-                return f"quota fetch failed (HTTP {code})"
-            data = json.loads(response_body)
-            observation = parse_quota_summary(data, now) if isinstance(data, dict) else None
-            return observation or "no 5h window reported"
-        except (OSError, urllib.error.URLError, ValueError, KeyError, TypeError):
-            return "network unavailable"
+        return f"agy failed (exit {code})" if code else "unexpected agy output"
 
 
 def offline_mode(flag: bool) -> bool:
@@ -119,9 +207,14 @@ class AgyResult:
 
 
 class AgyQuotaPoller:
-    def __init__(self, t3_dir: Path, client: AgyQuotaClient | None = None, interval: float = 60.0):
+    """Background fetches for every account read live: each Antigravity account, plus
+    ``live`` (instance id -> client with the same ``fetch``), e.g. Claude and Codex."""
+
+    def __init__(self, t3_dir: Path, client: AgyQuotaClient | None = None, interval: float = 60.0,
+                 live: dict | None = None):
         self.t3_dir = Path(t3_dir)
         self.client = client if client is not None else AgyQuotaClient(self.t3_dir)
+        self.live = dict(live or {})
         self.interval = interval
         self._lock = threading.Lock()
         self._results: dict[str, AgyResult] = {}
@@ -135,15 +228,25 @@ class AgyQuotaPoller:
             return self._version
 
     def instances(self) -> list[str]:
-        return [instance for instance, cfg in read_settings_instances(self.t3_dir).items()
-                if cfg.get("driver") == "antigravity" and cfg.get("enabled") is not False]
+        agy = [instance for instance, cfg in read_settings_instances(self.t3_dir).items()
+               if cfg.get("driver") == "antigravity" and cfg.get("enabled") is not False]
+        return [*self.live, *(i for i in agy if i not in self.live)]
+
+    def _fetch(self, instance: str) -> Observation | str:
+        client = self.live.get(instance, self.client)
+        try:
+            return client.fetch(instance, datetime.now(timezone.utc))
+        except Exception:
+            return "quota fetch failed"
 
     def poll_once(self) -> None:
-        for instance in self.instances():
-            try:
-                result = self.client.fetch(instance, datetime.now(timezone.utc))
-            except Exception:
-                result = "quota fetch failed"
+        instances = self.instances()
+        if len(instances) > 1:  # Each CLI run takes 1–3 s; run the accounts side by side.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(instances)) as pool:
+                results = list(pool.map(self._fetch, instances))
+        else:
+            results = [self._fetch(instance) for instance in instances]
+        for instance, result in zip(instances, results):
             with self._lock:
                 previous = self._results.get(instance)
                 if isinstance(result, Observation):
@@ -173,3 +276,11 @@ class AgyQuotaPoller:
     def result(self, instance_id: str) -> AgyResult | None:
         with self._lock:
             return self._results.get(instance_id)
+
+
+def default_poller(t3_dir: Path, interval: float = 60.0) -> AgyQuotaPoller:
+    """Antigravity accounts plus live Claude Code and Codex readings for T3's default instances."""
+    from t3_telemetry.live_limits import ClaudeUsageClient, CodexRateLimitsClient
+
+    return AgyQuotaPoller(t3_dir, interval=interval,
+                          live={"claudeAgent": ClaudeUsageClient(), "codex": CodexRateLimitsClient()})

@@ -23,16 +23,17 @@ from rich.text import Text
 
 from t3_telemetry.activity import build_activity_entries, launch_targets
 from t3_telemetry.aggregator import (
-    running_root_ids,
     resolve_thread_id_in_snapshot,
     snapshot_thread_status,
 )
 from datetime import datetime, timezone, timedelta
 from t3_telemetry.usage import PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, node_cost, read_store_usage_report, stats_for_node
 from t3_telemetry.collector import Collector, default_roots
+from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
+from t3_telemetry.limits import LimitRow, LimitsReader
 from t3_telemetry.store import TelemetryStore, session_rows
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state
-from t3_telemetry.thread_view import build_thread_node, resolve_thread_node, list_root_nodes
+from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_thread_node, resolve_thread_node, list_root_nodes
 
 from t3_telemetry.context_history import ContextHistoryStore, make_agent_key
 from t3_telemetry.models import AppThreadRecord, ContextSample, ThreadTelemetryNode
@@ -70,11 +71,17 @@ from t3_telemetry.ui import (
     build_threads_list_table,
     build_sessions_table,
     format_duration,
-    render_context_bar,
+    limit_lines,
+    limits_strip,
+    PROVIDER_GLYPHS,
+    PROVIDER_STYLES,
     format_tokens,
-    format_usd,
+    magnitude_text,
     get_status_style,
 )
+
+
+LIMITS_REFRESH_SECONDS = 15.0
 
 
 def validate_positive_interval(value: str) -> float:
@@ -129,11 +136,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="T3 userdata directory (env: T3_TELEMETRY_T3_DIR; default: $T3CODE_HOME/userdata or ~/.t3/userdata).",
     )
     parser.add_argument(
-        "--no-follow",
-        action="store_true",
-        help="Pin the initially resolved thread in live TUI mode instead of following latest active.",
-    )
-    parser.add_argument(
         "--max-steps",
         type=int,
         default=20,
@@ -143,6 +145,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-store", action="store_true", help="Do not sync native session files; read the store as it is.")
     parser.add_argument("--sync", action="store_true", help="Sync the telemetry store once and exit.")
     parser.add_argument("--sessions", action="store_true", help="List recent native sessions from the telemetry store and exit.")
+    parser.add_argument("--limits", action="store_true", help="Print each provider's current 5-hour and weekly usage windows and exit.")
+    parser.add_argument("--offline", action="store_true", help="Make no network requests: no live 5h or weekly limits from agy, claude or codex. Env: T3_TELEMETRY_OFFLINE=1.")
     return parser
 
 
@@ -203,6 +207,7 @@ def run_live_loop(
     _history_store: ContextHistoryStore | None = None,
     _usage_cache: UsageCache | None = None,
     _collector: Collector | None = None,
+    _agy_poller: AgyQuotaPoller | None = None,
 ) -> int:
     """Run live watch TUI loop with graceful refresh and error handling."""
     console = console or Console()
@@ -246,6 +251,14 @@ def run_live_loop(
     )
     sync_worker = None
     last_sync = None
+    poller = _agy_poller
+    # Test-driven loops (_adapter or _max_iterations) never start the real CLIs.
+    if poller is None and _adapter is None and _max_iterations is None and not offline_mode(args.offline):
+        poller = default_poller(t3_dir)
+    limits_reader = LimitsReader(t3_dir, agy=poller)
+    limits_version = -1
+    limits: list[LimitRow] | None = None
+    last_limits_read: float | None = None
 
     def start_sync(snapshot, now):
         nonlocal sync_worker, last_sync
@@ -267,15 +280,21 @@ def run_live_loop(
     cached_roots: list[AppThreadRecord] = []
     tree_node_cache: dict[str, ThreadTelemetryNode] = {}
     cached_node: ThreadTelemetryNode | None = None
-    cached_summary: ThreadTelemetryNode | None = None
     cached_frame = None
-    running_ids = []
 
     query_resolved = False
     polls = 0
     deadline = _clock()
     last_size = adapter.size()
     last_signature = None
+
+    def build_node(tid: str, snapshot: T3StateSnapshot) -> ThreadTelemetryNode | None:
+        """A T3 thread's tree, or a chat run outside T3 (``session:<key>``)."""
+        if tid.startswith(SESSION_PREFIX):
+            return build_session_node(tid, store)
+        if tid in snapshot.threads:
+            return build_thread_node(tid, snapshot, store)
+        return None
 
     def index_telemetry_tree(n: ThreadTelemetryNode) -> None:
         tree_node_cache[n.thread_id] = n
@@ -284,7 +303,7 @@ def run_live_loop(
         for c in n.subagents:
             index_telemetry_tree(c)
 
-    def compute_signature(roots, summary, node, nav, size):
+    def compute_signature(roots, node, nav, size):
         roots_sig = tuple(
             (
                 r.thread_id,
@@ -301,7 +320,6 @@ def run_live_loop(
         )
         # Serialized values include mutable usage, tool labels, child status,
         # and context provenance. Counts alone miss in-flight updates.
-        summary_sig = summary.to_dict() if summary else None
         node_sig = node.to_dict() if node else None
         cur_screen = nav.current_screen
         stack_sig = tuple(s.node_id for s in nav.stack)
@@ -319,20 +337,22 @@ def run_live_loop(
             nav.list_scroll,
             nav.notice,
             nav.home_focus, nav.selected_period, nav.period, nav.selected_top_id, nav.top_scroll,
-            nav.measure, nav.graph_split,
+            nav.chats_tab,
+            nav.measure, nav.graph_split, nav.models_expanded,
         )
         return (
             roots_sig,
             usage.generated_at if usage else None,
             nav_sig,
-            summary_sig,
             node_sig,
             size,
-            tuple(running_ids),
-            int(_clock()) if summary and cached_snapshot and any(t.status == "running" and t.started_at for t in cached_snapshot.provider_turns_by_thread.get(summary.thread_id, [])) else None,
+            # Limits change with new readings; the countdown changes every minute.
+            (tuple(limits), int(time.time() // 60)) if limits is not None else None,
         )
 
     try:
+        if poller is not None and poller is not _agy_poller:
+            poller.start()
         adapter.begin()
         with live_factory(auto_refresh=False, console=console, screen=True, transient=True) as live:
             while True:
@@ -359,7 +379,11 @@ def run_live_loop(
                         if usage and browser.navigation.period:
                             browser.navigation.sync_top([t.thread_id for t in usage.periods[browser.navigation.period].top(browser.navigation.measure)])
                         cached_snapshot = snapshot
-                        running_ids = running_root_ids(snapshot)
+                        if (last_limits_read is None or now - last_limits_read >= LIMITS_REFRESH_SECONDS
+                                or (poller is not None and poller.version != limits_version)):
+                            limits_version = poller.version if poller is not None else -1
+                            limits = limits_reader.read()
+                            last_limits_read = now
                         tree_node_cache.clear()
 
                         roots = [
@@ -378,33 +402,21 @@ def run_live_loop(
                                 browser.navigation.detail_id = chosen_id
                             query_resolved = True
 
-                        if args.no_follow and browser.navigation.pinned_summary_id is None:
-                            browser.navigation.pinned_summary_id = (
-                                browser.navigation.detail_id or browser.navigation.selected_id
-                            )
-
-                        summary_id = browser.navigation.pinned_summary_id or (
-                            roots[0].thread_id if roots else None
-                        )
-
                         def get_or_build_node(tid: str | None) -> ThreadTelemetryNode | None:
                             if not tid:
                                 return None
                             if tid in tree_node_cache:
                                 return tree_node_cache[tid]
-                            if tid in snapshot.threads:
-                                n = build_thread_node(tid, snapshot, store)
+                            n = build_node(tid, snapshot)
+                            if n is not None:
                                 index_telemetry_tree(n)
-                                return n
-                            return None
-
-                        summary = get_or_build_node(summary_id)
-                        cached_summary = summary
+                            return n
 
                         # Build root tree for active detail view or selection
                         if browser.navigation.stack:
                             active_root_id = browser.navigation.stack[0].node_id
-                            get_or_build_node(active_root_id)
+                            if get_or_build_node(active_root_id) is None and active_root_id.startswith(SESSION_PREFIX):
+                                browser.navigation.drop_missing_root()
                         else:
                             if browser.navigation.selected_id:
                                 get_or_build_node(browser.navigation.selected_id)
@@ -449,29 +461,27 @@ def run_live_loop(
                                 obs,
                             )
 
-                        sample_agent_context(cached_summary)
                         sample_agent_context(cached_node)
 
                         height, width = last_size
-                        sig = compute_signature(roots, summary, node, browser.navigation, last_size)
+                        sig = compute_signature(roots, node, browser.navigation, last_size)
 
                         if sig != last_signature:
                             last_signature = sig
                             frame = _browser_frame(
                                 roots,
                                 node,
-                                summary,
                                 browser.navigation,
                                 height,
                                 width,
                                 args.max_steps,
                                 snapshot,
-                                usage=usage, now=datetime.now().astimezone(), running_ids=running_ids, syncing=store.get_meta("last_sync_at") is None,
+                                usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                             )
                             cached_frame = frame
                             live.update(frame, refresh=True)
                             # The frame may settle list offsets; record the settled state.
-                            last_signature = compute_signature(roots, summary, node, browser.navigation, last_size)
+                            last_signature = compute_signature(roots, node, browser.navigation, last_size)
                     except (sqlite3.Error, OSError) as e:
                         frame = Panel(f"[yellow]Database unavailable: {e}[/]", title="T3 Telemetry")
                         if str(e) != last_signature:
@@ -503,10 +513,11 @@ def run_live_loop(
                     if usage and browser.navigation.period:
                         browser.navigation.sync_top([t.thread_id for t in usage.periods[browser.navigation.period].top(browser.navigation.measure)])
                     active_id = browser.navigation.detail_id or browser.navigation.selected_id
-                    if active_id and active_id not in tree_node_cache and cached_snapshot and active_id in cached_snapshot.threads:
-                        n = build_thread_node(active_id, cached_snapshot, store)
-                        index_telemetry_tree(n)
-                        cached_node = n
+                    built = (build_node(active_id, cached_snapshot)
+                             if active_id and active_id not in tree_node_cache and cached_snapshot else None)
+                    if built is not None:
+                        index_telemetry_tree(built)
+                        cached_node = built
                     else:
                         cached_node = tree_node_cache.get(active_id) if active_id else None
 
@@ -547,19 +558,17 @@ def run_live_loop(
                     frame = _browser_frame(
                         cached_roots,
                         cached_node,
-                        cached_summary,
                         browser.navigation,
                         height,
                         width,
                         args.max_steps,
                         cached_snapshot,
-                        usage=usage, now=datetime.now().astimezone(), running_ids=running_ids, syncing=store.get_meta("last_sync_at") is None,
+                        usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
                     last_signature = compute_signature(
                         cached_roots,
-                        cached_summary,
                         cached_node,
                         browser.navigation,
                         last_size,
@@ -569,19 +578,17 @@ def run_live_loop(
                     frame = _browser_frame(
                         cached_roots,
                         cached_node,
-                        cached_summary,
                         browser.navigation,
                         height,
                         width,
                         args.max_steps,
                         cached_snapshot,
-                        usage=usage, now=datetime.now().astimezone(), running_ids=running_ids, syncing=store.get_meta("last_sync_at") is None,
+                        usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
                     last_signature = compute_signature(
                         cached_roots,
-                        cached_summary,
                         cached_node,
                         browser.navigation,
                         last_size,
@@ -594,19 +601,13 @@ def run_live_loop(
             # transactions, so close() lands between them and a late write fails as sqlite3.Error.
             if sync_worker is not None:
                 sync_worker.join(timeout=1.0)
+            if poller is not None:
+                poller.stop()
             if store is not None:
                 if getattr(usage_cache, "_worker", None) is not None:
                     usage_cache._worker.join(timeout=1.0)
                 store.close()
     return 0
-
-
-def _context_text(node: ThreadTelemetryNode) -> str:
-    if node.context_limit is not None and node.context_limit > 0:
-        return f"Context: {format_tokens(node.context_used_tokens)}/{format_tokens(node.context_limit)} ({node.context_pct:.0f}%)"
-    if getattr(node, "context_limit_provenance", "") == "measured":
-        return f"Context: {format_tokens(node.context_used_tokens)}/{format_tokens(node.context_max_tokens)} ({node.context_pct:.0f}%)"
-    return f"Context: {format_tokens(node.context_used_tokens)} / ? (limit unknown)"
 
 
 def _usage_label(row, measure: str) -> str:
@@ -620,34 +621,6 @@ def _fit(text: Text, width: int) -> Text:
     text.no_wrap = True
     text.truncate(max(1, width), overflow="ellipsis")
     return text
-
-
-def _root_strip(summary: ThreadTelemetryNode | None, width: int) -> Text:
-    """One-line strip for the followed root: status, context, and title first; extras only if they fit."""
-    strip = Text()
-    if not summary:
-        strip.append("T3 Telemetry  ·  No active app threads", style="bold")
-        return _fit(strip, width)
-    status = summary.status or "idle"
-    style = get_status_style(status)
-    ctx = _context_text(summary)
-    strip.append("Live ", style="bold cyan")
-    strip.append(status.upper(), style=style or "bold")
-    strip.append("  ")
-    fixed = strip.cell_len + 5 + len(ctx)
-    title = Text(summary.title or summary.thread_id[:8], style=style or "bold")
-    _fit(title, max(8, width - fixed))
-    strip.append_text(title)
-    strip.append("  ·  ")
-    strip.append(ctx, style="bold")
-    for extra, extra_style in (
-        (summary.model or "unknown", "bold yellow"),
-        (f"Act: {summary.steps[-1].action_summary}" if summary.steps else "", "magenta"),
-    ):
-        if extra and strip.cell_len + 5 + len(extra) <= width:
-            strip.append("  ·  ")
-            strip.append(extra, style=extra_style)
-    return _fit(strip, width)
 
 
 def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: int) -> Text:
@@ -666,16 +639,22 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         elif screen.detail_activity_id:
             keys = f"W/S scroll  P prompt  {money}  Esc back  q quit"
         elif screen.focus == "overview":
+            models = "M fewer models" if nav.models_expanded else "M models"
             if node.subagents:
-                keys = f"Tab activity  W/S move  E/Enter open subagent  {money}  Esc back  q quit"
+                keys = f"Tab activity  W/S move  E/Enter open subagent  {money}  {models}  Esc back  q quit"
             else:
-                keys = f"Tab activity  {money}  Esc back  q quit"
+                keys = f"Tab activity  {money}  {models}  Esc back  q quit"
         else:
             keys = f"Tab overview  W/S move  E/Enter details  {money}  Esc back  q quit"
     elif nav.period and not nav.stack:
-        keys = f"W/S move  E/Enter open thread  {money}  G split  Esc home  q quit"
+        models = "M fewer models" if nav.models_expanded else "M models"
+        keys = f"W/S move  E/Enter open thread  {money}  {models}  G split  Esc home  q quit"
     else:
-        keys = f"Tab section  W/S move  E/Enter open  {money}  q quit"
+        chats = "M T3 chats" if nav.chats_tab == "external" else "M other chats"
+        if nav.chats_tab == "external" and nav.home_focus == "threads":
+            keys = f"Tab section  {chats}  {money}  q quit"  # the summary has nothing to move to or open
+        else:
+            keys = f"Tab section  W/S move  E/Enter open  {chats}  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -714,7 +693,8 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     tail = Text()
     tail.append("  ")
     tail.append(node.status.upper(), style=style or "bold")
-    title = Text(f"{node.title} ({node.thread_id[:8]})", style=style or "bold")
+    ident = node.native_id if node.thread_id.startswith(SESSION_PREFIX) and node.native_id else node.thread_id
+    title = Text(f"{node.title} ({ident[:8]})", style=style or "bold")
     total = _agent_total(node, measure)
     unit = (" est." if total.startswith("$") else "") if measure == "usd" else " tokens"
     total_text = f"  ·  Total {total}{unit}"
@@ -749,7 +729,7 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
             title,
             child.model or "unknown",
             str(m.step_count),
-            _agent_total(child, measure),
+            magnitude_text(_agent_total(child, measure)),
             format_duration(m.duration_seconds),
             style=SELECTED_ROW_STYLE if highlighted else "",
         )
@@ -833,11 +813,12 @@ def _activity_tab_body(
 
 def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int,
                      graph_full: int, graph_natural: int, children: int,
-                     has_samples: bool, syncing: bool = False) -> dict:
+                     has_samples: bool, syncing: bool = False, expanded: bool = False) -> dict:
     """Allocate overview lines in display priority order."""
     providers = sum(1 for tokens in stats.provider_tokens.values() if tokens.total > 0)
     pm_rows = 0 if syncing else provider_model_row_count(stats, max_rows=max(1, providers))
     # Syncing replaces the table with a single status line.
+    # identity + strip, scope grid (header + 2 rows), section rules, kind bar
     fixed = 2 + 3 + (4 if children else 3) + (0 if syncing else 1)
     fixed += 1 if syncing else 1 + pm_rows
     sub_rows = 1 if children else 0
@@ -856,10 +837,10 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
         legend = True
         spare -= legend_lines
     if not syncing:
-        full_rows = provider_model_row_count(stats, max_rows=10**6)
+        full_rows = provider_model_row_count(stats, max_rows=10**6, expanded=expanded)
         # A model group may need multiple rows before any additional rows appear.
         for limit in range(pm_rows + 1, full_rows + 1):
-            count = provider_model_row_count(stats, max_rows=limit)
+            count = provider_model_row_count(stats, max_rows=limit, expanded=expanded)
             if count - pm_rows <= spare:
                 spare -= count - pm_rows
                 pm_rows = count
@@ -906,7 +887,8 @@ def _overview_body(
     graph_natural = max(graph_full, len(context_graph_lines(node, inner_width, plot_rows)))
     legend_count = len(breakdown_lines(stats, nav.measure, inner_width, scope="this chat's", headline_on=False, legend="compact")) - 1
     alloc = _overview_budget(inner_height, stats, legend_count, graph_min, graph_full,
-                             graph_natural, len(children), bool(node.context_samples), syncing)
+                             graph_natural, len(children), bool(node.context_samples), syncing,
+                             expanded=nav.models_expanded)
     block = [] if syncing else breakdown_lines(stats, nav.measure, inner_width, scope="this chat's",
                                                 headline_on=alloc["headline"],
                                                 legend="compact" if alloc["legend"] else "none")
@@ -918,7 +900,8 @@ def _overview_body(
     if syncing:
         body.append(Text("syncing…", style="dim"))
     else:
-        table = build_provider_model_table(stats, nav.measure, inner_width, max_rows=alloc["pm_rows"], show_header=True)
+        table = build_provider_model_table(stats, nav.measure, inner_width, max_rows=alloc["pm_rows"], show_header=True,
+                                           expanded=nav.models_expanded)
         body.append(Viewport(table, height=1 + alloc["pm_rows"], width=inner_width))
     if children:
         lines = 1 + alloc["sub_rows"]
@@ -1000,6 +983,73 @@ def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry,
     ]
 
 
+def _chats_tab_strip(nav: NavigationState, t3_count: int, other_count: int | None, width: int) -> Text:
+    """Two views of the home chat section, switched with M: T3 chats, and chats run anywhere else."""
+    other = f"Other ({other_count})" if other_count is not None else "Other (…)"
+    strip = Text()
+    for key, label in (("threads", f"T3 ({t3_count})"), ("external", other)):
+        if key == nav.chats_tab:
+            strip.append(f"▌ {label}", style="bold cyan")
+        else:
+            strip.append(f"  {label}", style="dim")
+        strip.append("   ")
+    return _fit(strip, width)
+
+
+def _chats_body(roots, nav: NavigationState, inner_height: int, inner_width: int, snapshot, usage=None, syncing: bool = False) -> Text:
+    """The home Chats section: view strip, then the T3 chat list or the Other summary."""
+    external = usage.external if usage is not None else None
+    body = Text()
+    body.append_text(_chats_tab_strip(nav, len(roots), len(external) if external is not None else None, inner_width))
+    body.append("\n")
+    rows = max(1, inner_height - 1)
+    focused = nav.home_focus == "threads"
+    if nav.chats_tab == "external":
+        body.append_text(_external_summary_body(usage, nav, inner_width, focused))
+    else:
+        body.append_text(_root_list_body(roots, nav, rows, inner_width, snapshot, focused, usage, syncing))
+    return body
+
+
+def _total_label(total, measure: str) -> str:
+    """A total in the active measure; spend with no list price reads 'unpriced', not $0."""
+    if measure == "usd" and total.cost.total <= 0 and total.cost.unpriced_tokens:
+        return "unpriced"
+    return format_measure(total.value(measure), measure)
+
+
+def _external_summary_body(usage, nav: NavigationState, inner_width: int, focused: bool) -> Text:
+    """Chats run outside T3 (CLI, SDK), as one lifetime total per provider and a grand total."""
+    body = Text()
+    unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
+    n = len(usage.external) if usage is not None else 0
+    count = f"{n} chat{'' if n == 1 else 's'} · " if usage is not None else ""
+    body.append_text(section_rule("Other chats", inner_width, note=count + unit, focused=focused))
+    body.append("\n")
+    if usage is None:
+        body.append("Loading chats…\n", style="italic")
+        return body
+    if not usage.external_by_provider:
+        body.append("No chats outside T3 found.\n", style="italic")
+        return body
+    rows = [(Text(f"{PROVIDER_GLYPHS.get(family, '░')} ", style=PROVIDER_STYLES.get(family, "")), family, _total_label(total, nav.measure))
+            for family, total in usage.external_by_provider.items()]
+    grand = format_measure(usage.external_value(nav.measure), nav.measure)
+    if nav.measure == "usd" and usage.external_value("usd") <= 0 and any(
+            t.cost.unpriced_tokens for t in usage.external_by_provider.values()):
+        grand = "unpriced"
+    rows.append((Text("  "), "Total", grand))
+    for glyph, label, value in rows:
+        line = Text("  ")
+        line.append_text(glyph)
+        line.append(label, style="bold" if label == "Total" else "")
+        line.append(" " * max(1, inner_width - line.cell_len - len(value)))
+        line.append_text(magnitude_text(value))
+        body.append_text(_fit(line, inner_width))
+        body.append("\n")
+    return body
+
+
 def _root_list_body(roots: list[AppThreadRecord], nav: NavigationState, inner_height: int, inner_width: int, snapshot, focused: bool, usage=None, syncing: bool = False) -> Text:
     body = Text()
     visible_rows = max(1, inner_height - 1)
@@ -1009,20 +1059,22 @@ def _root_list_body(roots: list[AppThreadRecord], nav: NavigationState, inner_he
     nav.list_scroll = start
     shown = len(roots[start : start + visible_rows])
     note = activity_range_label(start, shown, len(roots)) + (" · lifetime est. $" if nav.measure == "usd" else " · lifetime tokens")
-    body.append_text(section_rule("Chats", inner_width, note=note, focused=focused))
+    body.append_text(section_rule("T3 chats", inner_width, note=note, focused=focused))
     body.append("\n")
     if not roots:
         body.append("No app threads found. Waiting for activity.\n", style="italic")
     for root in roots[start : start + visible_rows]:
-        # Only the focused section shows its selection; the cursor is kept for when focus returns.
-        is_selected = focused and root.thread_id == nav.selected_id
+        # The pointer always marks the selection; only the focused section highlights it.
+        is_pointed = root.thread_id == nav.selected_id
+        is_selected = focused and is_pointed
         pt = snapshot.get_provider_thread(root.thread_id) if snapshot else None
         status = pt.status if pt else getattr(root, "status", "idle")
         line = Text()
-        line.append("▶ " if is_selected else "  ", style="bold cyan")
+        line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
         suffix = Text(f"  [{root.model or 'unknown'}]", style="dim")  # optional metadata
         row = usage.all_time.get(root.thread_id) if usage is not None else None
-        total = Text("  " + (_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—")))
+        total = Text("  ")
+        total.append_text(magnitude_text(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—")))
         title = Text(root.title or root.thread_id, style="" if is_selected else (get_status_style(status) or "bold"))
         room = inner_width - 2 - total.cell_len
         if room - suffix.cell_len < 12:
@@ -1039,79 +1091,34 @@ def _root_list_body(roots: list[AppThreadRecord], nav: NavigationState, inner_he
     return body
 
 
-def _parse_utc(value: str | None) -> datetime | None:
-    """T3 timestamps are UTC; treat a missing offset as UTC and bad text as absent."""
-    try:
-        parsed = datetime.fromisoformat(value) if value else None
-    except ValueError:
-        return None
-    if parsed is not None and parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed
-
-
-def _home_body(roots, summary, usage, nav, running_ids, snapshot, inner_height, inner_width, now, syncing=False):
-    card = []
-    if summary:
-        turns = snapshot.provider_turns_by_thread.get(summary.thread_id, []) if snapshot else []
-        running = next((t for t in reversed(turns) if t.status == "running" and t.started_at), None)
-        started = _parse_utc(running.started_at) if running else None
-
-        status = summary.status or "idle"
-        status_text = status.upper()
-        if started:
-            status_text += " " + format_duration(max(0.0, (now - started).total_seconds()))
-        line = Text(f"{status_text}  {summary.title or summary.thread_id[:8]}", style=get_status_style(status) or "bold")
-        line.append(f"  ·  {summary.model or 'unknown'}")
-        if inner_width >= 90:
-            line.append("  ·  " + (summary.driver or "unknown"))
-        card.append(line)
-
-        context_line = Text("Context  ")
-        context_line.append_text(Text.from_markup(render_context_bar(summary.context_used_tokens, summary.context_limit, 10)))
-        card.append(context_line)
-
-        if getattr(summary, "store_state", "ready") == "syncing":
-            card.append(Text("Spent    syncing…"))
-        else:
-            c = node_cost(summary)
-            cost = "unpriced" if (c.total <= 0 and c.unpriced_tokens) else (format_usd(c.total) + " est.")
-            rollup = getattr(summary, "rollup_metrics", None)
-            total_tokens = rollup.total_tokens if rollup else 0
-            spent = f"Spent    {format_tokens(total_tokens)} tokens  ·  {cost}"
-            n = rollup.total_subagents if rollup else 0
-            if n > 0:
-                spent += f"  ·  incl. {n} subagent{'s' if n != 1 else ''}"
-            card.append(Text(spent))
-
-        if summary.steps:
-            card.append(Text("Act: " + (summary.steps[-1].action_summary or ""), style="magenta"))
-        children = [c for c in summary.subagents if c.status == "running"]
-        if children:
-            card.append(Text(f"Subagents: {len(children)} running — " + ", ".join(c.title or c.thread_id for c in children)))
-        others = len([i for i in (running_ids or []) if i != summary.thread_id])
-        if others:
-            card.append(Text(f"+{others} other thread{'s' if others != 1 else ''} running", style="dim"))
-    else:
-        card.append(Text("No active app threads"))
-    card = card[:max(1, inner_height - 8)]
-    result = [section_rule("Live", inner_width), *(_fit(line, inner_width) for line in card)]
+def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
+    # The limits section only shows while the thread list keeps a few rows.
+    limit_rows = limit_lines(limits, now, inner_width) if limits is not None else []
+    if limit_rows and inner_height - (len(limit_rows) + 1) < 12:
+        limit_rows = []
+    result = []
+    if limit_rows:
+        result.append(section_rule("Limits", inner_width, note="5h · week"))
+        result.extend(limit_rows)
     result.append(section_rule("Usage", inner_width, note="est. $" if nav.measure == "usd" else "tokens", focused=nav.home_focus == "usage"))
     for key in ("today", "week", "month"):
         selected = key == nav.selected_period
         total = format_measure(usage.periods[key].total_value(nav.measure), nav.measure) if usage else "…"
-        line = Text(("▶ " if selected else "  ") + PERIOD_LABELS[key].ljust(11))
+        line = Text()
+        line.append("▶ " if selected else "  ", style="bold cyan" if nav.home_focus == "usage" else "dim")
+        line.append(PERIOD_LABELS[key].ljust(11))
         if usage:
             window = usage.periods[key].window
             last_day = window.end - timedelta(days=1)
             date_range = f"{window.start:%b %d}" if key == "today" else f"{window.start:%b %d}–{last_day:%b %d}"
             if line.cell_len + len(date_range) + len(total) + 2 <= inner_width:
                 line.append(date_range, style="dim")
-        line.append(" " * max(1, inner_width - line.cell_len - len(total)) + total)
+        line.append(" " * max(1, inner_width - line.cell_len - len(total)))
+        line.append_text(magnitude_text(total))
         if selected and nav.home_focus == "usage":
             line.stylize(SELECTED_ROW_STYLE)
         result.append(_fit(line, inner_width))
-    result.append(_root_list_body(roots, nav, max(1, inner_height - len(result)), inner_width, snapshot, nav.home_focus == "threads", usage, syncing))
+    result.append(_chats_body(roots, nav, max(1, inner_height - len(result)), inner_width, snapshot, usage, syncing))
     return result
 
 
@@ -1154,9 +1161,10 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list:
         graph = usage_graph_lines(p, inner_width, plot_rows, now, split=nav.graph_split, measure=nav.measure)
     show_header = 1 + 1 + len(graph) + 1 + 1 + thinking_lines + min_pm_rows + 4 <= inner_height_rest
     fixed_lines = 1 + 1 + 1 + int(show_header) + thinking_lines + 1
-    pm_rows = max(min_pm_rows, min(provider_model_row_count(p.stats, 10**6), inner_height_rest - len(graph) - fixed_lines - 3))
-    pm_rows = provider_model_row_count(p.stats, pm_rows)  # rows actually drawn; a collapsed group can leave the cap unused
-    table = build_provider_model_table(p.stats, nav.measure, inner_width, max_rows=pm_rows, show_header=show_header)
+    expanded = nav.models_expanded
+    pm_rows = max(min_pm_rows, min(provider_model_row_count(p.stats, 10**6, expanded), inner_height_rest - len(graph) - fixed_lines - 3))
+    pm_rows = provider_model_row_count(p.stats, pm_rows, expanded)  # rows actually drawn; a collapsed group can leave the cap unused
+    table = build_provider_model_table(p.stats, nav.measure, inner_width, max_rows=pm_rows, show_header=show_header, expanded=expanded)
     thinking_line = None
     if p.stats.thinking_tokens > 0:
         entries = [f"Thinking {format_tokens(p.stats.thinking_tokens)} (included in output)"]
@@ -1192,7 +1200,8 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list:
         line.append(" " * (title_w - title.cell_len))
         line.append_text(_fit(Text("  " + providers, style="dim"), 2 + provider_w) if provider_w else Text())
         line.append(" " * max(0, inner_width - token_w - line.cell_len))
-        line.append(tokens.rjust(token_w))
+        line.append(" " * (token_w - len(tokens)))
+        line.append_text(magnitude_text(tokens))
         result.append(_fit(line, inner_width))
     if not threads:
         result.append(Text("No usage recorded", style="italic"))
@@ -1202,17 +1211,17 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list:
 def _browser_frame(
     roots: list[AppThreadRecord],
     node: ThreadTelemetryNode | None,
-    summary: ThreadTelemetryNode | None,
     nav: NavigationState,
     height: int,
     width: int,
     max_steps: int = 20,
     snapshot=None,
-    *, usage: UsageReport | None = None, now: datetime | None = None, running_ids: list[str] | None = None, syncing: bool = False,
+    *, usage: UsageReport | None = None, now: datetime | None = None, syncing: bool = False,
+    limits: list[LimitRow] | None = None,
 ) -> Layout:
     """Construct Rich Layout bounded strictly to (height, width).
 
-    One strip line for the followed root, a bordered body, one footer line.
+    One limits strip, a bordered body, and one footer line.
     """
     inner_height = max(1, height - 4)
     inner_width = max(10, width - 4)
@@ -1243,7 +1252,7 @@ def _browser_frame(
         body_panel = Panel(Group(*_period_body(usage, nav, inner_height, inner_width, now or datetime.now().astimezone())), title=Text(PERIOD_LABELS[nav.period], style="bold cyan"), box=box.ROUNDED, expand=True)
     else:
         body_panel = Panel(
-            Group(*_home_body(roots, summary, usage, nav, running_ids, snapshot, inner_height, inner_width, now or datetime.now().astimezone(), syncing)),
+            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, now or datetime.now().astimezone(), syncing, limits)),
             title="[bold]App Threads[/]",
             box=box.ROUNDED,
             expand=True,
@@ -1251,8 +1260,7 @@ def _browser_frame(
 
     today = now or datetime.now().astimezone()
     # "%-d" (no zero padding) is not portable, so the day goes in separately.
-    home_title = f"t3-top · Home · {today:%a} {today.day} {today:%b}"
-    header = _root_strip(summary, width) if nav.stack or nav.period else _fit(Text(home_title, style="bold"), width)
+    header = limits_strip(limits, today, width, suffix=f"{today:%a} {today.day} {today:%b}")
     return _assemble_frame(header, body_panel, _footer_line(nav, node, width))
 
 
@@ -1276,6 +1284,19 @@ def main(argv: list[str] | None = None) -> int:
     problem = t3_state_problem(t3_dir)
     if problem and not args.json:
         print(f"t3-top: {problem}", file=sys.stderr)
+
+    if args.limits:
+        now = datetime.now().astimezone()
+        poller = None if offline_mode(args.offline) else default_poller(t3_dir)
+        if poller is not None:
+            poller.poll_once()
+        rows = LimitsReader(t3_dir, agy=poller).read(now)
+        if args.json:
+            print(json.dumps([r.to_dict(now) for r in rows], indent=2))
+        else:
+            for line in limit_lines(rows, now, console.width):
+                console.print(line)
+        return 0
 
     if args.sessions or args.sync or args.list or args.json or args.once:
         store, snapshot = _synced_store(args, t3_dir)

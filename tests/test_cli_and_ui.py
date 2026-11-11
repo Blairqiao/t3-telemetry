@@ -36,9 +36,61 @@ def test_format_tokens():
     assert format_tokens(999) == "999"
     assert format_tokens(1000) == "1.0k"
     assert format_tokens(1540) == "1.5k"
-    assert format_tokens(999_999) == "1000.0k"
+    # Decimals drop as values grow, so millions are never narrower than thousands.
+    assert format_tokens(99_949) == "99.9k"
+    assert format_tokens(99_950) == "100k"
+    assert format_tokens(146_300) == "146k"
+    assert format_tokens(999_499) == "999k"
+    assert format_tokens(999_999) == "1.00M"
     assert format_tokens(1_000_000) == "1.00M"
     assert format_tokens(1_048_576) == "1.05M"
+    assert format_tokens(9_994_999) == "9.99M"
+    assert format_tokens(41_800_000) == "41.8M"
+    assert format_tokens(231_090_000) == "231.1M"
+    assert len(format_tokens(146_300)) < len(format_tokens(3_120_000))
+    # Billions
+    assert format_tokens(999_949_999) == "999.9M"
+    assert format_tokens(999_950_000) == "1.00B"
+    assert format_tokens(1_000_000_000) == "1.00B"
+    assert format_tokens(1_250_000_000) == "1.25B"
+    assert format_tokens(9_994_999_999) == "9.99B"
+    assert format_tokens(9_995_000_000) == "10.0B"
+    assert format_tokens(12_400_000_000) == "12.4B"
+    assert format_tokens(231_090_000_000) == "231.1B"
+
+
+def test_magnitude_text_styles_by_unit():
+    from t3_telemetry.ui import TOKEN_MILLIONS_STYLE, magnitude_text, token_text
+
+    billions = token_text(1_250_000_000)
+    assert billions.plain == "1.25B"
+    assert [(span.start, span.end, span.style) for span in billions.spans] == [(0, 5, "bold")]
+    millions = token_text(3_120_000)
+    assert millions.plain == "3.12M"
+    assert TOKEN_MILLIONS_STYLE == "bold"
+    assert [(span.start, span.end, span.style) for span in millions.spans] == [(0, 5, "bold")]
+    assert token_text(146_300).plain == "146k" and not token_text(146_300).spans
+    small = token_text(850)
+    assert small.plain == "850" and small.spans[0].style == "dim"
+    approx = magnitude_text("2.50M~")
+    assert approx.plain == "2.50M~" and any(span.style == TOKEN_MILLIONS_STYLE for span in approx.spans)
+    approx_b = magnitude_text("1.50B~")
+    assert approx_b.plain == "1.50B~" and any(span.style == TOKEN_MILLIONS_STYLE for span in approx_b.spans)
+    for other in ("$2.04", "unpriced", "syncing…", "—"):
+        assert magnitude_text(other).plain == other and not magnitude_text(other).spans
+
+
+def test_format_axis_tokens():
+    from t3_telemetry.ui import format_axis_tokens
+
+    assert format_axis_tokens(0) == "0"
+    assert format_axis_tokens(500) == "500"
+    assert format_axis_tokens(2500) == "2.5k"
+    assert format_axis_tokens(100_000) == "100k"
+    assert format_axis_tokens(1_000_000) == "1M"
+    assert format_axis_tokens(2_500_000) == "2.5M"
+    assert format_axis_tokens(1_000_000_000) == "1B"
+    assert format_axis_tokens(2_500_000_000) == "2.5B"
 
 
 def test_format_duration():
@@ -56,19 +108,19 @@ def test_render_context_bar():
     # Green (< 60%)
     bar_green = render_context_bar(300_000, 1_000_000, width=20)
     assert "green" in bar_green
-    assert "300.0k / 1.00M" in bar_green
+    assert "300k / 1.00M" in bar_green
     assert "30.0%" in bar_green
 
     # Yellow (60% - 85%)
     bar_yellow = render_context_bar(700_000, 1_000_000, width=20)
     assert "yellow" in bar_yellow
-    assert "700.0k / 1.00M" in bar_yellow
+    assert "700k / 1.00M" in bar_yellow
     assert "70.0%" in bar_yellow
 
     # Red (> 85%)
     bar_red = render_context_bar(900_000, 1_000_000, width=20)
     assert "red" in bar_red
-    assert "900.0k / 1.00M" in bar_red
+    assert "900k / 1.00M" in bar_red
     assert "90.0%" in bar_red
 
     # Zero max tokens edge case
@@ -461,7 +513,7 @@ def test_cli_json_not_found(synthetic_t3_dir: Path, capsys: pytest.CaptureFixtur
 
 def test_cli_live_loop_max_iterations(synthetic_t3_dir: Path):
     parser = build_parser()
-    args = parser.parse_args(["--no-store", "--t3-dir", str(synthetic_t3_dir), "--no-follow", "--interval", "0.01"])
+    args = parser.parse_args(["--no-store", "--t3-dir", str(synthetic_t3_dir), "--interval", "0.01"])
     buf = io.StringIO()
     test_console = Console(file=buf, width=120, color_system=None)
     # Live loop with _max_iterations=2 must exit cleanly with code 0
@@ -644,7 +696,7 @@ def test_event_loop_same_root_build_reuse(
     adapter = ScriptedAdapter(["q"])
     run_live_loop(args, _adapter=adapter, _max_iterations=1, _live_cls=lambda **kw: CaptureLive())
 
-    # th-root-alpha is both summary and selected root, so it must be built once per poll
+    # th-root-alpha is the selected root, so it must be built once per poll
     assert build_counts.get("th-root-alpha") == 1
 
 
@@ -704,42 +756,6 @@ def test_event_loop_selected_follow_pin_independence(synthetic_t3_dir: Path):
     assert "Beta Architecture Design" in out
 
 
-def test_event_loop_pinning_with_no_follow(synthetic_t3_dir: Path):
-    db_file = synthetic_t3_dir / "statev2.sqlite"
-    args = build_parser().parse_args(
-        ["--no-store", "--t3-dir", str(synthetic_t3_dir), "--no-follow", "--interval", "1.0"]
-    )
-    capture = CaptureLive()
-
-    t = 0.0
-
-    class PinAdapter(TerminalAdapter):
-        def __init__(self):
-            self.calls = 0
-
-        def read_key(self, timeout):
-            nonlocal t
-            self.calls += 1
-            if self.calls == 1:
-                conn = sqlite3.connect(db_file)
-                conn.execute(
-                    "UPDATE orchestration_v2_projection_threads SET updated_at = '2026-11-03T11:00:00Z' WHERE thread_id = 'th-root-beta'"
-                )
-                conn.commit()
-                conn.close()
-                t += 2.0
-                return None
-            return "q"
-
-    run_live_loop(
-        args, _adapter=PinAdapter(), _clock=lambda: t, _max_iterations=2, _live_cls=lambda **kw: capture
-    )
-    frame2 = capture.updates[-1]
-    buf = io.StringIO()
-    Console(file=buf, width=80, height=24).print(frame2)
-    out = buf.getvalue()
-    # Pinned to Alpha, so Alpha stays in summary header
-    assert "Alpha Implementation" in out
 
 
 def test_event_loop_cleanup_on_interrupt_and_error(synthetic_t3_dir: Path):
@@ -807,7 +823,8 @@ def test_activity_isolation_parent_child_grandchild():
     nav.enter()
 
     # 1. Render Parent View: Only parent's own steps appear, NOT child or grandchild steps
-    layout_parent = _browser_frame([], node=parent, summary=parent, nav=nav, height=30, width=100)
+    nav.current_screen.focus = "activity"
+    layout_parent = _browser_frame([], node=parent, nav=nav, height=30, width=100)
     buf_p = io.StringIO()
     Console(file=buf_p, width=100, height=30).print(layout_parent)
     out_p = buf_p.getvalue()
@@ -817,7 +834,7 @@ def test_activity_isolation_parent_child_grandchild():
 
     # 2. Render Child View: Only child's own steps appear
     nav.stack.append(ScreenState(node_id="th-child", title="Child Node", focus="activity"))
-    layout_child = _browser_frame([], node=child, summary=None, nav=nav, height=30, width=100)
+    layout_child = _browser_frame([], node=child, nav=nav, height=30, width=100)
     buf_c = io.StringIO()
     Console(file=buf_c, width=100, height=30).print(layout_child)
     out_c = buf_c.getvalue()
@@ -827,7 +844,7 @@ def test_activity_isolation_parent_child_grandchild():
 
     # 3. Render Grandchild View: Only grandchild's own steps appear
     nav.stack.append(ScreenState(node_id="th-grandchild", title="Grandchild Node", focus="activity"))
-    layout_gc = _browser_frame([], node=grandchild, summary=None, nav=nav, height=30, width=100)
+    layout_gc = _browser_frame([], node=grandchild, nav=nav, height=30, width=100)
     buf_gc = io.StringIO()
     Console(file=buf_gc, width=100, height=30).print(layout_gc)
     out_gc = buf_gc.getvalue()
@@ -850,7 +867,7 @@ def test_missing_child_telemetry_renders_usable_screen():
     nav = NavigationState()
     nav.stack = [ScreenState(node_id="th-empty-child", title=empty_child.title, focus="activity")]
 
-    layout = _browser_frame([], node=empty_child, summary=empty_child, nav=nav, height=24, width=80)
+    layout = _browser_frame([], node=empty_child, nav=nav, height=24, width=80)
     buf = io.StringIO()
     Console(file=buf, width=80, height=24).print(layout)
     out = buf.getvalue()
@@ -989,13 +1006,13 @@ def test_live_renderer_scopes_running_with_exact_turn():
     nav.reconcile(["th-running-prov"])
     nav.enter()
 
-    layout = _browser_frame([], node=node, summary=node, nav=nav, height=28, width=100)
+    layout = _browser_frame([], node=node, nav=nav, height=28, width=100)
     buf = io.StringIO()
     Console(file=buf, width=100, height=28).print(layout)
     out = buf.getvalue()
 
-    # Scope 1: Current turn (running)
-    assert "Current turn (running)" in out
+    # The turn row is gone; the grid shows the chat and its rollup only.
+    assert "Current turn" not in out
     # Scope 2: Whole chat · this agent
     assert "Whole chat · this agent" in out
     # Scope 3: Chat + subagents
@@ -1003,13 +1020,12 @@ def test_live_renderer_scopes_running_with_exact_turn():
 
     nav.current_screen.focus = "activity"
     buf = io.StringIO()
-    Console(file=buf, width=100, height=28).print(_browser_frame([], node=node, summary=node, nav=nav, height=28, width=100))
+    Console(file=buf, width=100, height=28).print(_browser_frame([], node=node, nav=nav, height=28, width=100))
     out = buf.getvalue()
 
-    # Activity stream shows explicit Provider turn #N and unknown tool when none provided
+    # Activity stream shows explicit Provider turn #N when no tools are provided.
     assert "Provider turn #1" in out
     assert "Provider turn #2" in out
-    assert "unknown" in out
 
 
 def test_live_renderer_scopes_idle_with_unavailable_turn():
@@ -1055,23 +1071,21 @@ def test_live_renderer_scopes_idle_with_unavailable_turn():
     nav.reconcile(["th-idle-agy"])
     nav.enter()
 
-    layout = _browser_frame([], node=node, summary=node, nav=nav, height=28, width=100)
+    layout = _browser_frame([], node=node, nav=nav, height=28, width=100)
     buf = io.StringIO()
     Console(file=buf, width=100, height=28).print(layout)
     out = buf.getvalue()
 
-    # Scope 1: Latest completed turn (idle) with unavailable
-    assert "Latest completed turn (idle)" in out
-    assert "unavailable" in out
-    # Scope 2: Whole chat · this agent
+    # No turn row and no step counts in the usage grid.
+    assert "Latest completed turn" not in out
     assert "Whole chat · this agent" in out
-    assert "2 steps" in out
+    assert "2 steps" not in out
     # Scope 3: Chat + subagents
     assert "Chat + subagents" in out
 
     nav.current_screen.focus = "activity"
     buf = io.StringIO()
-    Console(file=buf, width=100, height=28).print(_browser_frame([], node=node, summary=node, nav=nav, height=28, width=100))
+    Console(file=buf, width=100, height=28).print(_browser_frame([], node=node, nav=nav, height=28, width=100))
     out = buf.getvalue()
 
     # Steps have compact #N identity and correct action summary
@@ -1111,7 +1125,7 @@ def test_render_context_graph_states_and_transitions():
     assert "Measured" in out
     assert "Current: 25.0k" in out
     assert "Peak: 75.0k" in out
-    assert "Limit: 200.0k" in out
+    assert "Limit: 200k" in out
     assert "Context drop" in out
     assert "10:01:00" in out
     assert "10:02:15" in out
@@ -1244,7 +1258,7 @@ def test_browser_frame_60x24_usability():
     nav.enter()
 
     # Construct frame at strict 60x24
-    layout = _browser_frame([], node=parent, summary=parent, nav=nav, height=24, width=60)
+    layout = _browser_frame([], node=parent, nav=nav, height=24, width=60)
     buf = io.StringIO()
     Console(file=buf, width=60, height=24, color_system=None).print(layout)
     out = buf.getvalue()
@@ -1252,70 +1266,32 @@ def test_browser_frame_60x24_usability():
     # Verify all components render cleanly within 60x24
     assert "Parent Orchestrator" in out
     assert "RUNNING" in out
-    assert "Current turn (running)" in out
     assert "Whole chat · this agent" in out
     assert "Subagents" in out
     assert "Worker Subage" in out
     assert "Activity" in out
-    assert "Context:" in out
+    assert "Context" in out
 
 
-def test_scope_label_completed_and_failed_polish():
-    """Scope label displays Latest completed turn (without idle) for failed and completed statuses."""
+def test_scope_grid_has_two_scopes_and_no_step_counts():
+    """The usage grid lists the chat and chat + subagents, with tokens and time only."""
     from t3_telemetry.models import ThreadTelemetryNode, TokenMetricsSummary, TurnMetrics
     from t3_telemetry.ui import build_scopes_summary
 
-    sm = TokenMetricsSummary(step_count=1, input_tokens=1000, output_tokens=200)
-
-    # 1. Completed status
-    node_comp = ThreadTelemetryNode(
-        thread_id="t-comp",
-        title="Completed Thread",
-        driver="codex",
-        provider_instance_id="codex",
-        model="gpt-5-codex",
-        status="completed",
-        self_metrics=sm,
-        rollup_metrics=sm,
+    sm = TokenMetricsSummary(step_count=3, input_tokens=1000, output_tokens=200)
+    node = ThreadTelemetryNode(
+        thread_id="t-comp", title="Completed Thread", driver="codex", provider_instance_id="codex",
+        model="gpt-5-codex", status="completed", self_metrics=sm, rollup_metrics=sm,
         current_turn_metrics=TurnMetrics(ordinal=1, status="completed", availability="available", input_tokens=1000, output_tokens=200),
     )
-    lines_comp = build_scopes_summary(node_comp, width=60)
-    comp_text = " ".join(line.plain for line in lines_comp)
-    assert "Latest completed turn:" in comp_text
-    assert "(idle)" not in comp_text
-
-    # 2. Failed status
-    node_failed = ThreadTelemetryNode(
-        thread_id="t-fail",
-        title="Failed Thread",
-        driver="codex",
-        provider_instance_id="codex",
-        model="gpt-5-codex",
-        status="failed",
-        self_metrics=sm,
-        rollup_metrics=sm,
-        current_turn_metrics=TurnMetrics(ordinal=1, status="failed", availability="available", input_tokens=1000, output_tokens=200),
-    )
-    lines_fail = build_scopes_summary(node_failed, width=60)
-    fail_text = " ".join(line.plain for line in lines_fail)
-    assert "Latest completed turn:" in fail_text
-    assert "(idle)" not in fail_text
-
-    # 3. Idle status preserves (idle)
-    node_idle = ThreadTelemetryNode(
-        thread_id="t-idle",
-        title="Idle Thread",
-        driver="codex",
-        provider_instance_id="codex",
-        model="gpt-5-codex",
-        status="idle",
-        self_metrics=sm,
-        rollup_metrics=sm,
-    )
-    lines_idle = build_scopes_summary(node_idle, width=60)
-    idle_text = " ".join(line.plain for line in lines_idle)
-    assert "Latest completed turn (idle):" in idle_text
-
+    lines = [line.plain for line in build_scopes_summary(node, width=60)]
+    assert len(lines) == 3
+    assert lines[0].split() == ["Scope", "Tokens", "Time"]
+    assert lines[1].startswith("Whole chat · this agent") and "1.2k" in lines[1]
+    assert lines[2].startswith("Chat + subagents")
+    assert not any("turn" in line or "step" in line for line in lines)
+    # Numbers right-align in one column.
+    assert lines[1].index("1.2k") + 4 == lines[2].index("1.2k") + 4 == lines[0].index("Tokens") + 6
 
 
 def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_activity_visible():
@@ -1377,7 +1353,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     nav.current_screen.focus = "activity"
 
     # 1. 60x24 activity focus: Recent Activity and useful activity row are guaranteed visible
-    layout = _browser_frame([parent], node=parent, summary=parent, nav=nav, height=24, width=60)
+    layout = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
     buf = io.StringIO()
     Console(file=buf, width=60, height=24, force_terminal=True, color_system=None).print(layout)
     lines_act = buf.getvalue().splitlines()
@@ -1391,7 +1367,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
 
     # 2. Activity selection works: selecting an earlier entry brings it into view
     nav.current_screen.selected_activity_id = nav.current_screen.activity_ids[2]
-    layout_scrolled = _browser_frame([parent], node=parent, summary=parent, nav=nav, height=24, width=60)
+    layout_scrolled = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
     buf_scrolled = io.StringIO()
     Console(file=buf_scrolled, width=60, height=24, force_terminal=True, color_system=None).print(layout_scrolled)
     lines_scrolled = buf_scrolled.getvalue().splitlines()
@@ -1402,7 +1378,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     # 3. 60x24 subagents focus: selected child is visible with marker ▶ and Enter usable
     nav.tab()
     assert nav.current_screen.focus == "overview"
-    layout_sub = _browser_frame([parent], node=parent, summary=parent, nav=nav, height=24, width=60)
+    layout_sub = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
     buf_sub = io.StringIO()
     Console(file=buf_sub, width=60, height=24, force_terminal=True, color_system=None).print(layout_sub)
     lines_sub = buf_sub.getvalue().splitlines()
@@ -1412,7 +1388,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert "Activity" in out_sub
 
     # 4. 120x40 geometry: both subagents and activity tables fully visible
-    layout_120 = _browser_frame([parent], node=parent, summary=parent, nav=nav, height=40, width=120)
+    layout_120 = _browser_frame([parent], node=parent, nav=nav, height=40, width=120)
     buf_120 = io.StringIO()
     Console(file=buf_120, width=120, height=40, force_terminal=True, color_system=None).print(layout_120)
     lines_120 = buf_120.getvalue().splitlines()
@@ -1454,7 +1430,7 @@ def test_browser_frame_content_accessibility_with_long_model_and_title():
     nav.enter()
 
     # Strict 60x24 layout
-    layout_60 = _browser_frame([node], node=node, summary=node, nav=nav, height=24, width=60)
+    layout_60 = _browser_frame([node], node=node, nav=nav, height=24, width=60)
     buf_60 = io.StringIO()
     Console(file=buf_60, width=60, height=24, force_terminal=True, color_system=None).print(layout_60)
     lines_60 = buf_60.getvalue().splitlines()
@@ -1464,7 +1440,7 @@ def test_browser_frame_content_accessibility_with_long_model_and_title():
     assert "Providers & models" in out_60
 
     # 120x40 layout
-    layout_120 = _browser_frame([node], node=node, summary=node, nav=nav, height=40, width=120)
+    layout_120 = _browser_frame([node], node=node, nav=nav, height=40, width=120)
     buf_120 = io.StringIO()
     Console(file=buf_120, width=120, height=40, force_terminal=True, color_system=None).print(layout_120)
     lines_120 = buf_120.getvalue().splitlines()
@@ -1545,7 +1521,7 @@ def test_context_graph_example_scale_and_geometry():
         assert plot[-1].lstrip().startswith("0┤")
         assert plot[rows // 2].lstrip().startswith("50k┤")
         text = "\n".join(ln.plain for ln in lines)
-        assert "Limit: 200.0k" in text and "Current: 40.0k" in text and "Peak: 80.0k" in text
+        assert "Limit: 200k" in text and "Current: 40.0k" in text and "Peak: 80.0k" in text
     # 5 rows of 20k: 25k -> 1 full row, 80k -> 4, 40k -> 2.
     assert _column_heights(_plot(context_graph_lines(node, 116, 5), 5)) == [1, 4, 2]
 
@@ -1745,20 +1721,25 @@ def test_breakdown_lines_and_kpis():
                 console.print(line)
             rendered = output.getvalue().splitlines()
             assert all(len(line) <= w for line in rendered)
-            assert any("Cache read" in line for line in rendered)
+            assert any("Cache hit" in line for line in rendered)
             h = headline(stats, measure, "Main")
             expected_h = h if len(h) <= w else h[:w - 1] + "…"
             assert any(expected_h in line for line in rendered)
-            if w == 58:
-                assert not any("·" in line for line in rendered)
             if w == 118:
-                assert any("·" in line for line in rendered)
+                # Wide: the legend is a grid in bar order, and KPIs are named rows.
+                grid = next(line for line in rendered if "Cache hit" in line and "Total" in line)
+                assert grid.index("Cache hit") < grid.index("Cache write") < grid.index("Uncached") < grid.index("Output") < grid.index("Total")
+                assert any(line.startswith("Share") for line in rendered)
+                assert any(line.startswith("Cost") and "est. at API list prices" in line for line in rendered)
 
-    # kpi_lines with 5 items at width 58 keeps 4 (58 // 4 = 14; 58 // 5 = 11 drops one)
-    items5 = [Kpi(f"v{i}", f"label{i}") for i in range(5)]
+    # Narrow KPI grid: three name/value pairs per row, labels dropped, nothing lost.
+    items5 = [Kpi(f"v{i}", f"label{i}", f"n{i}") for i in range(5)]
     klines = kpi_lines(items5, 58)
-    values = klines[0].plain.split()
-    assert len(values) == 4
+    assert [line.plain.split() for line in klines] == [["n0", "v0", "n1", "v1", "n2", "v2"], ["n3", "v3", "n4", "v4"]]
+    # Wide: two per row with labels, columns aligned.
+    wide = kpi_lines(items5, 100)
+    assert len(wide) == 3 and "label0" in wide[0].plain
+    assert wide[0].plain.index("n1") == wide[1].plain.index("n3")
 
 
 def test_sync_creates_store_with_empty_roots(tmp_path, monkeypatch, capsys):
@@ -1900,12 +1881,12 @@ def test_overview_120x40_shows_usage_breakdown():
     nav = NavigationState()
     nav.reconcile([node.thread_id])
     nav.enter()
-    layout = _browser_frame([node], node=node, summary=node, nav=nav, height=40, width=120)
+    layout = _browser_frame([node], node=node, nav=nav, height=40, width=120)
     buf = io.StringIO()
     Console(file=buf, width=120, height=40, force_terminal=True, color_system=None).print(layout)
     output = buf.getvalue()
     assert "of this chat's tokens" in output
-    assert "Cache read" in output
+    assert "Cache hit" in output
 
 
 def test_provider_lines_mixed_and_single():
@@ -1939,7 +1920,7 @@ def test_syncing_scope_and_activity_placeholders():
     node.rollup_metrics.total_tokens = 0
     node.rollup_metrics.duration_seconds = 0
     node.rollup_metrics.total_subagents = 0
-    assert all("syncing…" in line.plain for line in build_scopes_summary(node))
+    assert all("syncing…" in line.plain for line in build_scopes_summary(node)[1:])
     assert activity_tokens_cell(MagicMock(), syncing=True) == "syncing…"
 
 
@@ -1953,18 +1934,31 @@ def test_provider_model_table_rows_and_widths():
     stats.add('claude-sonnet-5', None, 10, 20, 0, 5, False, family='Claude')
     stats.add('unknown-model', None, 10, 0, 0, 0, False, family='Codex')
     for width in (60, 80, 120):
-        table = build_provider_model_table(stats, 'tokens', width, max_rows=4)
+        table = build_provider_model_table(stats, 'tokens', width, max_rows=4, expanded=True)
         console = Console(width=width, record=True)
         console.print(table)
         output = console.export_text()
-        assert output.index('Claude') < output.index('└ claude-opus') < output.index('└ claude-sonnet') < output.index('Codex')
-        assert table.row_count == provider_model_row_count(stats, 4) == 4
+        assert output.index('▾ Claude · 2 models') < output.index('├ claude-opus') < output.index('└ claude-sonnet') < output.index('Codex')
+        assert table.row_count == provider_model_row_count(stats, 4, expanded=True) == 4
         assert len(output.splitlines()) == 5
+        # The expanded provider row is a label only: its totals live in the model rows.
+        header_row = next(line for line in output.splitlines() if '▾ Claude' in line)
+        assert header_row.replace('▾ Claude · 2 models', '').strip() == ''
+    # Collapsed (the default): one row of totals per provider, even with room to spare.
+    table = build_provider_model_table(stats, 'tokens', 120, max_rows=10)
+    console = Console(width=120, record=True)
+    console.print(table)
+    output = console.export_text()
+    assert '▸ Claude · 2 models' in output and 'claude-opus' not in output
+    assert table.row_count == provider_model_row_count(stats, 10) == 2
+    # Kind columns follow the Mix bar's order.
+    head = output.splitlines()[0]
+    assert head.index('Cache hit') < head.index('Cache write') < head.index('Uncached') < head.index('Output') < head.index('Total')
     table = build_provider_model_table(stats, 'usd', 120, max_rows=2)
     console = Console(width=120, record=True)
     console.print(table)
     output = console.export_text()
-    assert 'Claude · 2 models' in output
+    assert '▸ Claude · 2 models' in output
     assert '$' in output and 'unpriced' in output
     assert table.row_count == provider_model_row_count(stats, 2) == 2
     assert provider_model_row_count(UsageStats(), 2) == 1
@@ -1979,7 +1973,7 @@ def test_overview_budget_priorities_and_line_accounting():
     stats.add('claude-sonnet-5', None, 10, 20, 0, 5, False, family='Claude')
     stats.add('unknown-model', None, 10, 0, 0, 0, False, family='Codex')
     for height in (24, 40, 80):
-        budget = _overview_budget(height, stats, 2, 5, 5, 7, 4, True)
+        budget = _overview_budget(height, stats, 2, 5, 5, 7, 4, True, expanded=True)
         used = (2 + 3 + 4 + 1 + budget['headline'] + 2 * budget['legend']
                 + budget['graph'] + 1 + budget['pm_rows'] + 1 + budget['sub_rows'])
         assert used + budget['spare'] == height
@@ -2227,3 +2221,23 @@ def test_activity_tab_body_detailed_at_120_and_compact_at_60():
     assert "Out" not in out_60
     assert "Tokens" in out_60
 
+
+
+def test_usage_graph_axis_labels_are_evenly_spaced_and_legend_has_no_glyph():
+    from datetime import datetime, timezone
+    from t3_telemetry.prices import CostBreakdown
+    from t3_telemetry.store import TelemetryStore
+    from t3_telemetry.ui import usage_graph_lines
+    from t3_telemetry.usage import _add_to_period, build_store_usage_report
+
+    now = datetime(2026, 11, 20, 15, tzinfo=timezone.utc)
+    p = build_store_usage_report(TelemetryStore(":memory:"), now).periods["month"]
+    _add_to_period(p, 0, "Claude", "Main", (10, 100, 0, 5), CostBreakdown())
+    for width in (60, 80, 100, 120):
+        lines = usage_graph_lines(p, width, 4, now)
+        assert "(█)" not in lines[0].plain and "Claude" in lines[0].plain
+        axis = lines[-1].plain
+        starts = [i for i, ch in enumerate(axis) if ch.isdigit() and (i == 0 or axis[i - 1] == " ")]
+        gaps = {b - a for a, b in zip(starts, starts[1:])}
+        assert len(gaps) == 1, (width, axis)  # one stride: no 9 10 · 12 · 14 jumps
+        assert axis[starts[0]] == "1"

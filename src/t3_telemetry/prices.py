@@ -1,14 +1,15 @@
-# PRICES_CHECKED: 2026-11-05
+# PRICES_CHECKED: 2026-11-10
 # Sources: https://github.com/rsaryev/tokendoctor/blob/main/lib/prices.mjs (lib/prices.mjs; Claude checked
-# 2026-11-04 against https://platform.claude.com/docs/en/about-claude/pricing),
+# 2026-11-10 against https://platform.claude.com/docs/en/about-claude/pricing),
 # https://aistudio.google.com/docs/pricing, https://openai.com/index/gpt-6-1-sol/,
 # https://aitokenprice.com/pricing/gpt-6 (third-party, verify).
 from dataclasses import dataclass
 from datetime import date, datetime
 import re
 
-KINDS: tuple[str, ...] = ("cache_read", "cache_write", "output", "input")
-PRICES_CHECKED: str = "2026-11-05"
+# Display order everywhere (bars, legends, tables): the prompt kinds, then output.
+KINDS: tuple[str, ...] = ("cache_read", "cache_write", "input", "output")
+PRICES_CHECKED: str = "2026-11-10"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +38,9 @@ class CostBreakdown:
 
 
 _TABLE: dict[str, list[tuple[date | None, Rate]]] = {
+    "claude-fable-5-2": [(None, Rate(8, 40, 0.2, 10))],
     "claude-fable-5-1": [(None, Rate(10, 50, 0.25, 12.5))],
+    "claude-fable-5": [(None, Rate(10, 50, 0.25, 12.5))],
     "claude-opus-5-5": [(None, Rate(4, 20, 0.2, 5))],
     "claude-opus-5": [(None, Rate(5, 25, 0.5, 6.25))],
     **{f"claude-opus-4-{n}": [(None, Rate(5, 25, 0.5, 6.25))] for n in (5, 6, 7, 8)},
@@ -61,12 +64,73 @@ _LONG: dict[str, tuple[int, Rate]] = {
     "gpt-6-luna": (272_000, Rate(0.2, 0.75, 0.01, 0.125)),  # third-party, verify
 }
 
+_MODEL_ALIASES: dict[str, str] = {
+    "claude-sonnet": "claude-sonnet-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "claude-opus": "claude-opus-5-5",
+    "opus": "claude-opus-5-5",
+    "claude-haiku": "claude-haiku-5-5",
+    "haiku": "claude-haiku-5-5",
+    "claude-fable": "claude-fable-5-2",
+    "fable": "claude-fable-5-2",
+    "gemini-argon": "gemini-4-argon",
+    "argon": "gemini-4-argon",
+    "gemini-flash": "gemini-3.8-flash",
+    "flash": "gemini-3.8-flash",
+    "gpt-sol": "gpt-6.1-sol",
+    "sol": "gpt-6.1-sol",
+    "gpt-terra": "gpt-6.1-terra",
+    "terra": "gpt-6.1-terra",
+    "gpt-astra": "gpt-6-astra",
+    "astra": "gpt-6-astra",
+    "gpt-luna": "gpt-6-luna",
+    "luna": "gpt-6-luna",
+}
+
 
 def model_key(model: str | None) -> str | None:
     if not model or model.startswith("<"):
         return None
-    normalized = re.sub(r"-\d{8}$", "", model.lower())
-    return max((key for key in _TABLE if normalized == key or normalized.startswith(key + "-")), key=len, default=None)
+    cleaned = re.sub(r"\s*\([^)]*\)", "", model.strip()).strip()
+    normalized = re.sub(r"[\s_]+", "-", cleaned).lower()
+    normalized = re.sub(r"-\d{8}$", "", normalized)
+
+    # 1. Direct or prefix match against _TABLE
+    match = max((key for key in _TABLE if normalized == key or normalized.startswith(key + "-")), key=len, default=None)
+    if match is not None:
+        return match
+
+    # 2. Check if normalized with dots replaced matches _TABLE (e.g. claude-sonnet-5.5 -> claude-sonnet-5-5)
+    alt = normalized.replace(".", "-")
+    match = max((key for key in _TABLE if alt == key or alt.startswith(key + "-")), key=len, default=None)
+    if match is not None:
+        return match
+
+    # 3. Check aliases (e.g. claude-sonnet -> claude-sonnet-5-5, gemini-argon -> gemini-4-argon)
+    candidate = normalized
+    for alias, target in _MODEL_ALIASES.items():
+        if candidate == alias:
+            candidate = target
+            break
+        if candidate.startswith(alias + "-"):
+            suffix = candidate[len(alias):]
+            if not re.match(r"^-\d", suffix):
+                candidate = target + suffix
+                break
+            if alias in ("sonnet", "opus", "haiku", "fable"):
+                candidate = f"claude-{alias}{suffix}"
+                break
+            if alias in ("argon", "flash"):
+                candidate = f"gemini-{alias}{suffix}"
+                break
+            if alias in ("sol", "terra", "astra", "luna"):
+                candidate = f"gpt-{alias}{suffix}"
+                break
+    match = max((key for key in _TABLE if candidate == key or candidate.startswith(key + "-")), key=len, default=None)
+    if match is not None:
+        return match
+    alt_cand = candidate.replace(".", "-")
+    return max((key for key in _TABLE if alt_cand == key or alt_cand.startswith(key + "-")), key=len, default=None)
 
 
 def rate_for(model: str | None, when: datetime | None, prompt_tokens: int = 0) -> Rate | None:

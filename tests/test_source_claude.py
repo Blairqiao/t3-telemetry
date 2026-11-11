@@ -132,3 +132,49 @@ def test_turns_items_and_resuming(tmp_path):
         {k: v for k, v in i.items() if k != "seq"} for i in resumed_items]
     for store in stores:
         store.close()
+
+
+def test_subagent_model_from_meta(tmp_path):
+    path = tmp_path / "parent" / "subagents" / "agent-child.jsonl"
+    path.parent.mkdir(parents=True)
+    path.with_suffix(".meta.json").write_text(json.dumps({
+        "description": "Implement task 1",
+        "model": "sonnet",
+        "pickedEffortModel": "claude-opus-5-5",
+    }))
+    path.write_bytes(line({"type": "ai-title", "aiTitle": "Ignored"}))
+    session = parse_claude_file(path).sessions[0]
+    assert session.model == "sonnet"
+    assert session.title == "Implement task 1"
+
+
+def test_api_request_and_synthetic_handling(tmp_path):
+    path = tmp_path / "session.jsonl"
+    entries = [
+        {"type": "api-request", "timestamp": "2026-11-11T00:00:00Z", "params": {"model": "claude-opus-5-5"}},
+        {"type": "assistant", "timestamp": "2026-11-11T00:00:01Z", "message": {
+            "id": "m1", "model": "<synthetic>", "usage": {
+                "input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+            }, "content": [{"type": "text", "text": "You've hit your 5-hour limit"}],
+        }},
+    ]
+    path.write_bytes(b"".join(line(e) for e in entries))
+    result = parse_claude_file(path)
+    assert result.sessions[0].model == "claude-opus-5-5"
+    assert len(result.steps) == 0  # Synthetic 0-token notification dropped
+
+    # If subsequent assistant message arrives with real usage but synthetic model, it inherits session.model
+    entries.append({
+        "type": "assistant", "timestamp": "2026-11-11T00:00:02Z", "message": {
+            "id": "m2", "model": "<synthetic>", "usage": {
+                "input_tokens": 100, "output_tokens": 50,
+            }, "content": [{"type": "text", "text": "Resumed output"}],
+        }
+    })
+    path.write_bytes(b"".join(line(e) for e in entries))
+    result = parse_claude_file(path)
+    assert len(result.steps) == 1
+    assert result.steps[0].event_id == "m2"
+    assert result.steps[0].model == "claude-opus-5-5"
+    assert result.sessions[0].model == "claude-opus-5-5"
+

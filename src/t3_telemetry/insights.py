@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .prices import KINDS
 from .usage import UsageStats
@@ -19,6 +19,7 @@ PHRASES: dict[str, str] = {
 class Kpi:
     value: str
     label: str
+    name: str = field(default="", compare=False)  # short row name for grid layouts
 
 
 def _usd(x: float) -> str:
@@ -38,7 +39,9 @@ def _fmt_tokens(value: int | float | None) -> str:
         return f"{int(value)}"
     if value < 1_000_000:
         return f"{value / 1000:.1f}k"
-    return f"{value / 1_000_000:.2f}M"
+    if value < 1_000_000_000:
+        return f"{value / 1_000_000:.2f}M"
+    return f"{value / 1_000_000_000:.2f}B"
 
 
 def kind_values(stats: UsageStats, measure: str) -> dict[str, float]:
@@ -46,14 +49,14 @@ def kind_values(stats: UsageStats, measure: str) -> dict[str, float]:
         return {
             "cache_read": stats.cost.cache_read,
             "cache_write": stats.cost.cache_write,
-            "output": stats.cost.output,
             "input": stats.cost.input,
+            "output": stats.cost.output,
         }
     return {
         "cache_read": stats.tokens.cache_read_tokens,
         "cache_write": stats.tokens.cache_creation_tokens,
-        "output": stats.tokens.output_tokens,
         "input": stats.tokens.input_tokens,
+        "output": stats.tokens.output_tokens,
     }
 
 
@@ -95,19 +98,19 @@ def kpis(stats: UsageStats, measure: str) -> list[Kpi]:
 
     models = stats.model_tokens if measure == "tokens" else stats.model_cost
     if not models:
-        top_model_kpi = Kpi("–", "no model data")
+        top_model_kpi = Kpi("–", "no model data", "Top model")
     else:
         top_model = max(models, key=lambda m: models[m])
         top_model_value = models[top_model]
         whole_models = sum(models.values())
-        top_model_kpi = Kpi(share_label(top_model_value, whole_models), f"on {top_model}")
+        top_model_kpi = Kpi(share_label(top_model_value, whole_models), f"on {top_model}", "Top model")
 
     prompt_tokens = stats.tokens.input_tokens + stats.tokens.cache_read_tokens + stats.tokens.cache_creation_tokens
 
     return [
-        Kpi(_usd(stats.cost.total), "est. at API list prices"),
-        Kpi(share_label(sub, whole), "went to subagents"),
+        Kpi(_usd(stats.cost.total), "est. at API list prices", "Cost"),
+        Kpi(share_label(sub, whole), "went to subagents", "Subagents"),
         top_model_kpi,
-        Kpi(share_label(stats.tokens.cache_read_tokens, prompt_tokens), "of prompt tokens from cache"),
-        Kpi(share_label(stats.large_context_steps, stats.steps), "of steps over 200K context"),
+        Kpi(share_label(stats.tokens.cache_read_tokens, prompt_tokens), "of prompt tokens from cache", "Cache hit"),
+        Kpi(share_label(stats.large_context_steps, stats.steps), "of steps over 200K context", "Large context"),
     ]

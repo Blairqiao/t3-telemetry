@@ -16,6 +16,7 @@ from t3_telemetry.db_agy import (
 )
 from t3_telemetry.models import ConversationTelemetry, ModelStep
 from t3_telemetry.protobuf import (
+    decode_gen_metadata_model,
     decode_message,
     decode_step_metadata,
     decode_timestamp,
@@ -372,6 +373,86 @@ def test_parse_tool_call_detail_structured_string_and_malformed():
     assert len(d.fields["command"]) == MAX_FIELD_CHARS and d.truncated == ["command"]
 
 
+def test_decode_gen_metadata_model():
+    # 1. Field 3 -> subfield 28 (canonical model)
+    sub3 = encode_field(28, 2, b"claude-sonnet-5-5-high")
+    msg1 = encode_field(3, 2, sub3)
+    assert decode_gen_metadata_model(msg1) == "claude-sonnet-5-5-high"
+
+    # 2. Field 1 -> subfield 19 (trial identifier)
+    sub1 = encode_field(19, 2, b"gemini-4-argon-trial")
+    msg2 = encode_field(1, 2, sub1)
+    assert decode_gen_metadata_model(msg2) == "gemini-4-argon-trial"
+
+    # 3. Field 1 -> subfield 21 (display name normalized)
+    sub1_display = encode_field(21, 2, b"Gemini 4 Argon (Medium)")
+    msg3 = encode_field(1, 2, sub1_display)
+    assert decode_gen_metadata_model(msg3) == "gemini-4-argon-medium"
+
+    sub1_claude = encode_field(21, 2, b"Claude Sonnet 5.5 (High)")
+    msg4 = encode_field(1, 2, sub1_claude)
+    assert decode_gen_metadata_model(msg4) == "claude-sonnet-5-5-high"
+
+    # Precedence: field 3 wins over field 1
+    combined = encode_field(1, 2, sub1_display) + encode_field(3, 2, sub3)
+    assert decode_gen_metadata_model(combined) == "claude-sonnet-5-5-high"
+
+    # Empty / None
+    assert decode_gen_metadata_model(None) is None
+    assert decode_gen_metadata_model(b"") is None
+
+
+def test_read_agy_conversation_with_gen_metadata(tmp_path: Path):
+    base_dir = tmp_path / "userdata"
+    conv_id = "33333333-4444-5555-6666-777777777777"
+    conv_dir = base_dir / "conversations"
+    conv_dir.mkdir(parents=True)
+    db_path = conv_dir / f"{conv_id}.db"
+
+    conn = sqlite3.connect(db_path)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE steps (
+            idx INTEGER PRIMARY KEY,
+            step_type INTEGER NOT NULL,
+            status INTEGER NOT NULL,
+            metadata BLOB
+        )
+    """)
+    c.execute("""
+        CREATE TABLE gen_metadata (
+            idx INTEGER PRIMARY KEY,
+            data BLOB,
+            size INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+    # Steps with metadata lacking model_name (typical of CLI DBs)
+    f9_1 = encode_field(2, 0, 100) + encode_field(3, 0, 50)
+    meta_1 = encode_field(9, 2, f9_1)
+    c.execute("INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 15, 3, ?)", (meta_1,))
+
+    f9_2 = encode_field(2, 0, 200) + encode_field(3, 0, 80)
+    meta_2 = encode_field(9, 2, f9_2)
+    c.execute("INSERT INTO steps (idx, step_type, status, metadata) VALUES (3, 15, 3, ?)", (meta_2,))
+
+    # gen_metadata with gemini-4-argon-medium
+    sub3 = encode_field(28, 2, b"gemini-4-argon-medium")
+    gm_blob = encode_field(3, 2, sub3)
+    c.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)", (gm_blob, len(gm_blob)))
+
+    conn.commit()
+    conn.close()
+
+    telemetry = read_agy_conversation(conv_id, base_dir)
+    assert telemetry.native_id == conv_id
+    assert telemetry.model_name == "gemini-4-argon-medium"
+    assert len(telemetry.steps) == 2
+    assert telemetry.steps[0].model == "gemini-4-argon-medium"
+    assert telemetry.steps[1].model == "gemini-4-argon-medium"
+
+
+
 def test_parse_tool_call_detail_double_encoded_values():
     """Real Antigravity transcripts JSON-encode every args value; scalars are unwrapped before bounding."""
     from t3_telemetry.activity import describe_tool
@@ -395,6 +476,89 @@ def test_parse_tool_call_detail_double_encoded_values():
     # Decoded before truncation: the encoding quotes do not count toward the bound.
     d = parse_tool_call_detail({"name": "run_command", "args": {"CommandLine": json.dumps("x" * MAX_FIELD_CHARS)}})
     assert d.fields["command"] == "x" * MAX_FIELD_CHARS and d.truncated == []
+
+
+def test_read_agy_conversation_step_type_17(tmp_path: Path):
+    base_dir = tmp_path / "userdata"
+    conv_id = "sonnet-step17-conv-uuid"
+    conv_dir = base_dir / "conversations"
+    conv_dir.mkdir(parents=True)
+    db_path = conv_dir / f"{conv_id}.db"
+
+    conn = sqlite3.connect(db_path)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE steps (
+            idx INTEGER PRIMARY KEY,
+            step_type INTEGER NOT NULL,
+            status INTEGER NOT NULL,
+            metadata BLOB
+        )
+    """)
+    c.execute("""
+        CREATE TABLE gen_metadata (
+            idx INTEGER PRIMARY KEY,
+            data BLOB,
+            size INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    # step 0: init (type 14), step 1: failed inference (type 17)
+    c.execute("INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 14, 3, NULL)")
+    c.execute("INSERT INTO steps (idx, step_type, status, metadata) VALUES (1, 17, 3, NULL)")
+
+    sub3 = encode_field(28, 2, b"claude-sonnet-5-5-high")
+    gm_blob = encode_field(3, 2, sub3)
+    c.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)", (gm_blob, len(gm_blob)))
+    conn.commit()
+    conn.close()
+
+    tel = read_agy_conversation(conv_id, base_dir)
+    assert tel.model_name == "claude-sonnet-5-5-high"
+    assert len(tel.steps) == 1
+    assert tel.steps[0].step_index == 1
+    assert tel.steps[0].status == "failed"
+    assert tel.steps[0].model == "claude-sonnet-5-5-high"
+
+
+def test_read_agy_conversation_step_type_14_fallback(tmp_path: Path):
+    base_dir = tmp_path / "userdata"
+    conv_id = "argon-step14-conv-uuid"
+    conv_dir = base_dir / "conversations"
+    conv_dir.mkdir(parents=True)
+    db_path = conv_dir / f"{conv_id}.db"
+
+    conn = sqlite3.connect(db_path)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE steps (
+            idx INTEGER PRIMARY KEY,
+            step_type INTEGER NOT NULL,
+            status INTEGER NOT NULL,
+            metadata BLOB
+        )
+    """)
+    c.execute("""
+        CREATE TABLE gen_metadata (
+            idx INTEGER PRIMARY KEY,
+            data BLOB,
+            size INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    c.execute("INSERT INTO steps (idx, step_type, status, metadata) VALUES (0, 14, 3, NULL)")
+
+    sub3 = encode_field(28, 2, b"gemini-4-argon-high")
+    gm_blob = encode_field(3, 2, sub3)
+    c.execute("INSERT INTO gen_metadata (idx, data, size) VALUES (0, ?, ?)", (gm_blob, len(gm_blob)))
+    conn.commit()
+    conn.close()
+
+    tel = read_agy_conversation(conv_id, base_dir)
+    assert tel.model_name == "gemini-4-argon-high"
+    assert len(tel.steps) == 1
+    assert tel.steps[0].step_index == 0
+    assert tel.steps[0].status == "failed"
+    assert tel.steps[0].model == "gemini-4-argon-high"
+
 
 
 def _write_transcript(path: Path, records: list) -> None:
