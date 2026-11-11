@@ -700,6 +700,8 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     unit = (" est." if total.startswith("$") else "") if measure == "usd" else " tokens"
     total_text = f"  ·  Total {total}{unit}"
     meta = [node.driver, node.model or "unknown"] if width >= 76 + len(total_text) else [node.model or "unknown"]
+    if getattr(node, "thinking_level", None) and width >= 76:
+        meta.append(f"reasoning: {node.thinking_level}")
     meta_text = "".join(f"  ·  {m}" for m in meta)
     # The total is shown only when the title still fits whole (or keeps 24 cells).
     if width - tail.cell_len - len(meta_text) - len(total_text) >= min(title.cell_len, 24):
@@ -891,17 +893,16 @@ def _subagents_tab_body(
 
 
 def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int,
-                     graph_full: int, graph_natural: int, children: int,
-                     has_samples: bool, syncing: bool = False, expanded: bool = False) -> dict:
+                     graph_full: int, graph_natural: int, children: int = 0,
+                     has_samples: bool = False, syncing: bool = False, expanded: bool = False) -> dict:
     """Allocate overview lines in display priority order."""
     providers = sum(1 for tokens in stats.provider_tokens.values() if tokens.total > 0)
     pm_rows = 0 if syncing else provider_model_row_count(stats, max_rows=max(1, providers))
     # Syncing replaces the table with a single status line.
-    # identity + strip, scope grid (header + 2 rows), section rules, kind bar
-    fixed = 2 + 3 + (4 if children else 3) + (0 if syncing else 1)
+    # identity + strip, scope grid (header + 2 rows), 3 section rules (Usage, Context, Providers & models), kind bar
+    fixed = 2 + 3 + 3 + (0 if syncing else 1)
     fixed += 1 if syncing else 1 + pm_rows
-    sub_rows = 1 if children else 0
-    fixed += 1 + sub_rows if children else 0
+    sub_rows = 0
     graph = graph_min
     spare = inner_height - fixed - graph
     if spare < 0:
@@ -929,18 +930,10 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
         graph += added
         spare -= added
     grow_graph(graph_full - graph)
-    if children:
-        added = min(max(0, min(3, children) - sub_rows), spare)
-        sub_rows += added
-        spare -= added
-    grow_graph(min(graph_natural - graph, spare // 2))
-    if children:
-        added = min(children - sub_rows, spare)
-        sub_rows += added
-        spare -= added
+    grow_graph(min(graph_natural - graph, spare))
     if has_samples:
         grow_graph(spare)
-    return dict(graph=graph, pm_rows=pm_rows, sub_rows=sub_rows,
+    return dict(graph=graph, pm_rows=pm_rows, sub_rows=0,
                 headline=headline, legend=legend, spare=spare)
 
 
@@ -956,8 +949,6 @@ def _overview_body(
     identity = _identity_line(node, inner_width, nav.measure)
     scope_lines = [_fit(line, inner_width) for line in build_scopes_summary(node, width=inner_width, measure=nav.measure)]
     children = list(node.subagents)
-    child_ids = [c.thread_id for c in children]
-    child_sel = child_ids.index(screen.selected_child_id) if screen.selected_child_id in child_ids else 0
     stats = stats_for_node(node)
     syncing = node.store_state == "syncing"
     plot_rows = 3 if inner_height <= 20 else (5 if inner_height <= 30 else 7)
@@ -982,16 +973,6 @@ def _overview_body(
         table = build_provider_model_table(stats, nav.measure, inner_width, max_rows=alloc["pm_rows"], show_header=True,
                                            expanded=nav.models_expanded)
         body.append(Viewport(table, height=1 + alloc["pm_rows"], width=inner_width))
-    if children:
-        lines = 1 + alloc["sub_rows"]
-        header_lines, rows = table_geometry(lines)
-        start = window_start(len(children), child_sel, screen.child_scroll, rows)
-        screen.child_scroll = start
-        window = children[start : start + rows]
-        note = activity_range_label(start, len(window), len(children))
-        table = _child_table(node, screen, window, header_lines > 0, True, width, note, nav.measure)
-        body.append(section_rule("Subagents", inner_width, note=note, focused=True))
-        body.append(Viewport(table, height=lines, width=inner_width))
     return body
 
 

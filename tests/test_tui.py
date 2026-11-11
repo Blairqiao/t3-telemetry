@@ -436,7 +436,7 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     nav.current_screen.title = root.title
     nav.current_screen.child_ids = [child.thread_id]
     nav.current_screen.selected_child_id = child.thread_id
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
 
     layout = _browser_frame([], node=root, nav=nav, height=24, width=60)
     buf = io.StringIO()
@@ -445,10 +445,20 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     lines = buf.getvalue().splitlines()
 
     assert len(lines) == 24
-    # Immediate subagent must be visible with selection marker ▶
+    # Immediate subagent must be visible with selection marker ▶ on dedicated tab
     assert any("▶" in line and "Immediate Subagent" in line for line in lines)
     # Status column must not exist as dedicated column; textual status in header
     assert any("RUNNING" in line for line in lines)
+
+    # In overview, subagents table is not in body
+    nav.current_screen.focus = "overview"
+    layout_ov = _browser_frame([], node=root, nav=nav, height=24, width=60)
+    buf_ov = io.StringIO()
+    Console(file=buf_ov, width=60, height=24, force_terminal=True, color_system=None).print(layout_ov)
+    lines_ov = buf_ov.getvalue().splitlines()
+    assert len(lines_ov) == 24
+    assert not any("Immediate Subagent" in line for line in lines_ov)
+    assert any("Subagents (1)" in line for line in lines_ov)
 
 
 # --- Task 5: Live loop context history integration, navigation retention & summary isolation ---
@@ -1480,7 +1490,7 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
 def test_list_ranges_and_focus_are_in_section_rules():
     node = _activity_node(n_children=12)
     nav = _open_overview(node)
-    for focus in ("activity", "overview"):
+    for focus in ("activity", "subagents"):
         nav.current_screen.focus = focus
         lines = _render_lines(node, nav, 24, 60)
         labels = ("Activity",) if focus == "activity" else ("Subagents",)
@@ -1489,7 +1499,7 @@ def test_list_ranges_and_focus_are_in_section_rules():
             assert len(rules) == 1
             rule = lines[rules[0]]
             assert "───" in rule
-            assert ("▌" in rule) == (focus == ("overview" if label == "Subagents" else "activity"))
+            assert "▌" in rule
             # Column names sit on the line directly under the rule.
             assert "Tokens" in lines[rules[0] + 1] and "Time" in lines[rules[0] + 1]
 
@@ -1499,14 +1509,17 @@ def test_every_overview_section_uses_the_standard_rule():
     nav = _open_overview(node)
     nav.current_screen.focus = "overview"
     text = "\n".join(_render_lines(node, nav, 40, 100))
-    for label in ("─ Usage ─", "─ Context ─", "▌ Subagents · ", "─ Providers & models · "):
+    for label in ("─ Usage ─", "─ Context ─", "─ Providers & models · "):
         assert label in text
+    nav.current_screen.focus = "subagents"
+    text_sub = "\n".join(_render_lines(node, nav, 40, 100))
+    assert "▌ Subagents · " in text_sub
 
 
 def test_subagent_table_shows_total_tokens_not_in_out():
     node = _activity_node(n_children=3)
     nav = _open_overview(node)
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
     lines = _render_lines(node, nav, 30, 120)
     header = next(line for line in lines if "Model" in line and "Steps" in line)
     assert "Tokens" in header
@@ -1518,7 +1531,7 @@ def test_focus_switch_preserves_table_capacity_and_section_rules():
     nav = _open_overview(node)
     for height, width in ((24, 60), (30, 80), (40, 120), (55, 140)):
         ranges = []
-        for focus in ("activity", "overview", "activity"):
+        for focus in ("activity", "subagents", "activity"):
             nav.current_screen.focus = focus
             lines = _render_lines(node, nav, height, width)
             headers = [i for i, line in enumerate(lines) if "of 40" in line]
@@ -2432,11 +2445,21 @@ def test_dollar_toggle_reaches_overview_subagents_and_activity():
     text = "\n".join(_render_lines(root, nav, 40, 120))
     # Identity carries the agent's total (self + subagents): $4 + $2.
     assert "Total $6.00 est." in text
-    assert "Cost" in text and "$2.00" in text  # subagent row and column header
-    assert "$4.00" in text  # the root's own activity row
+    assert "est. $" in text
+
+    # On dedicated subagents tab, Cost column and kid cost are visible
+    nav.current_screen.focus = "subagents"
+    text_sub = "\n".join(_render_lines(root, nav, 40, 120))
+    assert "Cost" in text_sub and "$2.00" in text_sub  # subagent row and column header
+
+    # On activity tab, activity row shows root spend
+    nav.current_screen.focus = "activity"
+    text_act = "\n".join(_render_lines(root, nav, 40, 120))
+    assert "$4.00" in text_act  # the root's own activity row
+
     nav.measure = "tokens"
-    text = "\n".join(_render_lines(root, nav, 40, 120))
-    assert "Total 1.50M tokens" in text and "Cost" not in text
+    text_tokens = "\n".join(_render_lines(root, nav, 40, 120))
+    assert "Total 1.50M tokens" in text_tokens and "Cost" not in text_tokens
 
 
 def test_chat_list_shows_lifetime_totals_in_active_measure():
@@ -2650,7 +2673,8 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
     assert any("Other chats · 1 chat ·" in f and "4.6k" in f for f in frames)
     opened = [f for f in frames if "Terminal refactor (cli-1)" in f]
     assert opened, "the outside chat's Overview screen opened from the period screen"
-    assert "Explore code" in opened[0]
+    assert "Subagents (1)" in opened[0]
+    assert any("Explore code" in f for f in opened)
     assert any("Today › Terminal refactor › Explore code" in f for f in frames)
 
 
