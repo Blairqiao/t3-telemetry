@@ -360,3 +360,66 @@ def test_provider_models_and_cache_hit_percentage():
     assert stats.provider_thinking == {'Claude': 4, 'Codex': 2}
     assert cache_hit_pct(TokenBreakdown(output_tokens=5)) is None
     assert cache_hit_pct(TokenBreakdown(10, 20, 10, 99)) == 50.0
+
+
+def _external_store(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, TurnRecord, utc_iso
+
+    store = TelemetryStore(tmp_path / 'external.sqlite')
+    store.upsert_sessions([
+        SessionRecord('claude:t3', 'claude', 't3', origin_hint='t3', last_ts=utc_iso('2026-11-04T10:00:00Z')),
+        SessionRecord('claude:cli', 'claude', 'cli-1', title='Fix the parser', origin_hint='cli',
+                      model='claude-sonnet-4-5', first_ts=utc_iso('2026-11-04T08:00:00Z'), last_ts=utc_iso('2026-11-04T09:00:00Z')),
+        SessionRecord('claude:cli-sub', 'claude', 'sub-1', parent_session_key='claude:cli', title='Explore',
+                      first_ts=utc_iso('2026-11-04T08:30:00Z'), last_ts=utc_iso('2026-11-04T11:00:00Z')),
+        SessionRecord('codex:sdk', 'codex', 'sdk-1', cwd='/work/tool', origin_hint='sdk', last_ts=utc_iso('2026-11-03T09:00:00Z')),
+        SessionRecord('claude:orphan', 'claude', 'orphan', origin_hint='t3'),
+    ])
+    store.replace_t3_graph([{'thread_id': 'root', 'title': 'Root'}], [{'session_key': 'claude:t3', 'thread_id': 'root'}])
+    store.upsert_steps([
+        StepRecord('claude:t3', 'a', utc_iso('2026-11-04T10:00:00Z'), input_tokens=1),
+        StepRecord('claude:cli', 'b', utc_iso('2026-11-04T08:10:00Z'), model='claude-sonnet-4-5', input_tokens=10, turn_id='t1'),
+        StepRecord('claude:cli-sub', 'c', utc_iso('2026-11-04T08:40:00Z'), output_tokens=5),
+        StepRecord('codex:sdk', 'd', utc_iso('2026-11-03T09:00:00Z'), input_tokens=7),
+    ])
+    store.upsert_turns([TurnRecord('claude:cli', 't1', started_at=utc_iso('2026-11-04T08:10:00Z'), prompt='fix it')])
+    return store
+
+
+def test_report_lists_chats_run_outside_t3(tmp_path):
+    from t3_telemetry.usage import build_store_usage_report
+
+    store = _external_store(tmp_path)
+    report = build_store_usage_report(store, NOW)
+    # Newest activity first (the subagent's last write counts for its root); T3-started sessions are left out.
+    assert [(c.thread_id, c.title, c.origin, c.provider, c.subagents) for c in report.external] == [
+        ('session:claude:cli', 'Fix the parser', 'CLI', 'Claude', 1),
+        ('session:codex:sdk', 'tool · codex', 'SDK', 'Codex', 0),
+    ]
+    assert report.external[0].model == 'claude-sonnet-4-5'
+    assert report.all_time['session:claude:cli'].tokens.total == 15
+    store.close()
+
+
+def test_session_node_tree_for_a_chat_outside_t3(tmp_path):
+    from datetime import timezone
+    from t3_telemetry.thread_view import build_session_node
+
+    store = _external_store(tmp_path)
+    later = datetime(2026, 11, 5, tzinfo=timezone.utc)
+    node = build_session_node('session:claude:cli', store, now=later)
+    assert node.title == 'Fix the parser' and node.native_id == 'cli-1' and node.status == 'idle'
+    assert node.model == 'claude-sonnet-4-5'
+    assert [c.thread_id for c in node.subagents] == ['session:claude:cli-sub']
+    assert node.subagents[0].status == 'completed'
+    assert node.self_metrics.total_tokens == 10
+    assert node.rollup_metrics.total_tokens == 15
+    assert node.rollup_metrics.total_subagents == 1
+    assert [launch.child_thread_id for launch in node.launches] == ['session:claude:cli-sub']
+    assert node.steps[0].context_texts[0].text == 'fix it'
+    # A session written to in the last two minutes reads as running.
+    recent = datetime(2026, 11, 4, 9, 1, tzinfo=timezone.utc)
+    assert build_session_node('session:claude:cli', store, now=recent).status == 'running'
+    assert build_session_node('session:claude:missing', store) is None
+    assert build_session_node('root', store) is None
+    store.close()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import floor
 import textwrap
 from typing import Any
@@ -17,6 +17,7 @@ from rich.text import Text
 
 from t3_telemetry.activity import DETAIL_FIELD_LABELS, TOOL_VERBS, ActivityEntry, build_activity_entries, describe_tool, neutralize
 from t3_telemetry.insights import Kpi, _usd as format_usd, headline, kind_values, kpis, share_label
+from t3_telemetry.limits import FETCHING_NOTE, WINDOW, LimitRow
 from t3_telemetry.models import ModelStep, ThreadTelemetryNode, ToolCallDetail, TurnItem
 from t3_telemetry.prices import KINDS, CostBreakdown
 from t3_telemetry.providers import family_label, provider_key
@@ -44,14 +45,54 @@ def get_status_style(status: str | None) -> str:
 
 
 def format_tokens(value: int | float | None) -> str:
-    """Format token count into compact string representation."""
+    """Compact token count whose width grows with magnitude.
+
+    Decimals drop as the value grows, so a millions label is never narrower
+    than a thousands one: 850, 12.4k, 146k, 3.12M, 41.8M, 231.1M, 1.25B.
+    """
     if value is None or value <= 0:
         return "0"
     if value < 1000:
         return f"{int(value)}"
-    if value < 1_000_000:
+    if value < 99_950:
         return f"{value / 1000:.1f}k"
-    return f"{value / 1_000_000:.2f}M"
+    if value < 999_500:
+        return f"{value / 1000:.0f}k"
+    if value < 9_995_000:
+        return f"{value / 1_000_000:.2f}M"
+    if value < 999_950_000:
+        return f"{value / 1_000_000:.1f}M"
+    if value < 9_995_000_000:
+        return f"{value / 1_000_000_000:.2f}B"
+    return f"{value / 1_000_000_000:.1f}B"
+
+
+# Millions and billions are bold so they stand out when scanning a column.
+TOKEN_MILLIONS_STYLE = "bold"
+
+
+def magnitude_text(label: str) -> Text:
+    """Style a formatted token label by its unit, for table and list cells.
+
+    Millions and billions are bold, thousands stay plain, and counts
+    under 1,000 are dim. Anything else ($ amounts, "syncing…", "—") is
+    returned unstyled. A trailing "~" (approximate) is kept.
+    """
+    core, mark = (label[:-1], "~") if label.endswith("~") else (label, "")
+    text = Text()
+    if core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
+        text.append(core, style=TOKEN_MILLIONS_STYLE)
+    elif core.isdigit():
+        text.append(core, style="dim")
+    else:
+        text.append(core)
+    text.append(mark)
+    return text
+
+
+def token_text(value: int | float | None) -> Text:
+    """format_tokens, styled by magnitude (see magnitude_text)."""
+    return magnitude_text(format_tokens(value))
 
 
 def format_measure(value: int | float | None, measure: str) -> str:
@@ -311,7 +352,9 @@ def format_axis(value: float, measure: str) -> str:
 
 
 def format_axis_tokens(value: float) -> str:
-    """Short axis label such as 0, 500, 2.5k, 100k, 1M."""
+    """Short axis label such as 0, 500, 2.5k, 100k, 1M, 1B."""
+    if value >= 1_000_000_000:
+        return f"{value / 1_000_000_000:g}B"
     if value >= 1_000_000:
         return f"{value / 1_000_000:g}M"
     if value >= 1000:
@@ -321,17 +364,20 @@ def format_axis_tokens(value: float) -> str:
 
 # Chart colors: categorical hues validated on a dark terminal surface (lightness band,
 # chroma floor, colorblind separation). Glyph textures stay as a second cue.
-CHART_BLUE = "#3987e5"
-CHART_ORANGE = "#d95926"
-CHART_AQUA = "#199e70"
-CHART_YELLOW = "#c98500"
-CHART_MAGENTA = "#d55181"
-CHART_VIOLET = "#9085e9"
-CHART_NEUTRAL = "#8a8a85"
+# Bright, saturated hues for dark terminals. Each sits on an xterm-256 cube point,
+# so terminals or multiplexers that fall back to 256 colors show the same color
+# instead of a muddier nearest match.
+CHART_BLUE = "#5fafff"
+CHART_ORANGE = "#ff875f"
+CHART_AQUA = "#5fd7af"
+CHART_YELLOW = "#ffd75f"
+CHART_MAGENTA = "#ff5faf"
+CHART_VIOLET = "#af87ff"
+CHART_NEUTRAL = "#a8a8a8"
 
 PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
 
-KIND_LABELS = {"cache_read": "Cache read", "cache_write": "Cache write", "output": "Output", "input": "Input"}
+KIND_LABELS = {"cache_read": "Cache hit", "cache_write": "Cache write", "input": "Uncached", "output": "Output"}
 KIND_STYLES = {"cache_read": CHART_BLUE, "cache_write": CHART_ORANGE, "output": CHART_AQUA, "input": CHART_YELLOW}
 KIND_GLYPHS = {"cache_read": "█", "cache_write": "▓", "output": "▒", "input": "░"}
 KIND_MEANINGS = {
@@ -373,7 +419,12 @@ def _kind_values_of(tokens: TokenBreakdown, cost: CostBreakdown, measure: str) -
             "input": tokens.input_tokens, "output": tokens.output_tokens}
 
 
-def _provider_model_rows(stats: UsageStats, max_rows: int) -> list[tuple[str, str, ModelUsage | None]]:
+def _provider_model_rows(stats: UsageStats, max_rows: int, expanded: bool = False) -> list[tuple[str, str, ModelUsage | None]]:
+    """Plan table rows as (label, style, usage); usage None draws a label-only row.
+
+    Collapsed, a provider with several models is one row of totals. Expanded, its
+    row carries only the name and each model gets a row, so no number repeats.
+    """
     providers = [p for p in PROVIDER_ORDER if p in stats.provider_tokens and stats.provider_tokens[p].total > 0]
     if not providers:
         return [("No usage recorded", "dim", None)]
@@ -383,34 +434,42 @@ def _provider_model_rows(stats: UsageStats, max_rows: int) -> list[tuple[str, st
         visible = providers[:max_rows - 1]
         return [(p, f"bold {PROVIDER_STYLES[p]}", ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()))) for p in visible] + [(f"+{len(providers) - len(visible)} more providers", "dim", None)]
     remaining = max_rows - len(providers)
-    rows = []
+    rows: list[tuple[str, str, ModelUsage | None]] = []
     for p in providers:
         models = stats.provider_models.get(p, {})
         usage = ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()))
         style = f"bold {PROVIDER_STYLES[p]}"
         if len(models) == 1:
             rows.append((f"{p} · {next(iter(models))}", style, usage))
-        elif len(models) >= 2 and len(models) <= remaining:
-            rows.append((p, style, usage))
-            rows.extend((f"  └ {name}", "dim", model) for name, model in sorted(models.items(), key=lambda item: item[1].tokens.total, reverse=True))
+        elif expanded and len(models) >= 2 and len(models) <= remaining:
+            rows.append((f"▾ {p} · {len(models)} models", style, None))
+            ordered = sorted(models.items(), key=lambda item: item[1].tokens.total, reverse=True)
+            for i, (name, model) in enumerate(ordered):
+                rows.append((f"  {'└' if i == len(ordered) - 1 else '├'} {name}", "", model))
             remaining -= len(models)
+        elif len(models) >= 2:
+            rows.append((f"▸ {p} · {len(models)} models", style, usage))
         else:
-            rows.append((f"{p} · {len(models)} models" if models else p, style, usage))
+            rows.append((p, style, usage))
     return rows
 
 
-def provider_model_row_count(stats: UsageStats, max_rows: int) -> int:
-    return len(_provider_model_rows(stats, max_rows))
+def provider_model_row_count(stats: UsageStats, max_rows: int, expanded: bool = False) -> int:
+    return len(_provider_model_rows(stats, max_rows, expanded))
 
 
-def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, max_rows: int, show_header: bool = True) -> Table:
+def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, max_rows: int, show_header: bool = True, expanded: bool = False) -> Table:
     table = Table(box=None, expand=True, padding=(0, 1), pad_edge=False, show_edge=False, header_style="dim", show_header=show_header)
-    columns = (["Name", "Mix", "Cache hit", "Cache write", "Uncached", "Output", "Total", "Hit %"] if width >= 100 else
-               ["Name", "Mix", "Cache hit", "Uncached", "Output", "Total"] if width >= 70 else
+    # Kind columns follow KINDS, the same order as the Mix bar.
+    kind_columns = [KIND_LABELS[kind] for kind in KINDS]
+    if width < 100:
+        kind_columns.remove(KIND_LABELS["cache_write"])
+    columns = (["Name", "Mix", *kind_columns, "Total", "Hit %"] if width >= 100 else
+               ["Name", "Mix", *kind_columns, "Total"] if width >= 70 else
                ["Name", "Mix", "Total", "Hit %"])
     for column in columns:
         table.add_column(column, no_wrap=True, overflow="ellipsis", justify="left" if column in ("Name", "Mix") else "right", ratio=1 if column == "Name" else None)
-    for label, style, usage in _provider_model_rows(stats, max_rows):
+    for label, style, usage in _provider_model_rows(stats, max_rows, expanded):
         if usage is None:
             table.add_row(Text(label, style=style))
             continue
@@ -418,9 +477,9 @@ def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, m
         fmt = format_usd if measure == "usd" else format_tokens
         total = "unpriced" if measure == "usd" and usage.cost.total <= 0 and usage.cost.unpriced_tokens else fmt(usage.cost.total if measure == "usd" else usage.tokens.total)
         hit = cache_hit_pct(usage.tokens)
+        cell = magnitude_text if measure == "tokens" else Text
         cells = {"Name": Text(label, style=style), "Mix": kind_bar_line(values, 10 if width >= 100 else 6),
-                 "Cache hit": fmt(values["cache_read"]), "Cache write": fmt(values["cache_write"]),
-                 "Uncached": fmt(values["input"]), "Output": fmt(values["output"]), "Total": total,
+                 **{KIND_LABELS[kind]: cell(fmt(values[kind])) for kind in KINDS}, "Total": cell(total),
                  "Hit %": f"{hit:.0f}%" if hit is not None else "—"}
         table.add_row(*(cells[column] for column in columns))
     return table
@@ -444,40 +503,30 @@ def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: boo
     total = sum(values.values())
 
     if detailed:
-        cw = width // 4
-        if cw <= 0:
+        # Grid: one column per kind in bar order, then Total; rows for amount and share.
+        label_w = 8
+        cw = (width - label_w) // (len(KINDS) + 1)
+        if cw < 8:
             return []
-        line1 = Text()
-        line2 = Text()
+        head, amounts, shares = Text(" " * label_w), Text("Est. $".ljust(label_w) if measure == "usd" else "Tokens".ljust(label_w), style="dim"), Text("Share".ljust(label_w), style="dim")
         for kind in KINDS:
             v = values.get(kind, 0.0)
-            amount = format_usd(v) if measure == "usd" else format_tokens(v)
-            pct = share_label(v, total)
-            label = KIND_LABELS[kind]
-            meaning = KIND_MEANINGS[kind]
-
-            cell1 = Text()
-            cell1.append("■", style=f"bold {KIND_STYLES[kind]}")
-            cell1.append(f" {label} {pct}", style="bold")
-            if cell1.cell_len > cw - 1:
-                cell1.truncate(cw - 1, overflow="ellipsis")
-            if cell1.cell_len < cw:
-                cell1.append(" " * (cw - cell1.cell_len))
-
-            cell2 = Text(f"  {amount} · {meaning}", style="dim")
-            if cell2.cell_len > cw - 1:
-                cell2.truncate(cw - 1, overflow="ellipsis")
-            if cell2.cell_len < cw:
-                cell2.append(" " * (cw - cell2.cell_len))
-
-            line1.append_text(cell1)
-            line2.append_text(cell2)
-
-        line1.no_wrap = True
-        line2.no_wrap = True
-        line1.truncate(width, overflow="ellipsis")
-        line2.truncate(width, overflow="ellipsis")
-        return [line1, line2]
+            cell = Text(KIND_GLYPHS[kind], style=KIND_STYLES[kind])
+            cell.append(f" {KIND_LABELS[kind]}", style="bold")
+            cell.truncate(cw, overflow="ellipsis")
+            head.append(" " * (cw - cell.cell_len))
+            head.append_text(cell)
+            label = format_usd(v) if measure == "usd" else format_tokens(v)
+            amounts.append(" " * (cw - len(label)))
+            amounts.append_text(magnitude_text(label))
+            shares.append(share_label(v, total).rjust(cw))
+        head.append("Total".rjust(cw), style="bold")
+        amounts.append((format_usd(total) if measure == "usd" else format_tokens(total)).rjust(cw), style="bold")
+        lines = [head, amounts, shares]
+        for line in lines:
+            line.no_wrap = True
+            line.truncate(width, overflow="ellipsis")
+        return lines
 
     # Compact
     items: list[Text] = []
@@ -489,7 +538,7 @@ def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: boo
         pct = share_label(v, total)
         label = KIND_LABELS[kind]
         item = Text()
-        item.append("■", style=KIND_STYLES[kind])
+        item.append(KIND_GLYPHS[kind], style=KIND_STYLES[kind])
         item.append(f" {label} {pct} {amount}")
         items.append(item)
 
@@ -515,38 +564,31 @@ def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: boo
 
 
 def kpi_lines(items: list[Kpi], width: int) -> list[Text]:
-    """KPI values and labels padded to column width, dropping items when narrow."""
+    """KPIs as an aligned grid: name, value, and (when wide) what the value means."""
     if not items or width <= 0:
         return []
-    kept = list(items)
-    while len(kept) > 1 and (width // len(kept)) < 14:
-        kept.pop()
-    n = len(kept)
-    cw = width // n
-
-    line1 = Text()
-    line2 = Text()
-    for item in kept:
-        val_text = Text(item.value, style="bold")
-        if val_text.cell_len > cw:
-            val_text.truncate(cw, overflow="ellipsis")
-        if val_text.cell_len < cw:
-            val_text.append(" " * (cw - val_text.cell_len))
-        line1.append_text(val_text)
-
-        lbl_text = Text(item.label, style="dim")
-        target_w = max(1, cw - 1) if cw > 1 else cw
-        if lbl_text.cell_len > target_w:
-            lbl_text.truncate(target_w, overflow="ellipsis")
-        if lbl_text.cell_len < cw:
-            lbl_text.append(" " * (cw - lbl_text.cell_len))
-        line2.append_text(lbl_text)
-
-    line1.no_wrap = True
-    line2.no_wrap = True
-    line1.truncate(width, overflow="ellipsis")
-    line2.truncate(width, overflow="ellipsis")
-    return [line1, line2]
+    detailed = width >= 88
+    per_row = 2 if detailed else 3
+    cw = width // per_row
+    name_w = max(len(item.name or "") for item in items) + 2
+    value_w = max(len(item.value) for item in items) + 2
+    if name_w + value_w > cw:
+        return []
+    lines: list[Text] = []
+    for i in range(0, len(items), per_row):
+        line = Text()
+        for item in items[i:i + per_row]:
+            cell = Text((item.name or "").ljust(name_w), style="dim")
+            cell.append(item.value.ljust(value_w), style="bold")
+            if detailed:
+                cell.append(item.label, style="dim")
+            cell.truncate(cw - 1, overflow="ellipsis")
+            cell.append(" " * (cw - cell.cell_len))
+            line.append_text(cell)
+        line.rstrip()
+        line.no_wrap = True
+        lines.append(line)
+    return lines
 
 
 def breakdown_lines(
@@ -571,7 +613,11 @@ def breakdown_lines(
 
     if legend in ("detailed", "compact"):
         detailed = (legend == "detailed") and (width >= 88)
-        lines.extend(kind_legend_lines(stats, measure, width, detailed=detailed))
+        key = kind_legend_lines(stats, measure, width, detailed=detailed)
+        if key:
+            # A gap keeps the color key from reading as part of the bar.
+            lines.append(Text(""))
+            lines.extend(key)
 
     if kpis_on:
         lines.extend(kpi_lines(kpis(stats, measure), width))
@@ -661,7 +707,7 @@ def usage_graph_lines(
                 if legend:
                     legend.append("   ")
                 legend.append("■", style=styles[item])
-                legend.append(f" {item} ({glyphs[item]}) {format_measure(total, measure)}")
+                legend.append(f" {item} {format_measure(total, measure)}")
     else:
         order = PROVIDER_ORDER
         buckets = period.series("provider", measure)
@@ -673,7 +719,7 @@ def usage_graph_lines(
                     legend.append("   ")
                 legend.append("■", style=styles[provider])
                 value = period.cost_by_provider[provider].total if measure == "usd" and provider in period.cost_by_provider else period.by_provider[provider].total
-                legend.append(f" {provider} ({glyphs[provider]}) {format_measure(value, measure)}")
+                legend.append(f" {provider} {format_measure(value, measure)}")
     if not legend:
         legend.append("No usage recorded")
     legend.truncate(width, overflow="ellipsis")
@@ -701,17 +747,23 @@ def usage_graph_lines(
             line.append(" ")
         line.truncate(width)
         lines.append(line)
+    def axis_label(start: datetime) -> str:
+        if period.window.bucket == "hour":
+            return str(start.hour) if start.hour in (0, 6, 12, 18) else ""
+        if period.window.key == "week":
+            return start.strftime("%a")
+        return str(start.day)
+
+    # One fixed stride for every label, wide enough for the longest label plus a
+    # space, so labels stay evenly spaced and each sits under its own bar.
+    col_w = bar_w + 1
+    longest = max((len(axis_label(start)) for start, _ in merged), default=1)
+    stride = 1 if period.window.bucket == "hour" else max(1, -(-(longest + 1) // col_w))
     labels_line = Text(" " * 6)
     for i, (start, _) in enumerate(merged):
-        offset = 6 + i * (bar_w + 1)
-        if period.window.bucket == "hour":
-            label = str(start.hour) if start.hour in (0, 6, 12, 18) else ""
-        elif period.window.key == "week":
-            label = start.strftime("%a")
-        else:
-            label = str(start.day)
-        # Leave at least one space after the previous label so numbers never run together.
-        if label and offset >= labels_line.cell_len + (labels_line.cell_len > 6) and offset + len(label) <= width:
+        offset = 6 + i * col_w
+        label = axis_label(start)
+        if label and i % stride == 0 and offset >= labels_line.cell_len + (labels_line.cell_len > 6) and offset + len(label) <= width:
             labels_line.append(" " * (offset - labels_line.cell_len) + label)
     lines.append(labels_line)
     return lines
@@ -1186,7 +1238,7 @@ def build_activity_table(
 
     for entry in entries:
         duration = "—" if entry.is_launch else format_duration(entry.duration_seconds)
-        tokens_str = activity_tokens_cell(entry, measure, model, syncing)
+        tokens_str = magnitude_text(activity_tokens_cell(entry, measure, model, syncing))
 
         is_sel = entry.entry_id == selected_id
         highlighted = is_sel and focused
@@ -1214,9 +1266,9 @@ def build_activity_table(
                 values = _kind_values_of(step_tokens, step_cost, measure)
                 fmt = format_usd if measure == "usd" else format_tokens
                 mix_cell = kind_bar_line(values, 8)
-                cache_hit_cell = fmt(values["cache_read"])
-                new_in_cell = fmt(values["input"] + values["cache_write"])
-                out_cell = fmt(values["output"])
+                cache_hit_cell = magnitude_text(fmt(values["cache_read"]))
+                new_in_cell = magnitude_text(fmt(values["input"] + values["cache_write"]))
+                out_cell = magnitude_text(fmt(values["output"]))
 
             row_cells = [title_text]
             if show_model:
@@ -1443,12 +1495,16 @@ def _action_items(step: ModelStep, width: int) -> tuple[str | None, list[tuple[T
             counts[name] = counts.get(name, 0) + 1
         entries: list[tuple[ToolCallDetail | None, str]] = []
         if step.thinking_tokens > 0:
-            entries.append((None, f"think  {step.thinking_tokens:,} thinking tokens"))
+            entries.append((None, f"Think · {step.thinking_tokens:,} thinking tokens"))
         details = step.tool_details or [ToolCallDetail(name=name) for name in step.tool_calls]
         entries.extend((d, describe_tool(d)) for d in details)
+        # Two columns: what kind of action (bold, aligned), then its target.
+        verb_w = max(len(t.split(" · ", 1)[0]) for _, t in entries) + 2
 
         def collapsed(t: str) -> Text:
-            line = Text(t)
+            verb, _, rest = t.partition(" · ")
+            line = Text(verb.ljust(verb_w), style="bold")
+            line.append(rest)
             line.truncate(width, overflow="ellipsis")
             return line
 
@@ -1542,16 +1598,19 @@ def build_activity_detail_lines(
         return _launch_detail_lines(entry, node, field, lines)
 
     clean = lambda value: neutralize(str(value), single_line=True)
-    header = f"{clean(step.row_label if step is not None else entry.title)} · {clean(entry.status)} · {format_duration(entry.duration_seconds)}"
-    if step is not None and step.started_at and step.completed_at:
-        header += f" · {clean(format_clock(step.started_at))}–{clean(format_clock(step.completed_at))}"
-    lines.append(Text(header, style="bold"))
+    title = Text(clean(step.row_label if step is not None else entry.title), style="bold")
+    title.append(f"  {clean(entry.status)}", style=get_status_style(entry.status) or "dim")
+    lines.append(title)
     model = (step.model if step is not None else None) or (node.model if node is not None else None)
     cost = step_usd(model, step) if step is not None else CostBreakdown()
     provider = (step.provider if step is not None else None) or (provider_key(node.driver, node.provider_instance_id) if node is not None else None)
-    identity = f"{clean(model or 'unknown')} · {clean(family_label(provider))}"
-    cost_label = f"est. {format_usd(cost.total)}" if cost.total > 0 else ""
-    lines.append(Text(identity + cost_label.rjust(max(1, width - len(identity)))))
+    when = format_duration(entry.duration_seconds)
+    if step is not None and step.started_at and step.completed_at:
+        when = f"{clean(format_clock(step.started_at))}–{clean(format_clock(step.completed_at))} · {when}"
+    summary = [("Model", f"{clean(model or 'unknown')} · {clean(family_label(provider))}"), ("Time", when)]
+    if cost.total > 0:
+        summary.append(("Est. cost", f"{format_usd(cost.total)} at API list prices"))
+    lines.extend(_key_value_lines(summary))
     lines.append(_section_rule("Tokens", width))
     if step is not None and entry.usage_status == "unavailable":
         lines.append(Text("usage unavailable (not recorded; not zero)"))
@@ -1564,40 +1623,9 @@ def build_activity_detail_lines(
             field("Usage source", "partial usage recorded")
         total_input = step.input_tokens + step.cache_read_tokens + step.cache_creation_tokens
         values = {"cache_read": step.cache_read_tokens, "cache_write": step.cache_creation_tokens, "input": step.input_tokens, "output": step.output_tokens}
-        bar = Text("[")
-        bar.append_text(kind_bar_line(values, max(1, width - 2)))
-        bar.append("]")
-        lines.append(bar)
-        lines.append(Text(f"{' Prompt · what the model read':<38} {total_input:>10,}"))
-        def token_row(kind: str, label: str, value: int) -> None:
-            pct = f"{value / total_input * 100:.1f}%" if total_input else "—"
-            row = Text("   ")
-            row.append(KIND_GLYPHS[kind], style=KIND_STYLES[kind])
-            row.append(f" {label:<12} {value:>10,} {pct:>6}   {TOKEN_ROW_MEANINGS[kind]:<27}")
-            if cost.total > 0:
-                row.append(f" {format_usd(getattr(cost, kind)):>7}")
-            lines.append(row)
-        token_row("cache_read", "Cache hit", step.cache_read_tokens)
-        if step.cache_creation_tokens:
-            token_row("cache_write", "Cache write", step.cache_creation_tokens)
-        token_row("input", "Uncached", step.input_tokens)
-        output = f"{' Output · what the model wrote':<38} {step.output_tokens:>10,}"
-        if cost.total > 0:
-            output += f" {format_usd(cost.output):>23}"
-        lines.append(Text(output))
-        if step.thinking_tokens:
-            response = step.response_tokens or max(0, step.output_tokens - step.thinking_tokens)
-            row = Text("   ")
-            row.append(KIND_GLYPHS["output"], style=KIND_STYLES["output"])
-            row.append(f" {'Response':<12} {response:>10,}          {TOKEN_ROW_MEANINGS['response']}")
-            lines.append(row)
-            lines.append(Text(f"     {'Thinking':<12} {step.thinking_tokens:>10,}          {TOKEN_ROW_MEANINGS['thinking']}"))
-        total_line = Text(f"{' Total':<38} {step.total_tokens:>10,}")
-        if cost.total > 0:
-            total_line.append(f"  est. {format_usd(cost.total)} at API list prices")
-        elif cost.unpriced_tokens:
-            total_line.append("  cost unpriced (no list price for this model)", style="dim")
-        lines.append(total_line)
+        lines.append(kind_bar_line(values, max(1, width)))
+        lines.append(Text(""))
+        lines.extend(_token_table_lines(step, cost, total_input, width))
     if step is not None:
         rule_index = len(lines)
         lines.append(_section_rule("What it did", width))
@@ -1627,12 +1655,83 @@ def build_activity_detail_lines(
                         lines.append(Text("  … (truncated)", style="dim"))
     lines.append(_section_rule("Details", width))
     if step is not None:
-        if step.provider_turn_id:
-            lines.append(Text(f"Provider turn id: {clean(step.provider_turn_id)} (ordinal {step.step_index})", style="dim"))
-        else:
-            lines.append(Text(f"Step index: {step.step_index}", style="dim"))
-        lines.append(Text(f"Source: {clean(step.source)}", style="dim"))
+        details = [("Turn id", f"{clean(step.provider_turn_id)} (ordinal {step.step_index})")] if step.provider_turn_id else [("Step index", str(step.step_index))]
+        details.append(("Source", clean(step.source)))
+        lines.extend(_key_value_lines(details, dim=True))
     return lines
+
+
+def _key_value_lines(pairs: list[tuple[str, str]], dim: bool = False) -> list[Text]:
+    """Aligned two-column rows: a dim name column, then the value."""
+    name_w = max((len(name) for name, _ in pairs), default=0) + 2
+    lines = []
+    for name, value in pairs:
+        line = Text(name.ljust(name_w), style="dim")
+        line.append(value, style="dim" if dim else "")
+        lines.append(line)
+    return lines
+
+
+def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, width: int) -> list[Text]:
+    """Per-kind token table for one step: kind, tokens, share of prompt, est. $, meaning.
+
+    Prompt kinds come first with a prompt subtotal, then output and its
+    response/thinking split, then the total. Zero cache writes and an absent
+    thinking split are left out; the $ column shows only for priced steps and
+    the meaning column only when it fits.
+    """
+    priced = cost.total > 0
+    rows: list[tuple[str, str, str, str, str, str]] = []  # glyph kind, label, tokens, share, usd, meaning
+
+    def share(value: int) -> str:
+        return f"{value / total_input * 100:.1f}%" if total_input else "—"
+
+    for kind, label, value in (("cache_read", "Cache hit", step.cache_read_tokens),
+                               ("cache_write", "Cache write", step.cache_creation_tokens),
+                               ("input", "Uncached", step.input_tokens)):
+        if kind == "cache_write" and not value:
+            continue
+        rows.append((kind, label, f"{value:,}", share(value), format_usd(getattr(cost, kind)), TOKEN_ROW_MEANINGS[kind]))
+    prompt_usd = cost.cache_read + cost.cache_write + cost.input
+    rows.append(("", "Prompt total", f"{total_input:,}", "100%" if total_input else "—", format_usd(prompt_usd), "what the model read"))
+    rows.append(("output", "Output", f"{step.output_tokens:,}", "", format_usd(cost.output), "what the model wrote"))
+    if step.thinking_tokens:
+        response = step.response_tokens or max(0, step.output_tokens - step.thinking_tokens)
+        rows.append(("", "├ Response", f"{response:,}", "", "", TOKEN_ROW_MEANINGS["response"]))
+        rows.append(("", "└ Thinking", f"{step.thinking_tokens:,}", "", "", TOKEN_ROW_MEANINGS["thinking"]))
+    total_note = "" if priced else ("no list price for this model" if cost.unpriced_tokens else "")
+    rows.append(("", "Total", f"{step.total_tokens:,}", "", format_usd(cost.total), total_note))
+
+    label_w = max(len(r[1]) for r in rows) + 2
+    tok_w = max(len("Tokens"), *(len(r[2]) for r in rows))
+    share_w = len("Of prompt")
+    usd_w = max(len("Est. $"), *(len(r[4]) for r in rows)) if priced else 0
+    fixed = 2 + label_w + tok_w + 2 + share_w + (2 + usd_w if priced else 0)
+    meaning_w = max(len(r[5]) for r in rows)
+    show_meaning = fixed + 3 + meaning_w <= width or (not priced and total_note)
+
+    def row_line(glyph_kind: str, label: str, tokens: str, pct: str, usd: str, meaning: str, style: str = "") -> Text:
+        line = Text("  ")
+        line.append(KIND_GLYPHS[glyph_kind] if glyph_kind else " ", style=KIND_STYLES.get(glyph_kind, ""))
+        line.append(" " + label.ljust(label_w), style=style)
+        line.append(tokens.rjust(tok_w), style=style)
+        line.append("  " + pct.rjust(share_w), style="dim" if style != "dim" else style)
+        if priced:
+            line.append("  " + usd.rjust(usd_w), style=style)
+        if show_meaning and meaning:
+            line.append("   " + meaning, style="dim")
+        line.no_wrap = True
+        return line
+
+    out = [row_line("", "Kind", "Tokens", "Of prompt", "Est. $", "", style="dim")]
+    for kind, label, tokens, pct, usd, meaning in rows:
+        style = "bold" if label in ("Prompt total", "Output", "Total") else ""
+        if label == "Output":
+            out.append(Text(""))
+        if label == "Total":
+            out.append(Text("  " + "─" * max(1, min(width - 2, fixed - 2)), style="dim"))
+        out.append(row_line(kind, label, tokens, pct, usd, meaning, style))
+    return out
 
 
 ORIGIN_LABELS = {"app_owned": "app-owned", "native": "native", "lineage": "thread lineage"}
@@ -1675,56 +1774,49 @@ def _launch_detail_lines(entry: ActivityEntry, node: ThreadTelemetryNode | None,
 
 
 def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: str = "tokens") -> list[Text]:
-    """Build compact scope summary lines for interactive live browser frame."""
-    if node.status == "running":
-        turn_label = "Current turn (running)"
-    elif node.status == "idle":
-        turn_label = "Latest completed turn (idle)"
-    else:
-        turn_label = "Latest completed turn"
-
-    turn = node.current_turn_metrics
-    avail = node.turn_metrics_availability if node.turn_metrics_availability else (turn.availability if turn else "unavailable")
-
+    """Usage grid for an agent: its own work and its work plus subagents."""
     usd = measure == "usd"
 
     def amount(tokens: int, cost) -> str:
         if not usd:
-            return f"{format_tokens(tokens)} tokens"
+            return format_tokens(tokens)
         if cost is None:
-            return "cost n/a"
+            return "n/a"
         if cost.total <= 0 and cost.unpriced_tokens:
             return "unpriced"
-        return f"{format_usd(cost.total)} est."
+        return format_usd(cost.total)
 
-    t_cost = turn_cost(node) if usd else None
-    if avail == "available" and turn is not None:
-        turn_val = f"{turn.steps_display}, {amount(turn.total_tokens, t_cost)}, {format_duration(turn.duration_seconds)}"
-    elif avail == "partial" and turn is not None:
-        turn_val = f"partial ({amount(turn.total_tokens, t_cost)}, {format_duration(turn.duration_seconds)})"
-    else:
-        turn_val = f"unavailable ({node.latest_step_label})" if node.latest_step_label else "unavailable"
-
-    self_val = f"{node.self_metrics.steps_display}, {amount(node.self_metrics.total_tokens, node_cost(node, rollup=False) if usd else None)}, {format_duration(node.self_metrics.duration_seconds)}"
     n_sub = node.rollup_metrics.total_subagents
-    rollup_label = f"Chat + subagents (+{n_sub} subs)" if n_sub > 0 else "Chat + subagents"
-    rollup_val = f"{node.rollup_metrics.steps_display}, {amount(node.rollup_metrics.total_tokens, node_cost(node) if usd else None)}, {format_duration(node.rollup_metrics.duration_seconds)}"
-
-    scopes = [
-        (turn_label, turn_val),
-        ("Whole chat · this agent", self_val),
-        (rollup_label, rollup_val),
+    rows = [
+        ("Whole chat · this agent",
+         amount(node.self_metrics.total_tokens, node_cost(node, rollup=False) if usd else None),
+         format_duration(node.self_metrics.duration_seconds)),
+        (f"Chat + subagents (+{n_sub} subs)" if n_sub > 0 else "Chat + subagents",
+         amount(node.rollup_metrics.total_tokens, node_cost(node) if usd else None),
+         format_duration(node.rollup_metrics.duration_seconds)),
     ]
     if node.store_state == "syncing":
-        scopes = [(label, "syncing…") for label, _ in scopes]
-    label_width = max(len(label) for label, _ in scopes)
+        rows = [(label, "syncing…", "") for label, *_ in rows]
+
+    # Grid: Scope | Tokens (or Est. $) | Time. Numbers right-align; the scope
+    # column takes what is left and truncates first.
+    header = ("Scope", "Est. $" if usd else "Tokens", "Time")
+    amt_w = max(len(r[1]) for r in [header, *rows])
+    time_w = max(len(r[2]) for r in [header, *rows])
+    label_w = max(len(r[0]) for r in rows)
+    label_w = max(8, min(label_w, width - amt_w - time_w - 4))
     lines: list[Text] = []
-    for label, value in scopes:
+    for i, (label, amt, tm) in enumerate([header, *rows]):
         line = Text()
-        line.append(f"{label}:", style="bold cyan")
-        line.append(" " * (label_width - len(label) + 1))
-        line.append("│ ", style="cyan")
-        line.append(value.replace(", ", " · "))
+        line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold cyan")
+        line.append("  ")
+        if i == 0:
+            line.append(amt.rjust(amt_w), style="dim")
+        else:
+            line.append(" " * (amt_w - len(amt)))
+            line.append_text(magnitude_text(amt))
+        line.append("  ")
+        line.append(tm.rjust(time_w), style="dim")
         line.no_wrap = True
         lines.append(line)
 
@@ -1874,3 +1966,214 @@ def build_sessions_table(rows: list[dict]) -> Table:
             format_tokens(row.get("tokens", 0)),
         )
     return table
+
+
+def format_countdown(seconds: float) -> str:
+    """``4d 03h`` / ``2h 05m`` / ``42m`` / ``<1m`` until a window resets."""
+    minutes = int(max(0.0, seconds) // 60)
+    if minutes < 1:
+        return "<1m"
+    hours, minutes = divmod(minutes, 60)
+    if hours >= 24:
+        days, hours = divmod(hours, 24)
+        return f"{days}d {hours:02d}h"
+    return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m"
+
+
+def _limit_color(used: float) -> str:
+    return "green" if used < 0.6 else "yellow" if used <= 0.85 else "red"
+
+
+def _session_pace(row: LimitRow, now: datetime, *, weekly: bool = False) -> Text:
+    """Compare quota consumed with elapsed time in its session or weekly window."""
+    current = row.weekly_current(now) if weekly else row.is_current(now)
+    if not current:
+        return Text("  ")
+    resets_at = row.weekly_resets_at if weekly else row.resets_at
+    used = row.weekly_used if weekly else row.used
+    duration = timedelta(days=7) if weekly else WINDOW
+    elapsed = max(0.0, min(1.0, 1 - (resets_at - now) / duration))
+    delta = used - elapsed
+    if abs(delta) < 0.005:
+        return Text(" →", style="dim")
+    return Text(" ↑" if delta > 0 else " ↓", style="red" if delta > 0 else "green")
+
+
+def limit_bar(used: float, width: int = 10) -> Text:
+    filled = max(0, min(width, round(used * width)))
+    bar = Text("█" * filled, style=_limit_color(used))
+    bar.append("░" * (width - filled), style="dim")
+    return bar
+
+
+# (5h tail variant, weekly variant) pairs, richest first; None drops that part.
+_LIMIT_LEVELS = ((0, 0), (1, 0), (1, 1), (2, 1), (2, 2), (2, 3), (2, None))
+
+
+def _five_hour_tail(row: Any, now: datetime, variant: int) -> tuple[str, str]:
+    """(text, style) after the 5h bar."""
+    state = row.state(now)
+    if state == "current":
+        reset = row.resets_at.astimezone(now.tzinfo)
+        left = format_countdown((row.resets_at - now).total_seconds())
+        return (f"  resets {reset:%H:%M} · in {left}", f"  resets in {left}", f"  {left}")[variant], ""
+    if state in ("reset", "no_data"):
+        return ("  reset time unknown", "  unknown", "  unknown")[variant], "dim"
+    return "", ""
+
+
+def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
+    """The weekly window after the 5h part: ``│ week 20% ██░░░░  Sat 13:59 · in 4d 10h``."""
+    tail = Text()
+    if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
+        return tail
+    tail.append("  │", style="dim")
+    tag = " week " if variant < 2 else " wk "
+    if not row.weekly_current(now):
+        tail.append(f"{tag}--%", style="dim")
+        return tail
+    used = row.weekly_used
+    tail.append(tag)
+    tail.append(f"{round(used * 100):>3d}%", style="bold")
+    tail.append_text(_session_pace(row, now, weekly=True))
+    left = format_countdown((row.weekly_resets_at - now).total_seconds())
+    if variant < 2:
+        tail.append(" ")
+        tail.append_text(limit_bar(used, 6))
+        reset = row.weekly_resets_at.astimezone(now.tzinfo)
+        tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}")
+    elif variant == 2:
+        tail.append(f" {left}")
+    return tail
+
+
+def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
+    """One line per provider account: used share of the 5-hour window and when it resets,
+    then the weekly window when the provider reports one. Every row uses the same layout
+    so the weekly column lines up; detail is dropped until the widest row fits."""
+    if not rows:
+        return [Text("No providers found", style="dim")]
+    label_w = min(20, max(len(r.label) for r in rows)) + 2
+
+    def head(row: Any) -> Text:
+        line = Text(row.label[: label_w - 2].ljust(label_w))
+        state = row.state(now)
+        if state == "current":
+            line.append(f"{round(row.used * 100):>3d}% ", style="bold")
+            line.append_text(limit_bar(row.used))
+            line.append_text(_session_pace(row, now))
+        elif state in ("reset", "no_data"):
+            # No reading for the live window (offline, or the CLI couldn't be asked).
+            # Server-side windows run on their own clock, so don't guess a time or a 0%.
+            line.append(" --% ", style="dim")
+            line.append_text(limit_bar(0.0))
+            line.append("  ")
+        else:
+            line.append(row.note or "unavailable", style="dim")
+        return line
+
+    def build(level: tuple[int, int | None]) -> list[Text]:
+        five_variant, week_variant = level
+        tails = [_five_hour_tail(row, now, five_variant) for row in rows]
+        weeklies = [_weekly_tail(row, now, week_variant) for row in rows]
+        col = max(len(text) for text, _ in tails) if any(w.cell_len for w in weeklies) else 0
+        out = []
+        for row, (text, style), weekly in zip(rows, tails, weeklies):
+            line = head(row)
+            if weekly.cell_len:
+                line.append(text.ljust(col), style=style)
+                line.append_text(weekly)
+            else:
+                line.append(text, style=style)
+            out.append(line)
+        return out
+
+    lines = None
+    for level in _LIMIT_LEVELS:
+        candidate = build(level)
+        if all(line.cell_len <= width for line in candidate):
+            lines = candidate
+            break
+    if lines is None:
+        lines = build(_LIMIT_LEVELS[-1])
+    for row, line in zip(rows, lines):
+        if row.state(now) == "current":
+            stamp = f"  as of {row.observed_at.astimezone(now.tzinfo):%H:%M}"
+            if (now - row.observed_at).total_seconds() >= 120 and line.cell_len + len(stamp) <= width:
+                line.append(stamp, style="dim")
+        line.no_wrap = True
+        line.truncate(max(1, width), overflow="ellipsis")
+    return lines
+
+
+def limits_strip(
+    rows: Sequence[LimitRow] | None,
+    now: datetime,
+    width: int,
+    suffix: str = "",
+) -> Text:
+    """Compact single-line limits strip for the header across screens."""
+    if width <= 0:
+        return Text("", no_wrap=True)
+
+    if rows is None:
+        line = Text("t3-top")
+        line.append(" · ", style="dim")
+        line.append("reading limits…", style="dim")
+    elif not rows:
+        line = Text("t3-top")
+        line.append(" · ", style="dim")
+        line.append("no providers found", style="dim")
+    else:
+        def _segment(row: LimitRow, with_countdown: bool, with_weekly: bool) -> Text:
+            state = row.state(now)
+            if state == "current":
+                seg = Text(f"{row.label} ")
+                used = row.used if row.used is not None else 0.0
+                seg.append(f"{round(used * 100)}%", style=_limit_color(used))
+                seg.append_text(_session_pace(row, now))
+                if with_countdown and row.resets_at is not None:
+                    left = format_countdown((row.resets_at - now).total_seconds())
+                    seg.append(f" {left.replace(' ', '')}")
+            elif state in ("reset", "no_data"):
+                seg = Text(f"{row.label} --%", style="dim")
+            elif state == "unavailable":
+                tail = "\u2026" if row.note == FETCHING_NOTE else "?"
+                return Text(f"{row.label} {tail}", style="dim")
+            else:
+                return Text(f"{row.label} ?", style="dim")
+            if with_weekly and row.weekly_used is not None:
+                if row.weekly_current(now):
+                    seg.append(" (wk ")
+                    seg.append(f"{round(row.weekly_used * 100)}%", style=_limit_color(row.weekly_used))
+                    seg.append_text(_session_pace(row, now, weekly=True))
+                    seg.append(")")
+                else:
+                    seg.append(" (wk --%)", style="dim")
+            return seg
+
+        def _assemble(with_countdown: bool, with_weekly: bool = True) -> Text:
+            strip = Text()
+            for i, row in enumerate(rows):
+                if i > 0:
+                    strip.append("  ·  ", style="dim")
+                strip.append_text(_segment(row, with_countdown, with_weekly))
+            return strip
+
+        # Drop the 5h countdown first, then the weekly share.
+        for with_countdown, with_weekly in ((True, True), (False, True), (False, False)):
+            line = _assemble(with_countdown, with_weekly)
+            if line.cell_len <= width:
+                break
+
+    line.no_wrap = True
+    if line.cell_len > width:
+        line.truncate(width, overflow="ellipsis")
+
+    suffix_len = Text(suffix).cell_len if suffix else 0
+    if suffix_len > 0 and line.cell_len + 2 + suffix_len <= width:
+        pad = width - line.cell_len - suffix_len
+        line.append(" " * pad)
+        line.append(suffix, style="dim")
+
+    return line

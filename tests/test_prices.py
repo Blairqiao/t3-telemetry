@@ -9,12 +9,47 @@ from t3_telemetry.prices import CostBreakdown, model_key, rate_for, step_cost
     ("gemini-3.8-flash-high", "gemini-3.8-flash"),
     ("claude-opus-5-5", "claude-opus-5-5"),
     ("claude-opus-5-20260101", "claude-opus-5"),
+    ("claude-fable-5-2", "claude-fable-5-2"),
+    ("claude-fable-5-2-20261101", "claude-fable-5-2"),
+    ("claude-fable-5-1", "claude-fable-5-1"),
     ("codex-auto-review", None), ("<synthetic>", None), (None, None),
     ("GPT-6.1-SOL-high", "gpt-6.1-sol"), ("gpt-6-astra-high", "gpt-6-astra"),
     ("gpt-6.1-astra", None), ("gpt-6-sol", None),
+    ("claude-sonnet", "claude-sonnet-5-5"),
+    ("claude sonnet", "claude-sonnet-5-5"),
+    ("sonnet", "claude-sonnet-5-5"),
+    ("sonnet-4-6", "claude-sonnet-4-6"),
+    ("opus", "claude-opus-5-5"),
+    ("haiku", "claude-haiku-5-5"),
+    ("fable", "claude-fable-5-2"),
+    ("argon", "gemini-4-argon"),
+    ("flash", "gemini-3.8-flash"),
+    ("sol", "gpt-6.1-sol"),
+    ("terra", "gpt-6.1-terra"),
+    ("astra", "gpt-6-astra"),
+    ("luna", "gpt-6-luna"),
+    ("gemini-argon", "gemini-4-argon"),
+    ("gemini argon", "gemini-4-argon"),
+    ("gemini-argon-medium", "gemini-4-argon"),
+    ("gemini-4-argon-medium", "gemini-4-argon"),
+    ("gemini-4-argon-trial", "gemini-4-argon"),
+    ("claude-sonnet-5-5-high", "claude-sonnet-5-5"),
+    ("Claude Sonnet 5.5 (High)", "claude-sonnet-5-5"),
+    ("Gemini 4 Argon (Medium)", "gemini-4-argon"),
 ])
 def test_model_key(model, expected):
     assert model_key(model) == expected
+
+
+def test_fable_rates():
+    rate_52 = rate_for("claude-fable-5-2", None)
+    assert rate_52 is not None
+    assert (rate_52.input, rate_52.output, rate_52.cache_read, rate_52.cache_write) == (8, 40, 0.2, 10)
+    rate_51 = rate_for("claude-fable-5-1", None)
+    assert rate_51 is not None
+    assert (rate_51.input, rate_51.output, rate_51.cache_read, rate_51.cache_write) == (10, 50, 0.25, 12.5)
+    cost = step_cost("claude-fable-5-2", None, 1_000_000, 1_000_000, 1_000_000, 1_000_000)
+    assert (cost.input, cost.cache_read, cost.cache_write, cost.output, cost.total) == pytest.approx((8, 0.2, 10, 40, 58.2))
 
 
 def test_effective_date():

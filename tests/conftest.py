@@ -20,3 +20,18 @@ def no_network(monkeypatch):
         raise AssertionError("network access in tests")
 
     monkeypatch.setattr("urllib.request.urlopen", reject)
+
+
+@pytest.fixture(autouse=True)
+def no_agy(monkeypatch):
+    """Fail loudly if a test would run the real agy, claude or codex CLI, or touch a keychain."""
+    class SubprocessInTests(BaseException):  # BaseException: the poller's catch-all must not hide it
+        pass
+
+    def reject(*args, **kwargs):
+        raise SubprocessInTests("agy/claude/codex subprocess in tests")
+
+    monkeypatch.setattr("t3_telemetry.agy_quota.subprocess_runner", reject)
+    monkeypatch.setattr("t3_telemetry.agy_quota._unlock_keychain", reject)
+    monkeypatch.setattr("t3_telemetry.live_limits.claude_runner", reject)
+    monkeypatch.setattr("t3_telemetry.live_limits.codex_rpc", reject)

@@ -140,3 +140,58 @@ def test_claude_turns_resuming_and_sync_time(tmp_path):
     assert store.get_meta("last_sync_at") is not None
     store.close()
 
+
+
+def test_antigravity_origin_and_cli_names(tmp_path):
+    import sqlite3
+
+    t3_convs = tmp_path / "t3" / "providers" / "antigravity" / "inst" / "antigravity-acp" / "conversations"
+    cli_dir = tmp_path / "agy-cli"
+    cli_convs = cli_dir / "conversations"
+    for folder, name in ((t3_convs, "from-t3"), (cli_convs, "titled"), (cli_convs, "folder-only"), (cli_convs, "bare")):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{name}.db").write_bytes(b"db")
+    index = sqlite3.connect(cli_dir / "conversation_summaries.db")
+    index.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT)")
+    index.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?)", [
+        ("titled", "Refactor the parser", '["file:///work/app"]'),
+        ("folder-only", "", '["file:///work/my%20tool"]'),
+        ("bare", "", "[]"),
+    ])
+    index.commit()
+    index.close()
+
+    def reader(native_id, t3_dir):
+        return ConversationTelemetry(native_id=native_id, steps=[ModelStep(step_index=1, started_at="2026-11-03T00:00:00Z")])
+
+    store = TelemetryStore(tmp_path / "store.db")
+    collector = Collector(store, SourceRoots(tmp_path / "none", [], [t3_convs, cli_convs], tmp_path / "t3"), reader=reader)
+    assert collector.agy_cli_dir == cli_dir
+    collector.sync()
+    sessions = store.sessions_by_key()
+    assert sessions["antigravity:from-t3"].origin_hint == "t3"
+    assert {k: sessions[k].origin_hint for k in ("antigravity:titled", "antigravity:folder-only", "antigravity:bare")} == {
+        "antigravity:titled": "cli", "antigravity:folder-only": "cli", "antigravity:bare": "cli"}
+    assert (sessions["antigravity:titled"].title, sessions["antigravity:titled"].cwd) == ("Refactor the parser", "/work/app")
+    assert (sessions["antigravity:folder-only"].title, sessions["antigravity:folder-only"].cwd) == (None, "/work/my tool")
+    assert (sessions["antigravity:bare"].title, sessions["antigravity:bare"].cwd) == (None, None)
+    store.close()
+
+
+def test_untitled_sessions_are_named_by_first_prompt(tmp_path):
+    from datetime import datetime, timezone
+    from t3_telemetry.store import SessionRecord, StepRecord, TurnRecord
+    from t3_telemetry.usage import build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "store.db")
+    store.upsert_sessions([SessionRecord("codex:a", "codex", "a", origin_hint="cli")])
+    store.upsert_steps([StepRecord("codex:a", "e", "2026-11-03T00:00:00Z", input_tokens=1)])
+    store.upsert_turns([
+        TurnRecord("codex:a", "t2", started_at="2026-11-03T00:05:00Z", prompt="second"),
+        TurnRecord("codex:a", "t1", started_at="2026-11-03T00:00:00Z", prompt="  Fix the\n  flaky test " + "x" * 100),
+    ])
+    report = build_store_usage_report(store, datetime(2026, 11, 3, 12, tzinfo=timezone.utc))
+    title = report.external[0].title
+    assert title.startswith("Fix the flaky test xxx") and title.endswith("…") and len(title) == 80
+    assert report.all_time["session:codex:a"].title == title
+    store.close()

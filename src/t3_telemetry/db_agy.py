@@ -10,10 +10,11 @@ import json
 import re
 import sqlite3
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from t3_telemetry.models import ConversationTelemetry, ModelStep, NativeLaunchRecord, ToolCallDetail
 from t3_telemetry.paths import antigravity_cli_dir
-from t3_telemetry.protobuf import decode_step_metadata
+from t3_telemetry.protobuf import decode_gen_metadata_model, decode_step_metadata
 
 UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 CONV_ID_PATTERN = re.compile(r"\"conversationId\"\s*:\s*\"([0-9a-fA-F-]{36})\"")
@@ -366,11 +367,32 @@ def read_agy_conversation(
             except sqlite3.OperationalError:
                 pass
 
-            # Query inference steps (step_type = 15)
+            # Query gen_metadata if table exists
+            gm_by_idx: dict[int, str] = {}
+            gm_ordered: list[str] = []
+            preferred_conv_model: str | None = None
+            try:
+                cursor.execute("SELECT idx, data FROM gen_metadata ORDER BY idx ASC")
+                for gm_idx, gm_data in cursor.fetchall():
+                    m = decode_gen_metadata_model(gm_data)
+                    if m:
+                        gm_by_idx[gm_idx] = m
+                        gm_ordered.append(m)
+                        if preferred_conv_model is None or ("-trial" not in m and not m.endswith("-n")):
+                            preferred_conv_model = m
+            except sqlite3.OperationalError:
+                pass
+
+            # Query inference steps (step_type = 15 completed, 17 failed/quota)
             cursor.execute(
-                "SELECT idx, step_type, status, metadata FROM steps WHERE step_type = 15 ORDER BY idx ASC"
+                "SELECT idx, step_type, status, metadata FROM steps WHERE step_type IN (15, 17) ORDER BY idx ASC"
             )
             rows = cursor.fetchall()
+            if not rows and preferred_conv_model:
+                cursor.execute(
+                    "SELECT idx, step_type, status, metadata FROM steps WHERE step_type = 14 ORDER BY idx ASC"
+                )
+                rows = cursor.fetchall()
             conn.close()
 
             steps: list[ModelStep] = []
@@ -378,8 +400,16 @@ def read_agy_conversation(
 
             for ordinal, (idx, _st, _status, meta_blob) in enumerate(rows):
                 meta = decode_step_metadata(meta_blob)
-                if model_name is None and meta.get("model_name"):
-                    model_name = meta["model_name"]
+                step_model = (
+                    meta.get("model_name")
+                    or gm_by_idx.get(idx)
+                    or (gm_ordered[ordinal] if ordinal < len(gm_ordered) else None)
+                    or preferred_conv_model
+                )
+                if step_model and preferred_conv_model and ("-trial" in step_model or step_model.endswith("-n")):
+                    step_model = preferred_conv_model
+                if model_name is None and step_model:
+                    model_name = step_model
 
                 # Match tool calls by step_index == idx first, or by ordinal PLANNER_RESPONSE
                 tools = tool_calls_by_step.get(idx)
@@ -395,7 +425,7 @@ def read_agy_conversation(
                 step = ModelStep(
                     step_index=idx,
                     source=source_label,
-                    status="completed",
+                    status="completed" if _st == 15 else "failed",
                     input_tokens=meta["input_tokens"],
                     cache_read_tokens=meta["cache_read_tokens"],
                     cache_creation_tokens=meta["cache_creation_tokens"],
@@ -407,8 +437,12 @@ def read_agy_conversation(
                     started_at=meta["started_at"],
                     completed_at=meta["completed_at"],
                     duration_seconds=meta["duration_seconds"],
+                    model=step_model,
                 )
                 steps.append(step)
+
+            if model_name is None:
+                model_name = preferred_conv_model
 
             return ConversationTelemetry(
                 native_id=native_id,
@@ -443,3 +477,35 @@ def read_agy_conversation(
         model_name=None,
         source="missing",
     )
+
+
+def read_agy_cli_names(cli_dir: Path | None = None) -> dict[str, tuple[str | None, str | None]]:
+    """Title and workspace folder per conversation, from the agy CLI's own summary index.
+
+    The conversation databases carry neither, so CLI chats would otherwise be named by ID.
+    Opened read-only; a missing or unreadable index yields an empty map.
+    """
+    db_path = (cli_dir or antigravity_cli_dir()) / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        try:
+            rows = conn.execute("SELECT conversation_id, title, workspace_uris FROM conversation_summaries").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {}
+    names = {}
+    for conversation_id, title, workspaces in rows:
+        cwd = None
+        try:
+            uris = json.loads(workspaces) if workspaces else []
+        except (TypeError, ValueError):
+            uris = []
+        first = next((u for u in uris if isinstance(u, str) and u.startswith("file://")), None)
+        if first:
+            cwd = unquote(urlparse(first).path) or None
+        if conversation_id and ((title or "").strip() or cwd):
+            names[conversation_id] = ((title or "").strip() or None, cwd)
+    return names

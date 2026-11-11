@@ -251,7 +251,7 @@ def test_list_viewport_row_budget_60x24_select_30th_chat():
     # Select the 30th chat (index 29)
     nav.selected_id = roots[29].thread_id
 
-    layout = _browser_frame(roots, node=None, summary=None, nav=nav, height=24, width=60)
+    layout = _browser_frame(roots, node=None, nav=nav, height=24, width=60)
     buf = io.StringIO()
     console = Console(file=buf, width=60, height=24, force_terminal=True, color_system=None)
     console.print(layout)
@@ -438,7 +438,7 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     nav.current_screen.selected_child_id = child.thread_id
     nav.current_screen.focus = "overview"
 
-    layout = _browser_frame([], node=root, summary=root, nav=nav, height=24, width=60)
+    layout = _browser_frame([], node=root, nav=nav, height=24, width=60)
     buf = io.StringIO()
     console = Console(file=buf, width=60, height=24, force_terminal=True, color_system=None)
     console.print(layout)
@@ -704,54 +704,6 @@ def test_navigation_retention_reopening_screen_preserves_context_history(tmp_pat
     assert history_store.get(key_b)[0].used_tokens == 34000
 
 
-def test_summary_thread_switch_isolation_does_not_contaminate_selected_graph(tmp_path: Path):
-    db_file = tmp_path / "statev2.sqlite"
-    conn = setup_test_db(db_file)
-
-    # Thread S (summary): 50,000 tokens
-    # Thread A (selected): 10,000 tokens
-    for tid, ptid, tok, updated in [
-        ("th-summary", "pt-summary", 50000, "2026-11-03T10:10:00Z"),
-        ("th-selected", "pt-selected", 10000, "2026-11-03T10:00:00Z"),
-    ]:
-        th_payload = {"modelSelection": {"model": "gpt-5-codex"}, "lineage": {"parentThreadId": None}}
-        conn.execute("""
-        INSERT INTO orchestration_v2_projection_threads
-        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
-         active_provider_thread_id, created_at, updated_at, deleted_at, payload_json, provider_instance_id)
-        VALUES (?, 'proj', ?, 'codex', 'full-access', 'default', ?,
-                '2026-11-03T10:00:00Z', ?, NULL, ?, 'codex_inst')
-        """, (tid, f"Thread {tid}", ptid, updated, json.dumps(th_payload)))
-
-        pt_payload = {
-            "nativeThreadRef": {"driver": "codex", "nativeId": f"c-{tid}"},
-            "contextUsage": {"usedTokens": tok, "maxTokens": 200000}
-        }
-        conn.execute("""
-        INSERT INTO orchestration_v2_projection_provider_threads
-        (provider_thread_id, thread_id, owner_node_id, provider, status, updated_at, payload_json, driver, provider_instance_id)
-        VALUES (?, ?, ?, 'codex', 'running', ?, ?, 'codex', 'codex_inst')
-        """, (ptid, tid, tid, updated, json.dumps(pt_payload)))
-    conn.commit()
-    conn.close()
-
-    seed_store(tmp_path / "store.sqlite", [("th-summary", 50000), ("th-selected", 10000)])
-    history_store = ContextHistoryStore()
-    # Query th-selected so it is selected, while th-summary is latest (roots[0]) as summary
-    args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "th-selected", "--t3-dir", str(tmp_path), "--interval", "10.0"])
-    adapter = ScriptedAdapter(["q"])
-
-    run_live_loop(args, _adapter=adapter, _max_iterations=1, _live_cls=lambda **kw: CaptureLive(), _history_store=history_store)
-
-    key_sel = ("th-selected", "pt-selected")
-    key_sum = ("th-summary", "pt-summary")
-
-    samples_sel = history_store.get(key_sel)
-    samples_sum = history_store.get(key_sum)
-
-    # Thread selected has ONLY 10,000 tokens reading; summary 50,000 does NOT contaminate it!
-    assert {sample.used_tokens for sample in samples_sel} == {10000}
-    assert {sample.used_tokens for sample in samples_sum} == {50000}
 
 
 def test_avoid_timestamp_only_observation_causing_redraw_every_unchanged_poll(tmp_path: Path):
@@ -937,7 +889,7 @@ def _open_overview(node):
 
 def _render_lines(node, nav, height, width, max_steps=50):
     buf = io.StringIO()
-    layout = _browser_frame([node], node=node, summary=node, nav=nav, height=height, width=width, max_steps=max_steps)
+    layout = _browser_frame([node], node=node, nav=nav, height=height, width=width, max_steps=max_steps)
     Console(file=buf, width=width, height=height, color_system=None).print(layout)
     lines = buf.getvalue().splitlines()
     assert len(lines) == height
@@ -1038,7 +990,7 @@ def test_activity_detail_opens_selected_entry_scrolls_and_escape_restores_overvi
         browser.handle_key("j")
     assert screen.detail_scroll == screen.max_detail_scroll
     scrolled = "\n".join(_render_lines(node, nav, 24, 60))
-    assert scrolled != text and "Source:" in scrolled
+    assert scrolled != text and "Source " in scrolled
     browser.handle_key("k")
     assert screen.detail_scroll == screen.max_detail_scroll - 1
     assert screen.selected_activity_id == saved[1]  # detail scroll never moved list selection
@@ -1201,9 +1153,9 @@ def test_recorded_command_gives_title_and_inspectable_details():
     ])
     entry, text = _detail_text(step)
     assert entry.title == "Run command · uv run pytest (+1 more) · #3"
-    assert "Run command · uv run pytest" in text
-    assert "Read file · src/app.py" in text
-    assert "Source:" in text
+    assert "Run command  uv run pytest" in text
+    assert "Read file    src/app.py" in text
+    assert "Source " in text
 
 
 def test_name_only_and_undescribed_turn_fallbacks():
@@ -1215,7 +1167,7 @@ def test_name_only_and_undescribed_turn_fallbacks():
     entry, text = _detail_text(turn)
     assert entry.title == "Provider turn #4 · action details unavailable"
     assert "No actions recorded for this turn." in text
-    assert "Source:" in text
+    assert "Source " in text
 
 
 def test_control_characters_neutralized_in_title_and_detail():
@@ -1940,14 +1892,15 @@ def test_detail_view_antigravity_step_with_thinking_and_two_tools():
 
     assert len(lines) == 4
     assert lines[0].plain == "1 Run command · 1 Read file"
-    assert lines[1].plain == "think  1,500 thinking tokens"
-    assert lines[2].plain == "Run command · cargo test"
-    assert lines[3].plain == "Read file · src/main.rs"
+    # Action rows are two aligned columns: kind, then target.
+    assert lines[1].plain == "Think        1,500 thinking tokens"
+    assert lines[2].plain == "Run command  cargo test"
+    assert lines[3].plain == "Read file    src/main.rs"
 
     assert "1 Run command · 1 Read file" in text
-    assert "think  1,500 thinking tokens" in text
-    assert "Run command · cargo test" in text
-    assert "Read file · src/main.rs" in text
+    assert "Think        1,500 thinking tokens" in text
+    assert "Run command  cargo test" in text
+    assert "Read file    src/main.rs" in text
 
 
 def test_detail_view_timeline_row_formatting_and_gotchas():
@@ -2013,8 +1966,7 @@ def test_detail_view_timeline_row_formatting_and_gotchas():
 
 
 def test_usage_navigation_round_trip():
-    nav = NavigationState()
-    nav.tab()
+    nav = NavigationState(home_focus="usage")
     nav.move(1)
     nav.enter()
     assert nav.period == "week"
@@ -2032,8 +1984,7 @@ def test_usage_navigation_round_trip():
 
 
 def test_usage_navigation_clamps_and_tabs():
-    nav = NavigationState()
-    nav.tab()
+    nav = NavigationState(home_focus="usage")
     nav.move(-10)
     assert nav.selected_period == "today"
     nav.move(10)
@@ -2042,6 +1993,7 @@ def test_usage_navigation_clamps_and_tabs():
     assert nav.home_focus == "threads"
     nav.tab()
     nav.enter()
+    nav.tab()
     nav.tab()
     assert nav.home_focus == "usage"
     nav.enter()
@@ -2115,7 +2067,7 @@ def test_period_live_flow_and_frame_size(monkeypatch):
     assert "Top threads" in frames[-2] and "App Threads" in frames[-1]
     for width, height in [(60, 24), (120, 40)]:
         nav = NavigationState(period="month")
-        frame = cli._browser_frame([], None, None, nav, height, width, usage=report, now=now)
+        frame = cli._browser_frame([], None, nav, height, width, usage=report, now=now)
         output = render(frame, width, height)
         assert len(output.splitlines()) == height
         assert "Breakdown" in output and "Top threads" in output
@@ -2123,16 +2075,16 @@ def test_period_live_flow_and_frame_size(monkeypatch):
         if width == 120:
             assert "Cache hit" in output and "went to subagents" in output
         nav.measure = "usd"
-        output = render(cli._browser_frame([], None, None, nav, height, width, usage=report, now=now), width, height)
+        output = render(cli._browser_frame([], None, nav, height, width, usage=report, now=now), width, height)
         assert "est. $" in output and "Top threads" in output
 
     # At the 60-column minimum, the widest provider row keeps every token value intact.
     big = TokenBreakdown(input_tokens=8_980_000, cache_read_tokens=217_530_000, cache_creation_tokens=2_670_000, output_tokens=1_910_000)
     report.periods["month"].stats.add("gemini-2-5-pro", now, 8_980_000, 217_530_000, 2_670_000, 1_910_000, False, family="Antigravity")
     report.periods["month"].by_provider = {"Antigravity": big}
-    frame = cli._browser_frame([], None, None, NavigationState(period="month"), 24, 60, usage=report, now=now)
-    row = next(line for line in render(frame, 60, 24).splitlines() if "Antigravity" in line and "231.09M" in line)
-    assert "…" not in row and "231.09M" in row
+    frame = cli._browser_frame([], None, NavigationState(period="month"), 24, 60, usage=report, now=now)
+    row = next(line for line in render(frame, 60, 24).splitlines() if "Antigravity" in line and "231.1M" in line)
+    assert "…" not in row and "231.1M" in row
 
 
 def test_period_provider_model_table_expansion_and_top_threads_budget():
@@ -2160,53 +2112,32 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
         return output.getvalue()
 
     nav = NavigationState(period="month")
-    frame40 = cli._browser_frame([], None, None, nav, 40, 120, usage=report, now=now)
+    collapsed = render(cli._browser_frame([], None, nav, 40, 120, usage=report, now=now), 120, 40)
+    assert "▸ Claude · 2 models" in collapsed and "claude-sonnet-4-5" not in collapsed
+    assert "M models" in collapsed
+    nav.models_expanded = True
+    frame40 = cli._browser_frame([], None, nav, 40, 120, usage=report, now=now)
     out40 = render(frame40, 120, 40)
     assert len(out40.splitlines()) == 40
     assert "Providers & models" in out40
-    assert "└ claude-sonnet-4-5" in out40
+    assert "├ claude-sonnet-4-5" in out40
     assert "└ claude-haiku-3-5" in out40
+    assert "M fewer models" in out40
     assert "Codex · o3" in out40
     for col in ("Cache hit", "Cache write", "Uncached", "Output", "Total", "Hit %"):
         assert col in out40
     assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out40
 
-    frame24 = cli._browser_frame([], None, None, nav, 24, 80, usage=report, now=now)
+    frame24 = cli._browser_frame([], None, nav, 24, 80, usage=report, now=now)
     out24 = render(frame24, 80, 24)
     assert len(out24.splitlines()) == 24
     assert "Providers & models" in out24
-    assert "Claude · 2 models" in out24
+    assert "▸ Claude · 2 models" in out24  # no room to expand at this height
     assert "Codex · o3" in out24
     assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out24
     thread_rows = [l for l in out24.splitlines() if "Thread " in l]
     assert len(thread_rows) >= 3
 
-@pytest.mark.parametrize("width,height", [(60, 24), (120, 40)])
-def test_home_sections_and_running_clock(width, height):
-    from datetime import datetime, timezone, timedelta
-    from types import SimpleNamespace
-    from t3_telemetry.models import ThreadTelemetryNode, ModelStep
-    from t3_telemetry.usage import build_store_usage_report
-    from t3_telemetry.store import TelemetryStore
-    from t3_telemetry.ui import format_duration
-
-    now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
-    summary = ThreadTelemetryNode(thread_id="root", title="Live chat", driver="codex", provider_instance_id="codex", model="m", status="running")
-    turn = ModelStep(step_index=1, status="running", started_at=(now - timedelta(seconds=134)).isoformat())
-    snapshot = SimpleNamespace(provider_turns_by_thread={"root": [turn]}, get_provider_thread=lambda _: None)
-    nav = NavigationState()
-    frame = _browser_frame([], None, summary, nav, height, width, snapshot=snapshot,
-                           usage=build_store_usage_report(TelemetryStore(":memory:"), now), now=now, running_ids=["root", "a", "b"])
-    buf = io.StringIO()
-    Console(file=buf, width=width, height=height, force_terminal=True, color_system=None).print(frame)
-    output = buf.getvalue()
-    assert len(output.splitlines()) == height
-    for text in ("Live", "Usage", "Today", "This week", "This month", "Chats", "RUNNING " + format_duration(134), "+2 other threads running"):
-        assert text in output
-    live_section = output[output.find("Live"):output.find("Usage")]
-    assert "Spent" in live_section
-    assert " est." in live_section
-    assert "Last turn" not in output
 
 
 def test_idle_home_does_not_repaint_on_unchanged_polls(monkeypatch):
@@ -2223,113 +2154,39 @@ def test_idle_home_does_not_repaint_on_unchanged_polls(monkeypatch):
 
 
 def test_home_polish_empty_list_naive_clock_and_single_today_date():
-    from datetime import datetime, timezone, timedelta
-    from types import SimpleNamespace
-    from t3_telemetry.models import ThreadTelemetryNode, ModelStep
+    from datetime import datetime, timezone
     from t3_telemetry.usage import build_store_usage_report
     from t3_telemetry.store import TelemetryStore
-    from t3_telemetry.ui import format_duration
 
     now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
-    summary = ThreadTelemetryNode(thread_id="root", title="Live chat", driver="codex", provider_instance_id="codex", model="m", status="running")
-    naive_start = (now - timedelta(seconds=134)).replace(tzinfo=None).isoformat()
-    turn = ModelStep(step_index=1, status="running", started_at=naive_start)
-    snapshot = SimpleNamespace(provider_turns_by_thread={"root": [turn]}, get_provider_thread=lambda _: None)
-    frame = _browser_frame([], None, summary, NavigationState(), 24, 80, snapshot=snapshot,
-                           usage=build_store_usage_report(TelemetryStore(":memory:"), now), now=now, running_ids=[])
+    frame = _browser_frame([], None, NavigationState(), 24, 80,
+                           usage=build_store_usage_report(TelemetryStore(":memory:"), now), now=now)
     buf = io.StringIO()
     Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
-    assert "RUNNING " + format_duration(134) in output
     assert "No app threads found" in output
     today = next(line for line in output.splitlines() if "Today " in line and "Nov" in line)
     assert "Nov 04" in today and "–" not in today
 
 
-def test_home_live_card_syncing_and_unpriced():
-    from datetime import datetime, timezone
-    from t3_telemetry.models import ThreadTelemetryNode, ModelStep, TokenMetricsSummary
-    from t3_telemetry.tui import NavigationState
+@pytest.mark.parametrize("width,height", [(60, 24), (120, 40)])
+def test_home_sections(width, height):
+    from datetime import datetime, timezone, timedelta
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.usage import build_store_usage_report
+    from t3_telemetry.store import TelemetryStore
 
     now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
-    # Syncing state shows "Spent    syncing…"
-    syncing_summary = ThreadTelemetryNode("root", "Sync test", "codex", None, "m", store_state="syncing")
-    frame = _browser_frame([], None, syncing_summary, NavigationState(), 24, 80, now=now)
+    limits = [LimitRow("claude", "claude", "Claude", 0.43, now + timedelta(hours=1), now)]
+    frame = _browser_frame([], None, NavigationState(), height, width,
+                           usage=build_store_usage_report(TelemetryStore(":memory:"), now), now=now, limits=limits)
     buf = io.StringIO()
-    Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(frame)
+    Console(file=buf, width=width, height=height, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
-    live_section = output[output.find("Live"):output.find("Usage")]
-    assert "Spent    syncing…" in live_section
-
-    # Unpriced model shows "unpriced"
-    unpriced_summary = ThreadTelemetryNode(
-        "root", "Unpriced test", "codex", None, "custom-local-model",
-        rollup_metrics=TokenMetricsSummary(input_tokens=500),
-        steps=[ModelStep(step_index=0, model="custom-local-model", input_tokens=500)],
-    )
-    frame = _browser_frame([], None, unpriced_summary, NavigationState(), 24, 80, now=now)
-    buf = io.StringIO()
-    Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(frame)
-    output = buf.getvalue()
-    live_section = output[output.find("Live"):output.find("Usage")]
-    assert "Spent    500 tokens  ·  unpriced" in live_section
-
-
-def test_home_live_card_subagents_plural_and_both_units():
-    from datetime import datetime, timezone
-    from t3_telemetry.models import ThreadTelemetryNode, ModelStep, TokenMetricsSummary
-    from t3_telemetry.tui import NavigationState
-
-    now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
-    for n, subagent_text in [(1, "incl. 1 subagent"), (3, "incl. 3 subagents")]:
-        summary = ThreadTelemetryNode(
-            "root", "Subagent test", "codex", None, "claude-opus-5-5",
-            rollup_metrics=TokenMetricsSummary(input_tokens=1_000_000, total_subagents=n),
-            steps=[ModelStep(step_index=0, model="claude-opus-5-5", input_tokens=1_000_000)],
-        )
-        # Verify both measure='usd' and measure='tokens' show both tokens and $ est.
-        for measure in ("usd", "tokens"):
-            frame = _browser_frame([], None, summary, NavigationState(measure=measure), 24, 100, now=now)
-            buf = io.StringIO()
-            Console(file=buf, width=100, height=24, force_terminal=True, color_system=None).print(frame)
-            output = buf.getvalue()
-            live_section = output[output.find("Live"):output.find("Usage")]
-            assert "Spent    1.00M tokens  ·  $4.00 est.  ·  " + subagent_text in live_section
-
-
-def test_home_live_card_driver_width_and_context_once():
-    from datetime import datetime, timezone
-    from t3_telemetry.models import ThreadTelemetryNode
-    from t3_telemetry.tui import NavigationState
-
-    now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
-    summary = ThreadTelemetryNode(
-        "root", "Driver test", "custom-driver", None, "claude-opus-5-5",
-        status="idle",
-        context_used_tokens=120_000,
-        context_limit=200_000,
-    )
-    # At width 80 (< 90), driver is not on line 1 and not on line 2
-    frame_narrow = _browser_frame([], None, summary, NavigationState(), 24, 80, now=now)
-    buf = io.StringIO()
-    Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(frame_narrow)
-    output_narrow = buf.getvalue()
-    live_narrow = output_narrow[output_narrow.find("Live"):output_narrow.find("Usage")]
-    assert "custom-driver" not in live_narrow
-    assert "Context  [" in live_narrow
-    # Context numbers appear once (120.0k / 200.0k)
-    assert live_narrow.count("120.0k / 200.0k") == 1
-    assert "Last turn" not in live_narrow
-
-    # At width 100 (>= 90), driver is appended to line 1
-    frame_wide = _browser_frame([], None, summary, NavigationState(), 24, 100, now=now)
-    buf = io.StringIO()
-    Console(file=buf, width=100, height=24, force_terminal=True, color_system=None).print(frame_wide)
-    output_wide = buf.getvalue()
-    live_wide = output_wide[output_wide.find("Live"):output_wide.find("Usage")]
-    assert "claude-opus-5-5  ·  custom-driver" in live_wide
-    assert "Context  [" in live_wide
-    assert live_wide.count("120.0k / 200.0k") == 1
+    assert len(output.splitlines()) == height
+    for text in ("Limits", "Usage", "Today", "This week", "This month", "T3 (0)", "Other (0)", "T3 chats"):
+        assert text in output
+    assert "Live" not in output
 
 
 def test_period_top_threads_align_columns():
@@ -2346,20 +2203,19 @@ def test_period_top_threads_align_columns():
     nav = NavigationState(period="week")
     nav.sync_top(["a", "b"])
     for width in (60, 120):
-        frame = _browser_frame([], None, None, nav, 30, width, usage=report, now=now)
+        frame = _browser_frame([], None, nav, 30, width, usage=report, now=now)
         buf = io.StringIO()
         Console(file=buf, width=width, height=30, force_terminal=True, color_system=None).print(frame)
-        rows = [line for line in buf.getvalue().splitlines() if "139.21M" in line or "45.37M" in line]
+        rows = [line for line in buf.getvalue().splitlines() if "139.2M" in line or "45.4M" in line]
         assert len(rows) == 2
         assert rows[0].index("Codex") == rows[1].index("Claude")
-        assert rows[0].index("139.21M") + len("139.21M") == rows[1].index("45.37M") + len("45.37M")
+        assert rows[0].index("139.2M") + len("139.2M") == rows[1].index("45.4M") + len("45.4M")
 
 
-def test_period_pure_session_has_no_detail():
+def test_period_session_row_opens_detail():
     nav = NavigationState(period="today", selected_top_id="session:codex:abc")
     nav.enter()
-    assert nav.stack == []
-    assert nav.notice == "Not a T3 thread: no detail view"
+    assert [s.node_id for s in nav.stack] == ["session:codex:abc"]
 
 
 def test_store_workers_are_nonblocking_and_join_before_close(tmp_path, monkeypatch):
@@ -2406,7 +2262,6 @@ def test_store_workers_are_nonblocking_and_join_before_close(tmp_path, monkeypat
     monkeypatch.setattr(cli, "TelemetryStore", Store)
     monkeypatch.setattr(cli, "read_store_usage_report", reader)
     monkeypatch.setattr(cli, "read_t3_state", lambda _: snapshot)
-    monkeypatch.setattr(cli, "running_root_ids", lambda _: [])
     ticks = iter(range(1000))
     with_store = real_store(tmp_path / "store.sqlite")
     with_store.set_meta("last_sync_at", "previous")
@@ -2416,6 +2271,25 @@ def test_store_workers_are_nonblocking_and_join_before_close(tmp_path, monkeypat
     assert run_live_loop(args, _adapter=adapter, _clock=lambda: next(ticks), _live_cls=lambda **kw: CaptureLive(), _collector=Collector()) == 0
     assert len(calls) == 1
     assert closed == [True]
+
+
+def test_models_toggle_key_handling():
+    browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"))
+    assert browser.navigation.models_expanded is False
+    browser.handle_key("m")
+    assert browser.navigation.models_expanded is True
+    browser.handle_key("M")
+    assert browser.navigation.models_expanded is False
+    assert browser.navigation.chats_tab == "threads"
+
+
+def test_m_on_home_switches_to_other_chats():
+    browser = TelemetryBrowser(TerminalAdapter())
+    browser.handle_key("m")
+    assert browser.navigation.chats_tab == "external"
+    assert browser.navigation.models_expanded is False
+    browser.handle_key("M")
+    assert browser.navigation.chats_tab == "threads"
 
 
 def test_measure_toggle_key_handling():
@@ -2501,18 +2375,20 @@ def test_footer_line_cost_and_split():
 
     # Period screen with empty stack
     nav = NavigationState(period="week")
-    assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ cost  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ cost  M models  G split  Esc home  q quit"
     nav.measure = "usd"
-    assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ tokens  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ tokens  M models  G split  Esc home  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "Tab section  W/S move  E/Enter open  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "Tab section  W/S move  E/Enter open  M other chats  $ cost  q quit"
+    assert _footer_line(NavigationState(chats_tab="external"), None, 100).plain == "Tab section  M T3 chats  $ cost  q quit"
+    assert _footer_line(NavigationState(chats_tab="external", home_focus="usage"), None, 100).plain == "Tab section  W/S move  E/Enter open  M T3 chats  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
     parent = ThreadTelemetryNode(thread_id="p1", title="Parent", driver="codex", provider_instance_id="codex", model="m", subagents=[child])
     nav_detail = NavigationState()
     nav_detail.stack = [ScreenState(node_id="p1", focus="overview")]
-    assert _footer_line(nav_detail, parent, 100).plain == "Tab activity  W/S move  E/Enter open subagent  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "Tab activity  W/S move  E/Enter open subagent  $ cost  M models  Esc back  q quit"
 
     # Overview screens: with subagents, focus == "activity"
     nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
@@ -2522,7 +2398,7 @@ def test_footer_line_cost_and_split():
     lone = ThreadTelemetryNode(thread_id="l1", title="Lone", driver="codex", provider_instance_id="codex", model="m")
     nav_lone = NavigationState()
     nav_lone.stack = [ScreenState(node_id="l1")]
-    assert _footer_line(nav_lone, lone, 100).plain == "Tab activity  $ cost  Esc back  q quit"
+    assert _footer_line(nav_lone, lone, 100).plain == "Tab activity  $ cost  M models  Esc back  q quit"
 
 
 def _priced_tree():
@@ -2584,7 +2460,7 @@ def test_chat_list_shows_lifetime_totals_in_active_measure():
     def render(measure):
         nav = NavigationState(ids=["root1"], selected_id="root1", measure=measure)
         buf = io.StringIO()
-        frame = _browser_frame([record], None, None, nav, 30, 100, usage=usage, now=usage.generated_at)
+        frame = _browser_frame([record], None, nav, 30, 100, usage=usage, now=usage.generated_at)
         Console(file=buf, width=100, height=30, color_system=None).print(frame)
         return [line for line in buf.getvalue().splitlines() if "Root chat" in line]
 
@@ -2592,7 +2468,7 @@ def test_chat_list_shows_lifetime_totals_in_active_measure():
     assert render("usd")[0].rstrip(" │").endswith("$6.00")
 
 
-def test_chats_selection_only_highlights_when_focused():
+def test_chats_pointer_stays_but_highlight_only_when_focused():
     from t3_telemetry.cli import _root_list_body
 
     root = AppThreadRecord(
@@ -2606,7 +2482,8 @@ def test_chats_selection_only_highlights_when_focused():
     focused = _root_list_body([root], nav, 5, 60, None, True)
     unfocused = _root_list_body([root], nav, 5, 60, None, False)
     assert "▶ Only chat" in focused.plain
-    assert "▶" not in unfocused.plain
+    # The pointer stays (dim) so the selection is visible from the Usage section.
+    assert "▶ Only chat" in unfocused.plain
     assert not any("bright_yellow" in str(span.style) for span in unfocused.spans)
 
 
@@ -2657,3 +2534,113 @@ def test_detail_token_rows_and_step_pricing():
     step.thinking_tokens = 0
     _, text = _detail_text(step)
     assert "Cache write" not in text and "Response" not in text and "Thinking" not in text
+
+
+def test_other_chats_summary_navigation():
+    nav = NavigationState()
+    nav.reconcile(["t3-a", "t3-b"])
+    nav.toggle_chats()
+    # The summary has no rows: W/S and Enter leave the T3 selection and the screen alone.
+    nav.move(1)
+    nav.enter()
+    assert nav.selected_id == "t3-a" and nav.stack == []
+    nav.tab()
+    assert (nav.home_focus, nav.chats_tab) == ("usage", "external")
+    nav.tab()
+    nav.toggle_chats()
+    nav.move(1)
+    nav.enter()
+    assert nav.detail_id == "t3-b"
+    # T3 reconciliation leaves an outside chat opened from a period screen alone.
+    nav.stack.clear()
+    nav.period = "today"
+    nav.selected_top_id = "session:codex:abc"
+    nav.enter()
+    nav.reconcile(["t3-a"])
+    assert nav.detail_id == "session:codex:abc"
+
+
+def test_home_renders_other_chats_summary(tmp_path):
+    from datetime import datetime, timezone
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore
+    from t3_telemetry.usage import build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "s.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:cli", "claude", "cli-1", title="Terminal refactor", origin_hint="cli", last_ts="2026-11-04T09:00:00Z"),
+        SessionRecord("claude:sdk", "claude", "sdk-1", origin_hint="sdk", last_ts="2026-11-04T08:00:00Z"),
+        SessionRecord("codex:cli", "codex", "cx-1", origin_hint="cli", last_ts="2026-11-04T07:00:00Z"),
+        SessionRecord("claude:t3", "claude", "t3-1", origin_hint="t3"),
+    ])
+    store.upsert_steps([
+        StepRecord("claude:cli", "a", "2026-11-04T09:00:00Z", input_tokens=1_000_000),
+        StepRecord("claude:sdk", "b", "2026-11-04T08:00:00Z", input_tokens=500_000),
+        StepRecord("codex:cli", "c", "2026-11-04T07:00:00Z", output_tokens=250_000),
+        StepRecord("claude:t3", "d", "2026-11-04T07:00:00Z", output_tokens=9_000_000),
+    ])
+    now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
+    report = build_store_usage_report(store, now)
+    store.close()
+    assert list(report.external_by_provider) == ["Claude", "Codex"]
+    assert report.external_by_provider["Claude"].tokens.total == 1_500_000
+    assert report.external_value() == 1_750_000
+
+    def render(nav, usage=report):
+        buf = io.StringIO()
+        Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(
+            _browser_frame([], None, nav, 24, 80, usage=usage, now=now))
+        return buf.getvalue()
+
+    nav = NavigationState()
+    out = render(nav)
+    assert "T3 (0)" in out and "Other (3)" in out and "Other chats" not in out
+    nav.toggle_chats()
+    out = render(nav)
+    assert "Other chats · 3 chats · lifetime tokens" in out
+    lines = out.splitlines()
+    claude = next(l for l in lines if "Claude" in l and "1.50M" in l)
+    codex = next(l for l in lines if "Codex" in l and "250k" in l)
+    total = next(l for l in lines if "Total" in l and "1.75M" in l)
+    assert claude.index("1.50M") + 5 == codex.index("250k") + 4 == total.index("1.75M") + 5
+    assert "Terminal refactor" not in out  # totals only, no per-chat rows
+    nav.measure = "usd"
+    assert "lifetime est. $" in render(nav)
+    loading = render(nav, usage=None)
+    assert "Other (…)" in loading and "Loading chats…" in loading
+
+
+def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, TurnRecord, utc_iso
+    from datetime import datetime, timezone
+
+    setup_test_db(tmp_path / "statev2.sqlite").close()
+    store = TelemetryStore(tmp_path / "store.sqlite")
+    ts = utc_iso(datetime.now(timezone.utc))
+    store.upsert_sessions([
+        SessionRecord("claude:cli", "claude", "cli-1", title="Terminal refactor", origin_hint="cli", first_ts=ts, last_ts=ts),
+        SessionRecord("claude:sub", "claude", "sub-1", parent_session_key="claude:cli", title="Explore code", first_ts=ts, last_ts=ts),
+    ])
+    store.upsert_steps([
+        StepRecord("claude:cli", "a", ts, input_tokens=4000, turn_id="t1"),
+        StepRecord("claude:sub", "b", ts, output_tokens=600),
+    ])
+    store.upsert_turns([TurnRecord("claude:cli", "t1", started_at=ts, prompt="refactor the terminal")])
+    store.close()
+
+    args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "--t3-dir", str(tmp_path), "--interval", "0.01"])
+    capture = CaptureLive()
+    # M shows the Other summary; then Usage › Today › the chat › its subagent.
+    adapter = ScriptedAdapter([None, "m", "TAB", "ENTER", "ENTER", "ENTER", "q"])
+    run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture)
+
+    def render(frame):
+        buf = io.StringIO()
+        Console(file=buf, width=100, height=30, force_terminal=True, color_system=None).print(frame)
+        return buf.getvalue()
+
+    frames = [render(f) for f in capture.updates]
+    assert any("Other chats · 1 chat ·" in f and "4.6k" in f for f in frames)
+    opened = [f for f in frames if "Terminal refactor (cli-1)" in f]
+    assert opened, "the outside chat's Overview screen opened from the period screen"
+    assert "Explore code" in opened[0]
+    assert any("Today › Terminal refactor › Explore code" in f for f in frames)

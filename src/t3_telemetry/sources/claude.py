@@ -60,8 +60,12 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
     if subagent:
         try:
             meta = json.loads(path.with_suffix(".meta.json").read_text(encoding="utf-8"))
-            if isinstance(meta, dict) and isinstance(meta.get("description"), str):
-                session.title = meta["description"]
+            if isinstance(meta, dict):
+                if isinstance(meta.get("description"), str):
+                    session.title = meta["description"]
+                meta_model = meta.get("model") or meta.get("pickedEffortModel")
+                if isinstance(meta_model, str) and meta_model and not meta_model.startswith("<"):
+                    session.model = meta_model
         except (OSError, UnicodeError, ValueError):
             pass
 
@@ -70,6 +74,7 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
     items: list[ItemRecord] = []
     current_turn = turn_id
     seq_base = offset * 1000
+    api_model: str | None = None
     for offset, entry in read_jsonl(path, offset):
         if entry is None:
             continue
@@ -100,6 +105,15 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
 
         message = entry.get("message")
         entry_type = entry.get("type")
+        if entry_type == "api-request":
+            params = entry.get("params")
+            if isinstance(params, dict) and isinstance(params.get("model"), str) and params["model"]:
+                m = params["model"]
+                if not m.startswith("<"):
+                    api_model = m
+                    if not session.model or session.model.startswith("<"):
+                        session.model = m
+
         content = message.get("content") if isinstance(message, dict) else None
         if entry_type == "user" and not entry.get("isMeta"):
             prompt, truncated = bounded(_prompt_text(content), MAX_TEXT_CHARS)
@@ -136,6 +150,9 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
                                             status="failed" if block.get("is_error") else "completed", completed_at=ts))
         if entry_type != "assistant" or not isinstance(message, dict):
             continue
+        msg_model = message.get("model")
+        if isinstance(msg_model, str) and msg_model and not msg_model.startswith("<"):
+            session.model = msg_model
         usage = message.get("usage")
         event_id = message.get("id")
         if not isinstance(usage, dict) or not isinstance(event_id, str) or ts is None:
@@ -151,17 +168,31 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
         details = usage.get("output_tokens_details")
         if not isinstance(details, dict):
             details = {}
+        in_tok = usage.get("input_tokens") or 0
+        read_tok = usage.get("cache_read_input_tokens") or 0
+        create_tok = usage.get("cache_creation_input_tokens") or 0
+        out_tok = usage.get("output_tokens") or 0
+        think_tok = details.get("thinking_tokens") or 0
+
+        step_model = msg_model if isinstance(msg_model, str) else None
+        if not step_model or step_model.startswith("<"):
+            step_model = session.model or api_model
+
+        if (msg_model is None or msg_model.startswith("<")) and in_tok == 0 and out_tok == 0 and read_tok == 0 and create_tok == 0 and not tools:
+            continue
+
         step = StepRecord(
             session_key=session_key, event_id=event_id, ts=ts,
-            model=message.get("model"),
-            input_tokens=usage.get("input_tokens") or 0,
-            cache_read_tokens=usage.get("cache_read_input_tokens") or 0,
-            cache_creation_tokens=usage.get("cache_creation_input_tokens") or 0,
-            output_tokens=usage.get("output_tokens") or 0,
-            thinking_tokens=details.get("thinking_tokens") or 0,
+            model=step_model,
+            input_tokens=in_tok,
+            cache_read_tokens=read_tok,
+            cache_creation_tokens=create_tok,
+            output_tokens=out_tok,
+            thinking_tokens=think_tok,
             tool_names=tools, turn_id=current_turn,
         )
         steps[event_id] = step
-        session.model = step.model
+        if step_model and not step_model.startswith("<"):
+            session.model = step_model
 
     return ParseResult(sessions=[session], steps=list(steps.values()), offset=offset, turns=turns, items=items)

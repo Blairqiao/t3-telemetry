@@ -224,12 +224,78 @@ class PeriodUsage:
         return self.cost_buckets if measure == "usd" else self.buckets
 
 
+ORIGIN_LABELS = {"cli": "CLI", "sdk": "SDK"}
+
+
+@dataclass(slots=True)
+class ExternalChat:
+    """A root native session with no T3 thread: a plain ``claude``/``codex``/``agy`` run or an SDK call."""
+
+    thread_id: str  # "session:<root session key>", the same id the usage rows use
+    title: str
+    origin: str  # "CLI", "SDK" or "unknown"
+    provider: str  # family label of the root session
+    model: str | None
+    last_active: str | None
+    subagents: int = 0
+
+
+def session_title(session, prompt: str | None = None) -> str:
+    """A session's title; untitled ones use their first prompt, then their folder, then their key."""
+    if session.title:
+        return session.title
+    if prompt and prompt.split():
+        text = " ".join(prompt.split())
+        return text if len(text) <= 80 else text[:79] + "…"
+    return f"{Path(session.cwd).name} · {session.provider}" if session.cwd else session.session_key
+
+
+def external_chats(sessions: dict, bindings: dict[str, str], threads: dict,
+                   prompts: dict[str, str] | None = None) -> list[ExternalChat]:
+    """Root sessions that no T3 thread owns, newest first.
+
+    Sessions T3 itself started (origin ``t3``) are left out even when unbound:
+    those are T3 chats whose thread record is missing, not chats run elsewhere.
+    """
+    groups: dict[str, list[str]] = {}
+    for key in sessions:
+        row_id, _ = attribute_session(key, sessions, bindings, threads)
+        if row_id.startswith("session:"):
+            groups.setdefault(row_id, []).append(key)
+    chats = []
+    for row_id, keys in groups.items():
+        root = sessions[row_id[len("session:"):]]
+        if root.origin_hint == "t3":
+            continue
+        last = max((sessions[k].last_ts for k in keys if sessions[k].last_ts), default=None)
+        chats.append(ExternalChat(row_id, session_title(root, (prompts or {}).get(root.session_key)), ORIGIN_LABELS.get(root.origin_hint, "unknown"),
+                                  family_label(provider_key(root.provider)), root.model, last, len(keys) - 1))
+    chats.sort(key=lambda c: (c.last_active or "", c.thread_id), reverse=True)
+    return chats
+
+
+@dataclass(slots=True)
+class ProviderTotal:
+    tokens: TokenBreakdown = field(default_factory=TokenBreakdown)
+    cost: CostBreakdown = field(default_factory=CostBreakdown)
+
+    def value(self, measure: str) -> float:
+        return self.cost.total if measure == "usd" else self.tokens.total
+
+
 @dataclass(slots=True)
 class UsageReport:
     generated_at: datetime
     periods: dict[str, PeriodUsage]
     # Lifetime totals per root thread (or unbound session), across every recorded step.
     all_time: dict[str, ThreadUsage] = field(default_factory=dict)
+    # Chats run outside T3, for the home screen's "Other" chats summary.
+    external: list[ExternalChat] = field(default_factory=list)
+    # Lifetime spend of those chats per provider family, in PROVIDER_ORDER.
+    external_by_provider: dict[str, ProviderTotal] = field(default_factory=dict)
+
+    def external_value(self, measure: str = "tokens") -> float:
+        return sum(total.value(measure) for total in self.external_by_provider.values())
 
     def root_total(self, period: str, thread_id: str, measure: str = "tokens") -> float:
         return next((row.value(measure) for row in self.periods[period].threads if row.thread_id == thread_id), 0)
@@ -315,7 +381,11 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     utc_starts = {key: [d.astimezone(timezone.utc) for d in w.bucket_starts] for key, w in windows.items()}
     sessions = {s.session_key: s for s in store.sessions()}
     bindings, threads = store.bindings(), store.t3_threads()
+    prompts = store.first_prompts() if hasattr(store, "first_prompts") else {}
     statuses = statuses or {}
+    external = external_chats(sessions, bindings, threads, prompts)
+    external_ids = {chat.thread_id for chat in external}
+    external_totals: dict[str, ProviderTotal] = {}
 
     rows = {key: {} for key in PERIODS}
     all_time: dict[str, tuple[ThreadUsage, set[str]]] = {}
@@ -328,8 +398,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         row_id, is_subagent = attribute_session(step["session_key"], sessions, bindings, threads)
         if row_id.startswith("session:"):
             root_key = row_id[len("session:"):]
-            session = sessions[root_key]
-            title = session.title or (f"{Path(session.cwd).name} · {session.provider}" if session.cwd else root_key)
+            title = session_title(sessions[root_key], prompts.get(root_key))
             status = "idle"
         else:
             thread = threads.get(row_id)
@@ -343,6 +412,10 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         life.cost.add(cost)
         if sum(counts):
             life_families.add(family)
+        if row_id in external_ids:
+            ext = external_totals.setdefault(family, ProviderTotal())
+            ext.tokens.add_counts(*counts)
+            ext.cost.add(cost)
         for key, usage in periods.items():
             w = usage.window
             if not w.start.astimezone(timezone.utc) <= t < w.end.astimezone(timezone.utc):
@@ -366,7 +439,8 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     for row_id, (row, families) in all_time.items():
         row.providers = [f for f in PROVIDER_ORDER if f in families]
         lifetime[row_id] = row
-    return UsageReport(now.astimezone(now.tzinfo), periods, lifetime)
+    by_provider = {f: external_totals[f] for f in PROVIDER_ORDER if f in external_totals and external_totals[f].tokens.total > 0}
+    return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external, by_provider)
 
 
 def read_store_usage_report(store: TelemetryStore, snapshot: T3StateSnapshot,

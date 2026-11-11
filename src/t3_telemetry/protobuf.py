@@ -7,6 +7,7 @@ protobuf runtime dependencies.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any
 
 
@@ -269,3 +270,76 @@ def decode_step_metadata(blob: bytes | None) -> dict[str, Any]:
 
     result["model_name"] = model_name
     return result
+
+
+def normalize_model_display_name(name: str) -> str:
+    """Normalize a display name like 'Claude Sonnet 5.5 (High)' or 'Gemini 4 Argon (Medium)'.
+
+    Converts to a canonical slug like 'claude-sonnet-5-5-high' or 'gemini-4-argon-medium'.
+    """
+    m = re.match(r"^(.*?)(?:\s*\(([^)]+)\))?$", name.strip())
+    if not m:
+        return name.lower().strip()
+    base, tier = m.group(1).strip(), m.group(2)
+    base_slug = re.sub(r"[\s_]+", "-", base).lower()
+    if "claude" in base_slug:
+        base_slug = base_slug.replace(".5", "-5")
+    if tier:
+        tier_slug = re.sub(r"[\s_]+", "-", tier.strip()).lower()
+        return f"{base_slug}-{tier_slug}"
+    return base_slug
+
+
+def decode_gen_metadata_model(blob: bytes | None) -> str | None:
+    """Decodes canonical or display model name from an Antigravity gen_metadata blob.
+
+    Precedence:
+    1. Field 3, sub-field 28 (canonical model string: e.g. claude-sonnet-5-5-high, gemini-4-argon-medium)
+    2. Field 1, sub-field 19 (e.g. gemini-4-argon-trial, gemini-3.8-flash-n)
+    3. Field 1, sub-field 21 (display name: e.g. 'Claude Sonnet 5.5 (High)', 'Gemini 4 Argon (Medium)')
+    """
+    if not blob:
+        return None
+
+    fields = decode_message(blob)
+
+    # 1. Canonical model string (Field 3 -> 28)
+    if 3 in fields:
+        for _wire_type, val in fields[3]:
+            if isinstance(val, bytes):
+                sub3 = decode_message(val)
+                if 28 in sub3:
+                    for _sub_wire, sub_val in sub3[28]:
+                        if isinstance(sub_val, bytes):
+                            try:
+                                s = sub_val.decode("utf-8").strip()
+                                if s and all(c.isprintable() for c in s):
+                                    return s
+                            except UnicodeDecodeError:
+                                pass
+
+    # 2. Tiered / trial identifier or display name (Field 1 -> 19 or 21)
+    if 1 in fields:
+        for _wire_type, val in fields[1]:
+            if isinstance(val, bytes):
+                sub1 = decode_message(val)
+                if 19 in sub1:
+                    for _sub_wire, sub_val in sub1[19]:
+                        if isinstance(sub_val, bytes):
+                            try:
+                                s = sub_val.decode("utf-8").strip()
+                                if s and all(c.isprintable() for c in s):
+                                    return s
+                            except UnicodeDecodeError:
+                                pass
+                if 21 in sub1:
+                    for _sub_wire, sub_val in sub1[21]:
+                        if isinstance(sub_val, bytes):
+                            try:
+                                s = sub_val.decode("utf-8").strip()
+                                if s and all(c.isprintable() for c in s):
+                                    return normalize_model_display_name(s)
+                            except UnicodeDecodeError:
+                                pass
+
+    return None

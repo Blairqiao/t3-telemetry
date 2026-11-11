@@ -58,10 +58,10 @@ class NavigationState:
     ids: list[str] = field(default_factory=list)
     selected_id: str | None = None
     stack: list[ScreenState] = field(default_factory=list)
-    pinned_summary_id: str | None = None
     list_scroll: int = 0
     notice: str | None = None
-    home_focus: str = "threads"
+    home_focus: str = "threads"  # "usage" or "threads" (the chats section)
+    chats_tab: str = "threads"  # M on Home: "threads" (T3 chats) or "external" (Other chats summary)
     selected_period: str = "today"
     period: str | None = None
     top_ids: list[str] = field(default_factory=list)
@@ -69,6 +69,7 @@ class NavigationState:
     top_scroll: int = 0
     measure: str = "tokens"
     graph_split: str = "provider"
+    models_expanded: bool = False  # provider/model tables show per-model rows
 
     @property
     def detail_id(self) -> str | None:
@@ -100,9 +101,16 @@ class NavigationState:
         else:
             self.selected_id = None
 
-        if self.stack and self.stack[0].node_id not in ids:
+        if self.stack and not self.stack[0].node_id.startswith("session:") and self.stack[0].node_id not in ids:
             disappeared = self.stack[0].title or self.stack[0].node_id[:8]
             self.notice = f"Thread '{disappeared}' is no longer available"
+            self.stack.clear()
+
+    def drop_missing_root(self) -> None:
+        """The open chat's sessions are gone from the store: close it and say so."""
+        if self.stack:
+            disappeared = self.stack[0].title or self.stack[0].node_id[:8]
+            self.notice = f"Chat '{disappeared}' is no longer available"
             self.stack.clear()
 
     def reconcile_tree(self, available_ids: set[str], titles: dict[str, str] | None = None) -> None:
@@ -199,6 +207,8 @@ class NavigationState:
         elif self.home_focus == "usage":
             i = PERIODS.index(self.selected_period)
             self.selected_period = PERIODS[max(0, min(len(PERIODS) - 1, i + delta))]
+        elif self.chats_tab == "external":
+            pass  # the Other summary has no rows to select
         elif self.ids:
             i = self.ids.index(self.selected_id) if (self.selected_id and self.selected_id in self.ids) else 0
             self.selected_id = self.ids[max(0, min(len(self.ids) - 1, i + delta))]
@@ -223,14 +233,14 @@ class NavigationState:
     def enter(self) -> None:
         if not self.stack:
             if self.period:
-                if self.selected_top_id and self.selected_top_id.startswith("session:"):
-                    self.notice = "Not a T3 thread: no detail view"
-                elif self.selected_top_id:
+                if self.selected_top_id:
                     self.stack = [ScreenState(node_id=self.selected_top_id)]
             elif self.home_focus == "usage":
                 self.period = self.selected_period
                 self.selected_top_id = None
                 self.top_scroll = 0
+            elif self.chats_tab == "external":
+                pass
             elif self.selected_id:
                 self.stack = [ScreenState(node_id=self.selected_id)]
         else:
@@ -274,6 +284,13 @@ class NavigationState:
 
     def toggle_measure(self) -> None:
         self.measure = "usd" if self.measure == "tokens" else "tokens"
+
+    def toggle_chats(self) -> None:
+        """Home's chat section: T3 chats, or lifetime totals of chats run outside T3."""
+        self.chats_tab = "threads" if self.chats_tab == "external" else "external"
+
+    def toggle_models(self) -> None:
+        self.models_expanded = not self.models_expanded
 
     def toggle_graph_split(self) -> None:
         if self.period and not self.stack:
@@ -346,6 +363,11 @@ class TelemetryBrowser:
             self.navigation.toggle_measure()
         elif key in ("g", "G"):
             self.navigation.toggle_graph_split()
+        elif key in ("m", "M"):
+            if self.navigation.stack or self.navigation.period:
+                self.navigation.toggle_models()
+            else:
+                self.navigation.toggle_chats()
         elif key in ("ESC", chr(27)):
             self.navigation.escape()
         elif key in ("q", chr(3)):

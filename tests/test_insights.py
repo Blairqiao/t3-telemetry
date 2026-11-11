@@ -51,6 +51,7 @@ def test_fmt_tokens():
     assert _fmt_tokens(500) == "500"
     assert _fmt_tokens(1500) == "1.5k"
     assert _fmt_tokens(2_500_000) == "2.50M"
+    assert _fmt_tokens(1_500_000_000) == "1.50B"
 
 
 def test_kind_values():
