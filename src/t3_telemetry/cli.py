@@ -633,12 +633,10 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = "E/Enter open subagent  W/S scroll  Esc back  q quit"
         elif screen.detail_activity_id and screen.action_open:
             keys = "W/S scroll  Esc back  q quit"
-        elif screen.detail_activity_id and screen.detail_item_count and screen.detail_focus == "actions":
-            keys = f"W/S select  E/Enter full text  Tab page  P prompt  {money}  Esc back  q quit"
         elif screen.detail_activity_id and screen.detail_item_count:
-            keys = f"W/S scroll  Tab actions  P prompt  {money}  Esc back  q quit"
+            keys = f"W/S scroll  E/Enter payload  Tab prompt  {money}  Esc back  q quit"
         elif screen.detail_activity_id:
-            keys = f"W/S scroll  P prompt  {money}  Esc back  q quit"
+            keys = f"W/S scroll  Tab prompt  {money}  Esc back  q quit"
         elif screen.focus == "overview":
             models = "M fewer models" if nav.models_expanded else "M models"
             keys = f"Tab activity  {money}  {models}  Esc back  q quit"
@@ -1000,41 +998,53 @@ def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry,
     measuring = Console(width=inner_width, force_terminal=True, color_system=None)
     opts = measuring.options.update(width=inner_width, height=None)
 
-    def measure(renderables: list) -> int:
-        return len(list(Segment.split_lines(measuring.render(Group(*renderables), opts)))) if renderables else 0
-
     view_height = max(1, inner_height - 2)
+    screen.view_height = view_height
+
     actions = ActionsView(
         selected=screen.detail_item,
-        scroll=screen.detail_item_scroll,
-        rows=max(3, view_height // 2),
-        focused=screen.detail_focus == "actions",
+        scroll=0,
+        rows=100_000,
+        focused=True,
     )
     detail_lines = build_activity_detail_lines(
         entry, node, width=inner_width, prompt_expanded=screen.detail_prompt_expanded, actions_view=actions
     )
     screen.detail_item_count = actions.count
-    screen.detail_item = actions.selected
-    screen.detail_item_scroll = actions.scroll
-    if not actions.count:
-        screen.detail_focus = "actions"
-    detail_group = Group(*detail_lines)
-    total_lines = measure(detail_lines)
+
+    line_heights = [len(list(Segment.split_lines(measuring.render(line, opts)))) for line in detail_lines]
+    prefix = [0]
+    for h in line_heights:
+        prefix.append(prefix[-1] + h)
+    total_lines = prefix[-1]
+    screen.action_positions = [prefix[offset] for offset in actions.item_line_offsets]
+
     screen.max_detail_scroll = max(0, total_lines - view_height)
-    if actions.focused and actions.selected_line is not None:
-        # Keep the highlighted item on screen; the page follows the selection.
-        top = measure(detail_lines[: actions.selected_line])
-        bottom = top + actions.selected_height
-        if bottom > screen.detail_scroll + view_height:
-            screen.detail_scroll = bottom - view_height
-        if top < screen.detail_scroll:
-            screen.detail_scroll = top
     screen.detail_scroll = max(0, min(screen.detail_scroll, screen.max_detail_scroll))
+
+    if screen.action_positions:
+        center = screen.detail_scroll + view_height / 2
+        selected_item = min(
+            range(len(screen.action_positions)),
+            key=lambda i: (abs(screen.action_positions[i] - center), i),
+        )
+    else:
+        selected_item = 0
+
+    if selected_item != screen.detail_item:
+        screen.detail_item = selected_item
+        actions.selected = selected_item
+        detail_lines = build_activity_detail_lines(
+            entry, node, width=inner_width, prompt_expanded=screen.detail_prompt_expanded, actions_view=actions
+        )
+
+    screen.detail_item_scroll = 0
+    detail_group = Group(*detail_lines)
     top = screen.detail_scroll + 1
     bottom = min(total_lines, screen.detail_scroll + view_height)
     head = section_rule(
         "Activity detail", inner_width, note=f"lines {top}–{bottom} of {total_lines}",
-        focused=not actions.focused or not actions.count,
+        focused=True,
     )
     return [
         _identity_line(node, inner_width, unit),
