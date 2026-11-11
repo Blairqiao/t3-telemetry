@@ -519,7 +519,7 @@ def test_activity_detail_tall_height_all_items_selectable():
         steps=[step],
     )
 
-    for tall_height in (35, 40):
+    for tall_height in (35, 40, 80, 120):
         nav = NavigationState()
         nav.reconcile([node.thread_id])
         nav.enter()

@@ -193,7 +193,7 @@ class NavigationState:
                 screen.detail_scroll = max(0, min(screen.max_detail_scroll, screen.detail_scroll + delta))
                 if screen.action_positions:
                     vh = screen.view_height if screen.view_height > 0 else 18
-                    center = screen.detail_scroll + vh / 2
+                    center = screen.detail_scroll + min(screen.action_positions[0], vh / 2)
                     screen.detail_item = min(
                         range(len(screen.action_positions)),
                         key=lambda i: (abs(screen.action_positions[i] - center), i),
