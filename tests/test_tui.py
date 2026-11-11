@@ -2405,11 +2405,11 @@ def test_footer_line_cost_and_split():
     parent = ThreadTelemetryNode(thread_id="p1", title="Parent", driver="codex", provider_instance_id="codex", model="m", subagents=[child])
     nav_detail = NavigationState()
     nav_detail.stack = [ScreenState(node_id="p1", focus="overview")]
-    assert _footer_line(nav_detail, parent, 100).plain == "Tab activity  W/S move  E/Enter open subagent  $ cost  M models  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "Tab activity  $ cost  M models  Esc back  q quit"
 
     # Overview screens: with subagents, focus == "activity"
     nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
-    assert _footer_line(nav_detail, parent, 100).plain == "Tab overview  W/S move  E/Enter details  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "Tab subagents  W/S move  E/Enter details  $ cost  Esc back  q quit"
 
     # Overview screens: without subagents
     lone = ThreadTelemetryNode(thread_id="l1", title="Lone", driver="codex", provider_instance_id="codex", model="m")
