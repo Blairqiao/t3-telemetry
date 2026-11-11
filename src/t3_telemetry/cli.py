@@ -1021,7 +1021,7 @@ def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry,
 
     if screen.action_positions:
         last_pos = screen.action_positions[-1]
-        target_scroll = max(0, int(math.ceil(last_pos - view_height / 2)))
+        target_scroll = max(0, int(math.ceil(last_pos - min(screen.action_positions[0], view_height / 2))))
         needed_total = target_scroll + view_height
         extra_lines = max(0, needed_total - total_lines)
     else:
@@ -1033,7 +1033,7 @@ def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry,
     screen.detail_scroll = max(0, min(screen.detail_scroll, screen.max_detail_scroll))
 
     if screen.action_positions:
-        center = screen.detail_scroll + view_height / 2
+        center = screen.detail_scroll + min(screen.action_positions[0], view_height / 2)
         selected_item = min(
             range(len(screen.action_positions)),
             key=lambda i: (abs(screen.action_positions[i] - center), i),
