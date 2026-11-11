@@ -102,6 +102,27 @@ class UsageStats:
             self.large_context_steps += 1
 
 
+def filter_period_stats(stats: UsageStats, provider: str) -> UsageStats:
+    """Copy the provider's available token, cost and reasoning totals."""
+    from copy import deepcopy
+
+    if provider == "all":
+        return deepcopy(stats)
+    family = provider.capitalize()
+    models = deepcopy(stats.provider_models.get(family, {}))
+    tokens = deepcopy(stats.provider_tokens.get(family, TokenBreakdown()))
+    cost = deepcopy(stats.provider_cost.get(family, CostBreakdown()))
+    thinking = stats.provider_thinking.get(family, 0)
+    return UsageStats(
+        tokens=tokens, cost=cost, thinking_tokens=thinking,
+        provider_tokens={family: deepcopy(tokens)}, provider_cost={family: deepcopy(cost)},
+        provider_thinking={family: thinking}, provider_models={family: models},
+        model_tokens={name: row.tokens.total for name, row in models.items()},
+        model_cost={name: row.cost.total for name, row in models.items()},
+        steps=sum(row.steps for row in models.values()),
+    )
+
+
 def stats_for_node(node: ThreadTelemetryNode) -> UsageStats:
     stats = UsageStats()
     seen = set()
