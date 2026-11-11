@@ -285,7 +285,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
 
     # 2. Tab to switch focus to subagents
     nav.tab()
-    assert screen1.focus == "overview"
+    assert screen1.focus == "subagents"
     nav.move(1)
     assert screen1.selected_child_id == "child-2"
 
@@ -302,7 +302,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
 
     # 4. Tab and enter gc-1 -> depth 3
     nav.tab()
-    assert screen2.focus == "overview"
+    assert screen2.focus == "subagents"
     nav.enter()
     assert nav.detail_id == "gc-1"
     assert len(nav.stack) == 3
@@ -314,7 +314,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     assert nav.detail_id == "child-2"
     assert len(nav.stack) == 2
     restored2 = nav.current_screen
-    assert restored2.focus == "overview"
+    assert restored2.focus == "subagents"
     assert restored2.selected_child_id == "gc-1"
     assert restored2.activity_offset == 5
 
@@ -323,7 +323,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     assert nav.detail_id == "root-1"
     assert len(nav.stack) == 1
     restored1 = nav.current_screen
-    assert restored1.focus == "overview"
+    assert restored1.focus == "subagents"
     assert restored1.selected_child_id == "child-2"
     assert restored1.activity_offset == 3
 
@@ -341,13 +341,13 @@ def test_disappearance_reconciliation_to_nearest_available_ancestor():
     nav.current_screen.title = "Root Thread"
     nav.current_screen.child_ids = ["child-1"]
     nav.current_screen.selected_child_id = "child-1"
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
 
     nav.enter()
     nav.current_screen.title = "Child 1"
     nav.current_screen.child_ids = ["gc-1"]
     nav.current_screen.selected_child_id = "gc-1"
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
 
     nav.enter()
     nav.current_screen.title = "Grandchild 1"
@@ -436,7 +436,7 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     nav.current_screen.title = root.title
     nav.current_screen.child_ids = [child.thread_id]
     nav.current_screen.selected_child_id = child.thread_id
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
 
     layout = _browser_frame([], node=root, nav=nav, height=24, width=60)
     buf = io.StringIO()
@@ -445,10 +445,20 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     lines = buf.getvalue().splitlines()
 
     assert len(lines) == 24
-    # Immediate subagent must be visible with selection marker ▶
+    # Immediate subagent must be visible with selection marker ▶ on dedicated tab
     assert any("▶" in line and "Immediate Subagent" in line for line in lines)
     # Status column must not exist as dedicated column; textual status in header
     assert any("RUNNING" in line for line in lines)
+
+    # In overview, subagents table is not in body
+    nav.current_screen.focus = "overview"
+    layout_ov = _browser_frame([], node=root, nav=nav, height=24, width=60)
+    buf_ov = io.StringIO()
+    Console(file=buf_ov, width=60, height=24, force_terminal=True, color_system=None).print(layout_ov)
+    lines_ov = buf_ov.getvalue().splitlines()
+    assert len(lines_ov) == 24
+    assert not any("Immediate Subagent" in line for line in lines_ov)
+    assert any("Subagents (1)" in line for line in lines_ov)
 
 
 # --- Task 5: Live loop context history integration, navigation retention & summary isolation ---
@@ -903,7 +913,7 @@ def test_child_selection_is_visible_after_every_key_across_all_children(height, 
     browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
     _render_lines(node, nav, height, width)
     browser.handle_key("TAB")
-    assert nav.current_screen.focus == "overview"
+    assert nav.current_screen.focus == "subagents"
 
     visible_rows_seen = set()
     for expected in range(1, 6):
@@ -970,6 +980,7 @@ def test_activity_detail_opens_selected_entry_scrolls_and_escape_restores_overvi
     _render_lines(node, nav, 24, 60)
     browser.handle_key("TAB")
     browser.handle_key("DOWN")
+    browser.handle_key("TAB")
     browser.handle_key("TAB")  # back to activity
     for _ in range(7):
         browser.handle_key("UP")  # select step 5
@@ -1115,6 +1126,7 @@ def test_focus_stays_on_overview_when_subagents_disappear():
     node = _activity_node()
     nav = _open_overview(node)
     nav.sync_activities([e.entry_id for e in build_activity_entries(node, 50)])
+    nav.tab()
     nav.tab()
     assert nav.current_screen.focus == "overview"
 
@@ -1463,6 +1475,8 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
         key = adapter.read_key(0.2)
         assert key == "SHIFT_TAB"
         browser.handle_key(key)
+        assert nav.current_screen.focus == "subagents"
+        browser.handle_key(key)
         assert nav.current_screen.focus == "overview"
         browser.handle_key(key)
         assert nav.current_screen.focus == "activity"
@@ -1476,7 +1490,7 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
 def test_list_ranges_and_focus_are_in_section_rules():
     node = _activity_node(n_children=12)
     nav = _open_overview(node)
-    for focus in ("activity", "overview"):
+    for focus in ("activity", "subagents"):
         nav.current_screen.focus = focus
         lines = _render_lines(node, nav, 24, 60)
         labels = ("Activity",) if focus == "activity" else ("Subagents",)
@@ -1485,7 +1499,7 @@ def test_list_ranges_and_focus_are_in_section_rules():
             assert len(rules) == 1
             rule = lines[rules[0]]
             assert "───" in rule
-            assert ("▌" in rule) == (focus == ("overview" if label == "Subagents" else "activity"))
+            assert "▌" in rule
             # Column names sit on the line directly under the rule.
             assert "Tokens" in lines[rules[0] + 1] and "Time" in lines[rules[0] + 1]
 
@@ -1495,14 +1509,17 @@ def test_every_overview_section_uses_the_standard_rule():
     nav = _open_overview(node)
     nav.current_screen.focus = "overview"
     text = "\n".join(_render_lines(node, nav, 40, 100))
-    for label in ("─ Usage ─", "─ Context ─", "▌ Subagents · ", "─ Providers & models · "):
+    for label in ("─ Usage ─", "─ Context ─", "─ Providers & models · "):
         assert label in text
+    nav.current_screen.focus = "subagents"
+    text_sub = "\n".join(_render_lines(node, nav, 40, 100))
+    assert "▌ Subagents · " in text_sub
 
 
 def test_subagent_table_shows_total_tokens_not_in_out():
     node = _activity_node(n_children=3)
     nav = _open_overview(node)
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
     lines = _render_lines(node, nav, 30, 120)
     header = next(line for line in lines if "Model" in line and "Steps" in line)
     assert "Tokens" in header
@@ -1514,7 +1531,7 @@ def test_focus_switch_preserves_table_capacity_and_section_rules():
     nav = _open_overview(node)
     for height, width in ((24, 60), (30, 80), (40, 120), (55, 140)):
         ranges = []
-        for focus in ("activity", "overview", "activity"):
+        for focus in ("activity", "subagents", "activity"):
             nav.current_screen.focus = focus
             lines = _render_lines(node, nav, height, width)
             headers = [i for i, line in enumerate(lines) if "of 40" in line]
@@ -2388,11 +2405,11 @@ def test_footer_line_cost_and_split():
     parent = ThreadTelemetryNode(thread_id="p1", title="Parent", driver="codex", provider_instance_id="codex", model="m", subagents=[child])
     nav_detail = NavigationState()
     nav_detail.stack = [ScreenState(node_id="p1", focus="overview")]
-    assert _footer_line(nav_detail, parent, 100).plain == "Tab activity  W/S move  E/Enter open subagent  $ cost  M models  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "Tab activity  $ cost  M models  Esc back  q quit"
 
     # Overview screens: with subagents, focus == "activity"
     nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
-    assert _footer_line(nav_detail, parent, 100).plain == "Tab overview  W/S move  E/Enter details  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "Tab subagents  W/S move  E/Enter details  $ cost  Esc back  q quit"
 
     # Overview screens: without subagents
     lone = ThreadTelemetryNode(thread_id="l1", title="Lone", driver="codex", provider_instance_id="codex", model="m")
@@ -2428,11 +2445,21 @@ def test_dollar_toggle_reaches_overview_subagents_and_activity():
     text = "\n".join(_render_lines(root, nav, 40, 120))
     # Identity carries the agent's total (self + subagents): $4 + $2.
     assert "Total $6.00 est." in text
-    assert "Cost" in text and "$2.00" in text  # subagent row and column header
-    assert "$4.00" in text  # the root's own activity row
+    assert "est. $" in text
+
+    # On dedicated subagents tab, Cost column and kid cost are visible
+    nav.current_screen.focus = "subagents"
+    text_sub = "\n".join(_render_lines(root, nav, 40, 120))
+    assert "Cost" in text_sub and "$2.00" in text_sub  # subagent row and column header
+
+    # On activity tab, activity row shows root spend
+    nav.current_screen.focus = "activity"
+    text_act = "\n".join(_render_lines(root, nav, 40, 120))
+    assert "$4.00" in text_act  # the root's own activity row
+
     nav.measure = "tokens"
-    text = "\n".join(_render_lines(root, nav, 40, 120))
-    assert "Total 1.50M tokens" in text and "Cost" not in text
+    text_tokens = "\n".join(_render_lines(root, nav, 40, 120))
+    assert "Total 1.50M tokens" in text_tokens and "Cost" not in text_tokens
 
 
 def test_chat_list_shows_lifetime_totals_in_active_measure():
@@ -2514,6 +2541,10 @@ def test_session_tabs_without_children_and_activity_escape():
     nav.tab()
     assert screen.focus == "overview"
     nav.sync_children(["child"])
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "subagents"
     nav.enter()
     assert nav.detail_id == "child"
 
@@ -2630,7 +2661,7 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
     args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "--t3-dir", str(tmp_path), "--interval", "0.01"])
     capture = CaptureLive()
     # M shows the Other summary; then Usage › Today › the chat › its subagent.
-    adapter = ScriptedAdapter([None, "m", "TAB", "ENTER", "ENTER", "ENTER", "q"])
+    adapter = ScriptedAdapter([None, "m", "TAB", "ENTER", "ENTER", "TAB", "TAB", "ENTER", "q"])
     run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture)
 
     def render(frame):
@@ -2642,5 +2673,116 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
     assert any("Other chats · 1 chat ·" in f and "4.6k" in f for f in frames)
     opened = [f for f in frames if "Terminal refactor (cli-1)" in f]
     assert opened, "the outside chat's Overview screen opened from the period screen"
-    assert "Explore code" in opened[0]
+    assert "Subagents (1)" in opened[0]
+    assert any("Explore code" in f for f in opened)
     assert any("Today › Terminal refactor › Explore code" in f for f in frames)
+
+
+def test_session_three_tab_cycling_and_subagent_navigation():
+    nav = NavigationState()
+    nav.reconcile(["root"])
+    nav.enter()
+    screen = nav.current_screen
+    assert screen is not None
+    assert screen.focus == "overview"
+    assert screen.child_ids == []
+
+    # 1. Two-tab cycling without subagents: overview <-> activity
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "overview"
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "overview"
+
+    # 2. Three-tab cycling with subagents: overview -> activity -> subagents -> overview
+    nav.sync_children(["c1", "c2", "c3"])
+    assert screen.child_ids == ["c1", "c2", "c3"]
+    assert screen.selected_child_id == "c1"
+    assert screen.focus == "overview"
+
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "subagents"
+    assert screen.selected_child_id == "c1"
+    nav.tab()
+    assert screen.focus == "overview"
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "subagents"
+
+    # 3. Move cursor on subagents tab
+    nav.move(-1)  # clamped at top
+    assert screen.selected_child_id == "c1"
+    nav.move(1)
+    assert screen.selected_child_id == "c2"
+    nav.move(1)
+    assert screen.selected_child_id == "c3"
+    nav.move(1)  # clamped at bottom
+    assert screen.selected_child_id == "c3"
+    nav.move(-1)
+    assert screen.selected_child_id == "c2"
+
+    screen.child_scroll = 5
+
+    # 4. Enter on subagents drills down into selected child
+    nav.enter()
+    assert len(nav.stack) == 2
+    assert nav.detail_id == "c2"
+    child_screen = nav.current_screen
+    assert child_screen.node_id == "c2"
+    assert child_screen.focus == "overview"
+
+    # 5. Escape from child overview restores parent subagents focus and preserves child_scroll
+    nav.escape()
+    assert len(nav.stack) == 1
+    assert nav.detail_id == "root"
+    restored_parent = nav.current_screen
+    assert restored_parent.focus == "subagents"
+    assert restored_parent.selected_child_id == "c2"
+    assert restored_parent.child_scroll == 5
+
+    # 6. Escape from child activity also restores parent subagents focus without corrupting child_scroll
+    nav.enter()
+    assert len(nav.stack) == 2
+    child_screen = nav.current_screen
+    nav.tab()
+    assert child_screen.focus == "activity"
+    nav.escape()
+    assert len(nav.stack) == 1
+    assert nav.detail_id == "root"
+    restored_parent = nav.current_screen
+    assert restored_parent.focus == "subagents"
+    assert restored_parent.selected_child_id == "c2"
+    assert restored_parent.child_scroll == 5
+
+    # 7. Multi-level subagent drill-down and restoration
+    nav.enter()
+    child_screen = nav.current_screen
+    child_screen.child_ids = ["gc1"]
+    child_screen.selected_child_id = "gc1"
+    child_screen.focus = "subagents"
+    child_screen.child_scroll = 2
+    nav.enter()
+    assert len(nav.stack) == 3
+    assert nav.detail_id == "gc1"
+
+    # Escape back to child
+    nav.escape()
+    assert len(nav.stack) == 2
+    assert nav.detail_id == "c2"
+    assert nav.current_screen.focus == "subagents"
+    assert nav.current_screen.selected_child_id == "gc1"
+    assert nav.current_screen.child_scroll == 2
+
+    # Escape back to root
+    nav.escape()
+    assert len(nav.stack) == 1
+    assert nav.detail_id == "root"
+    assert nav.current_screen.focus == "subagents"
+    assert nav.current_screen.selected_child_id == "c2"
+    assert nav.current_screen.child_scroll == 5

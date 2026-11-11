@@ -18,7 +18,7 @@ from rich.text import Text
 from t3_telemetry.activity import DETAIL_FIELD_LABELS, TOOL_VERBS, ActivityEntry, build_activity_entries, describe_tool, neutralize
 from t3_telemetry.insights import Kpi, _usd as format_usd, headline, kind_values, kpis, share_label
 from t3_telemetry.limits import FETCHING_NOTE, WINDOW, LimitRow
-from t3_telemetry.models import ModelStep, ThreadTelemetryNode, ToolCallDetail, TurnItem
+from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary, ToolCallDetail, TurnItem
 from t3_telemetry.prices import KINDS, CostBreakdown
 from t3_telemetry.providers import family_label, provider_key
 from t3_telemetry.tui import window_start
@@ -432,12 +432,12 @@ def _provider_model_rows(stats: UsageStats, max_rows: int, expanded: bool = Fals
         return []
     if len(providers) > max_rows:
         visible = providers[:max_rows - 1]
-        return [(p, f"bold {PROVIDER_STYLES[p]}", ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()))) for p in visible] + [(f"+{len(providers) - len(visible)} more providers", "dim", None)]
+        return [(p, f"bold {PROVIDER_STYLES[p]}", ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()), thinking_tokens=stats.provider_thinking.get(p, 0))) for p in visible] + [(f"+{len(providers) - len(visible)} more providers", "dim", None)]
     remaining = max_rows - len(providers)
     rows: list[tuple[str, str, ModelUsage | None]] = []
     for p in providers:
         models = stats.provider_models.get(p, {})
-        usage = ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()))
+        usage = ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()), thinking_tokens=stats.provider_thinking.get(p, 0))
         style = f"bold {PROVIDER_STYLES[p]}"
         if len(models) == 1:
             rows.append((f"{p} · {next(iter(models))}", style, usage))
@@ -464,9 +464,13 @@ def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, m
     kind_columns = [KIND_LABELS[kind] for kind in KINDS]
     if width < 100:
         kind_columns.remove(KIND_LABELS["cache_write"])
-    columns = (["Name", "Mix", *kind_columns, "Total", "Hit %"] if width >= 100 else
-               ["Name", "Mix", *kind_columns, "Total"] if width >= 70 else
-               ["Name", "Mix", "Total", "Hit %"])
+    show_thinking = width >= 76
+    if width >= 100:
+        columns = ["Name", "Mix", *kind_columns, "Thinking", "Total", "Hit %"] if show_thinking else ["Name", "Mix", *kind_columns, "Total", "Hit %"]
+    elif width >= 70:
+        columns = ["Name", "Mix", *kind_columns, "Thinking", "Total"] if show_thinking else ["Name", "Mix", *kind_columns, "Total"]
+    else:
+        columns = ["Name", "Mix", "Total", "Hit %"]
     for column in columns:
         table.add_column(column, no_wrap=True, overflow="ellipsis", justify="left" if column in ("Name", "Mix") else "right", ratio=1 if column == "Name" else None)
     for label, style, usage in _provider_model_rows(stats, max_rows, expanded):
@@ -478,8 +482,12 @@ def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, m
         total = "unpriced" if measure == "usd" and usage.cost.total <= 0 and usage.cost.unpriced_tokens else fmt(usage.cost.total if measure == "usd" else usage.tokens.total)
         hit = cache_hit_pct(usage.tokens)
         cell = magnitude_text if measure == "tokens" else Text
+        th = usage.thinking_tokens if usage else 0
+        th_cell = magnitude_text(format_tokens(th)) if th > 0 else Text("-", style="dim")
         cells = {"Name": Text(label, style=style), "Mix": kind_bar_line(values, 10 if width >= 100 else 6),
-                 **{KIND_LABELS[kind]: cell(fmt(values[kind])) for kind in KINDS}, "Total": cell(total),
+                 **{KIND_LABELS[kind]: cell(fmt(values[kind])) for kind in KINDS},
+                 "Thinking": th_cell,
+                 "Total": cell(total),
                  "Hit %": f"{hit:.0f}%" if hit is not None else "—"}
         table.add_row(*(cells[column] for column in columns))
     return table
@@ -1249,6 +1257,10 @@ def build_activity_table(
         else:
             title_text = Text(entry.title)
 
+        th = getattr(entry.detail, "thinking_tokens", 0) if (not entry.is_launch and entry.detail is not None) else 0
+        if th > 0:
+            title_text.append(f" [th {format_tokens(th)}]", style="" if highlighted else "dim")
+
         if mode == "wide":
             if entry.is_launch or entry.detail is None:
                 model_cell = ""
@@ -1296,6 +1308,80 @@ def build_activity_table(
 
     if interactive and not entries:
         table.add_row("No recorded activity for this agent.", *([""] * (len(table.columns) - 1)))
+    return table
+
+
+def build_subagents_table(
+    children: Sequence[ThreadTelemetryNode] | list,
+    selected_id: str | None = None,
+    focused: bool = False,
+    width: int = 80,
+    measure: str = "tokens",
+    show_header: bool = True,
+) -> Table:
+    """Dedicated interactive table for child subagents."""
+    table = Table(
+        box=None,
+        expand=True,
+        padding=(0, 1),
+        show_header=show_header,
+        pad_edge=False,
+        show_edge=False,
+        header_style="dim",
+    )
+    tokens_col = "Cost" if measure == "usd" else "Tokens"
+    show_thinking_response = width >= 76
+
+    table.add_column("", ratio=2, no_wrap=True, overflow="ellipsis")
+    table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
+    table.add_column("Steps", justify="right", no_wrap=True)
+    if show_thinking_response:
+        table.add_column("Thinking", justify="right", no_wrap=True)
+        table.add_column("Response", justify="right", no_wrap=True)
+    table.add_column(tokens_col, justify="right", no_wrap=True)
+    table.add_column("Time", justify="right", no_wrap=True)
+
+    for child in children:
+        is_sel = child.thread_id == selected_id
+        highlighted = is_sel and focused
+        title = Text()
+        title.append("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
+        title.append(child.title or child.thread_id, style="" if highlighted else (get_status_style(child.status) or "bold"))
+
+        m = child.rollup_metrics or TokenMetricsSummary()
+        step_count = str(getattr(m, "step_count", 0))
+
+        th = getattr(m, "thinking_tokens", 0) or 0
+        if th > 0:
+            thinking_cell = magnitude_text(format_tokens(th))
+        else:
+            thinking_cell = Text("-", style="dim")
+
+        resp = getattr(m, "response_tokens", 0) or 0
+        response_cell = magnitude_text(format_tokens(resp))
+
+        if measure == "usd":
+            cost = node_cost(child)
+            if cost.total <= 0 and cost.unpriced_tokens:
+                cost_str = "unpriced"
+            else:
+                cost_str = format_usd(cost.total)
+        else:
+            cost_str = format_tokens(getattr(m, "total_tokens", 0))
+        cost_cell = magnitude_text(cost_str)
+
+        duration_cell = format_duration(getattr(m, "duration_seconds", 0.0))
+
+        row_cells = [
+            title,
+            child.model or "unknown",
+            step_count,
+        ]
+        if show_thinking_response:
+            row_cells.extend([thinking_cell, response_cell])
+        row_cells.extend([cost_cell, duration_cell])
+
+        table.add_row(*row_cells, style=SELECTED_ROW_STYLE if highlighted else "")
     return table
 
 
@@ -1787,40 +1873,88 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
         return format_usd(cost.total)
 
     n_sub = node.rollup_metrics.total_subagents
-    rows = [
-        ("Whole chat · this agent",
-         amount(node.self_metrics.total_tokens, node_cost(node, rollup=False) if usd else None),
-         format_duration(node.self_metrics.duration_seconds)),
-        (f"Chat + subagents (+{n_sub} subs)" if n_sub > 0 else "Chat + subagents",
-         amount(node.rollup_metrics.total_tokens, node_cost(node) if usd else None),
-         format_duration(node.rollup_metrics.duration_seconds)),
-    ]
-    if node.store_state == "syncing":
-        rows = [(label, "syncing…", "") for label, *_ in rows]
+    show_thinking = width >= 76
+    th_self = getattr(node.self_metrics, "thinking_tokens", 0)
+    th_self = th_self if isinstance(th_self, (int, float)) else 0
+    th_roll = getattr(node.rollup_metrics, "thinking_tokens", 0)
+    th_roll = th_roll if isinstance(th_roll, (int, float)) else 0
+    th_self_str = format_tokens(th_self) if th_self > 0 else "-"
+    th_roll_str = format_tokens(th_roll) if th_roll > 0 else "-"
 
-    # Grid: Scope | Tokens (or Est. $) | Time. Numbers right-align; the scope
-    # column takes what is left and truncates first.
-    header = ("Scope", "Est. $" if usd else "Tokens", "Time")
-    amt_w = max(len(r[1]) for r in [header, *rows])
-    time_w = max(len(r[2]) for r in [header, *rows])
-    label_w = max(len(r[0]) for r in rows)
-    label_w = max(8, min(label_w, width - amt_w - time_w - 4))
-    lines: list[Text] = []
-    for i, (label, amt, tm) in enumerate([header, *rows]):
-        line = Text()
-        line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold cyan")
-        line.append("  ")
-        if i == 0:
-            line.append(amt.rjust(amt_w), style="dim")
-        else:
-            line.append(" " * (amt_w - len(amt)))
-            line.append_text(magnitude_text(amt))
-        line.append("  ")
-        line.append(tm.rjust(time_w), style="dim")
-        line.no_wrap = True
-        lines.append(line)
+    if show_thinking:
+        rows = [
+            ("Whole chat · this agent",
+             th_self_str,
+             amount(node.self_metrics.total_tokens, node_cost(node, rollup=False) if usd else None),
+             format_duration(node.self_metrics.duration_seconds)),
+            (f"Chat + subagents (+{n_sub} subs)" if n_sub > 0 else "Chat + subagents",
+             th_roll_str,
+             amount(node.rollup_metrics.total_tokens, node_cost(node) if usd else None),
+             format_duration(node.rollup_metrics.duration_seconds)),
+        ]
+        if node.store_state == "syncing":
+            rows = [(label, "", "syncing…", "") for label, *_ in rows]
+        header = ("Scope", "Thinking", "Est. $" if usd else "Tokens", "Time")
+        th_w = max(len(r[1]) for r in [header, *rows])
+        amt_w = max(len(r[2]) for r in [header, *rows])
+        time_w = max(len(r[3]) for r in [header, *rows])
+        label_w = max(len(r[0]) for r in rows)
+        label_w = max(8, min(label_w, width - th_w - amt_w - time_w - 6))
+        lines: list[Text] = []
+        for i, (label, th, amt, tm) in enumerate([header, *rows]):
+            line = Text()
+            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold cyan")
+            line.append("  ")
+            if i == 0:
+                line.append(th.rjust(th_w), style="dim")
+            elif th == "-":
+                line.append("-".rjust(th_w), style="dim")
+            else:
+                line.append(" " * (th_w - len(th)))
+                line.append_text(magnitude_text(th))
+            line.append("  ")
+            if i == 0:
+                line.append(amt.rjust(amt_w), style="dim")
+            else:
+                line.append(" " * (amt_w - len(amt)))
+                line.append_text(magnitude_text(amt))
+            line.append("  ")
+            line.append(tm.rjust(time_w), style="dim")
+            line.no_wrap = True
+            lines.append(line)
+        return lines
+    else:
+        rows = [
+            ("Whole chat · this agent",
+             amount(node.self_metrics.total_tokens, node_cost(node, rollup=False) if usd else None),
+             format_duration(node.self_metrics.duration_seconds)),
+            (f"Chat + subagents (+{n_sub} subs)" if n_sub > 0 else "Chat + subagents",
+             amount(node.rollup_metrics.total_tokens, node_cost(node) if usd else None),
+             format_duration(node.rollup_metrics.duration_seconds)),
+        ]
+        if node.store_state == "syncing":
+            rows = [(label, "syncing…", "") for label, *_ in rows]
 
-    return lines
+        header = ("Scope", "Est. $" if usd else "Tokens", "Time")
+        amt_w = max(len(r[1]) for r in [header, *rows])
+        time_w = max(len(r[2]) for r in [header, *rows])
+        label_w = max(len(r[0]) for r in rows)
+        label_w = max(8, min(label_w, width - amt_w - time_w - 4))
+        lines: list[Text] = []
+        for i, (label, amt, tm) in enumerate([header, *rows]):
+            line = Text()
+            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold cyan")
+            line.append("  ")
+            if i == 0:
+                line.append(amt.rjust(amt_w), style="dim")
+            else:
+                line.append(" " * (amt_w - len(amt)))
+                line.append_text(magnitude_text(amt))
+            line.append("  ")
+            line.append(tm.rjust(time_w), style="dim")
+            line.no_wrap = True
+            lines.append(line)
+        return lines
 
 
 def build_dashboard_renderable(node: ThreadTelemetryNode, max_steps: int = 20) -> Group:

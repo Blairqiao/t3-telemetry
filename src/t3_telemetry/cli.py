@@ -62,6 +62,7 @@ from t3_telemetry.ui import (
     activity_range_label,
     build_activity_detail_lines,
     build_activity_table,
+    build_subagents_table,
     build_dashboard_renderable,
     context_graph_lines,
     context_graph_min_height,
@@ -640,12 +641,12 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = f"W/S scroll  P prompt  {money}  Esc back  q quit"
         elif screen.focus == "overview":
             models = "M fewer models" if nav.models_expanded else "M models"
-            if node.subagents:
-                keys = f"Tab activity  W/S move  E/Enter open subagent  {money}  {models}  Esc back  q quit"
-            else:
-                keys = f"Tab activity  {money}  {models}  Esc back  q quit"
+            keys = f"Tab activity  {money}  {models}  Esc back  q quit"
+        elif screen.focus == "subagents":
+            keys = f"Tab overview  W/S move  E/Enter open subagent  {money}  Esc back  q quit"
         else:
-            keys = f"Tab overview  W/S move  E/Enter details  {money}  Esc back  q quit"
+            next_tab = "subagents" if node.subagents else "overview"
+            keys = f"Tab {next_tab}  W/S move  E/Enter details  {money}  Esc back  q quit"
     elif nav.period and not nav.stack:
         models = "M fewer models" if nav.models_expanded else "M models"
         keys = f"W/S move  E/Enter open thread  {money}  {models}  G split  Esc home  q quit"
@@ -699,6 +700,8 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     unit = (" est." if total.startswith("$") else "") if measure == "usd" else " tokens"
     total_text = f"  ·  Total {total}{unit}"
     meta = [node.driver, node.model or "unknown"] if width >= 76 + len(total_text) else [node.model or "unknown"]
+    if getattr(node, "thinking_level", None) and width >= 76:
+        meta.append(f"reasoning: {node.thinking_level}")
     meta_text = "".join(f"  ·  {m}" for m in meta)
     # The total is shown only when the title still fits whole (or keeps 24 cells).
     if width - tail.cell_len - len(meta_text) - len(total_text) >= min(title.cell_len, 24):
@@ -736,17 +739,38 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
     return table
 
 
-def _tab_strip(screen: ScreenState, activity_count: int, width: int) -> Text:
-    """Two-tab strip for an agent screen: Overview and Activity (N)."""
+def _tab_strip(screen: ScreenState, activity_count: int, width: int, subagent_count: int = 0) -> Text:
+    """Tab strip for an agent screen: Overview, Activity (N), and optionally Subagents (N)."""
     strip = Text()
+    if subagent_count <= 0:
+        if screen.focus == "activity":
+            strip.append(" Overview", style="dim")
+            strip.append("  ")
+            strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
+        else:
+            strip.append("▌ Overview", style="bold cyan")
+            strip.append("   ")
+            strip.append(f"Activity ({activity_count}) ", style="dim")
+        return _fit(strip, width)
+
     if screen.focus == "activity":
         strip.append(" Overview", style="dim")
         strip.append("  ")
         strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
+        strip.append("  ")
+        strip.append(f"Subagents ({subagent_count}) ", style="dim")
+    elif screen.focus == "subagents":
+        strip.append(" Overview", style="dim")
+        strip.append("   ")
+        strip.append(f"Activity ({activity_count})", style="dim")
+        strip.append("  ")
+        strip.append(f"▌ Subagents ({subagent_count}) ", style="bold cyan")
     else:
         strip.append("▌ Overview", style="bold cyan")
         strip.append("   ")
-        strip.append(f"Activity ({activity_count}) ", style="dim")
+        strip.append(f"Activity ({activity_count})", style="dim")
+        strip.append("   ")
+        strip.append(f"Subagents ({subagent_count}) ", style="dim")
     return _fit(strip, width)
 
 
@@ -760,7 +784,7 @@ def _activity_tab_body(
 ) -> list:
     """Full-height activity tab for an agent screen."""
     identity = _identity_line(node, inner_width, nav.measure)
-    tab_strip = _tab_strip(screen, len(entries), inner_width)
+    tab_strip = _tab_strip(screen, len(entries), inner_width, subagent_count=len(node.subagents))
     lines = max(0, inner_height - 3)
 
     entry_ids = [e.entry_id for e in entries]
@@ -811,18 +835,74 @@ def _activity_tab_body(
     ]
 
 
+def _subagents_tab_body(
+    node: ThreadTelemetryNode,
+    nav: NavigationState,
+    screen: ScreenState,
+    inner_height: int,
+    inner_width: int,
+    entries: list | None = None,
+) -> list:
+    """Full-height subagents tab for an agent screen."""
+    identity = _identity_line(node, inner_width, nav.measure)
+    children = list(node.subagents)
+    act_count = len(entries) if entries is not None else len(build_activity_entries(node, 20))
+    tab_strip = _tab_strip(screen, act_count, inner_width, subagent_count=len(children))
+    lines = max(0, inner_height - 3)
+
+    child_ids = [c.thread_id for c in children]
+    sub_total = len(children)
+    child_sel = child_ids.index(screen.selected_child_id) if screen.selected_child_id in child_ids else 0
+
+    if not children:
+        note = "0 of 0"
+        table = build_subagents_table(
+            [],
+            selected_id=None,
+            focused=True,
+            width=inner_width,
+            measure=nav.measure,
+            show_header=True,
+        )
+        return [
+            identity,
+            tab_strip,
+            section_rule("Subagents", inner_width, note=note, focused=True),
+            Viewport(table, height=lines, width=inner_width),
+        ]
+
+    header_lines, rows = table_geometry(lines)
+    start = window_start(sub_total, child_sel, screen.child_scroll, rows)
+    screen.child_scroll = start
+    window = children[start : start + rows]
+    note = activity_range_label(start, len(window), sub_total)
+    table = build_subagents_table(
+        window,
+        selected_id=screen.selected_child_id,
+        focused=True,
+        width=inner_width,
+        measure=nav.measure,
+        show_header=header_lines > 0,
+    )
+    return [
+        identity,
+        tab_strip,
+        section_rule("Subagents", inner_width, note=note, focused=True),
+        Viewport(table, height=lines, width=inner_width),
+    ]
+
+
 def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int,
-                     graph_full: int, graph_natural: int, children: int,
-                     has_samples: bool, syncing: bool = False, expanded: bool = False) -> dict:
+                     graph_full: int, graph_natural: int, children: int = 0,
+                     has_samples: bool = False, syncing: bool = False, expanded: bool = False) -> dict:
     """Allocate overview lines in display priority order."""
     providers = sum(1 for tokens in stats.provider_tokens.values() if tokens.total > 0)
     pm_rows = 0 if syncing else provider_model_row_count(stats, max_rows=max(1, providers))
     # Syncing replaces the table with a single status line.
-    # identity + strip, scope grid (header + 2 rows), section rules, kind bar
-    fixed = 2 + 3 + (4 if children else 3) + (0 if syncing else 1)
+    # identity + strip, scope grid (header + 2 rows), 3 section rules (Usage, Context, Providers & models), kind bar
+    fixed = 2 + 3 + 3 + (0 if syncing else 1)
     fixed += 1 if syncing else 1 + pm_rows
-    sub_rows = 1 if children else 0
-    fixed += 1 + sub_rows if children else 0
+    sub_rows = 0
     graph = graph_min
     spare = inner_height - fixed - graph
     if spare < 0:
@@ -850,18 +930,10 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
         graph += added
         spare -= added
     grow_graph(graph_full - graph)
-    if children:
-        added = min(max(0, min(3, children) - sub_rows), spare)
-        sub_rows += added
-        spare -= added
-    grow_graph(min(graph_natural - graph, spare // 2))
-    if children:
-        added = min(children - sub_rows, spare)
-        sub_rows += added
-        spare -= added
+    grow_graph(min(graph_natural - graph, spare))
     if has_samples:
         grow_graph(spare)
-    return dict(graph=graph, pm_rows=pm_rows, sub_rows=sub_rows,
+    return dict(graph=graph, pm_rows=pm_rows, sub_rows=0,
                 headline=headline, legend=legend, spare=spare)
 
 
@@ -877,8 +949,6 @@ def _overview_body(
     identity = _identity_line(node, inner_width, nav.measure)
     scope_lines = [_fit(line, inner_width) for line in build_scopes_summary(node, width=inner_width, measure=nav.measure)]
     children = list(node.subagents)
-    child_ids = [c.thread_id for c in children]
-    child_sel = child_ids.index(screen.selected_child_id) if screen.selected_child_id in child_ids else 0
     stats = stats_for_node(node)
     syncing = node.store_state == "syncing"
     plot_rows = 3 if inner_height <= 20 else (5 if inner_height <= 30 else 7)
@@ -892,7 +962,7 @@ def _overview_body(
     block = [] if syncing else breakdown_lines(stats, nav.measure, inner_width, scope="this chat's",
                                                 headline_on=alloc["headline"],
                                                 legend="compact" if alloc["legend"] else "none")
-    body: list = [identity, _tab_strip(screen, len(entries), inner_width),
+    body: list = [identity, _tab_strip(screen, len(entries), inner_width, subagent_count=len(children)),
                   section_rule("Usage", inner_width), *scope_lines, *block,
                   section_rule("Context", inner_width),
                   render_context_graph(node, width=inner_width, as_panel=False, height=alloc["graph"], min_plot_rows=3),
@@ -903,16 +973,6 @@ def _overview_body(
         table = build_provider_model_table(stats, nav.measure, inner_width, max_rows=alloc["pm_rows"], show_header=True,
                                            expanded=nav.models_expanded)
         body.append(Viewport(table, height=1 + alloc["pm_rows"], width=inner_width))
-    if children:
-        lines = 1 + alloc["sub_rows"]
-        header_lines, rows = table_geometry(lines)
-        start = window_start(len(children), child_sel, screen.child_scroll, rows)
-        screen.child_scroll = start
-        window = children[start : start + rows]
-        note = activity_range_label(start, len(window), len(children))
-        table = _child_table(node, screen, window, header_lines > 0, True, width, note, nav.measure)
-        body.append(section_rule("Subagents", inner_width, note=note, focused=True))
-        body.append(Viewport(table, height=lines, width=inner_width))
     return body
 
 
@@ -1244,6 +1304,8 @@ def _browser_frame(
             body = _activity_detail_body(node, screen, detail_entry, inner_height, inner_width, nav.measure)
         elif screen.focus == "activity":
             body = _activity_tab_body(node, nav, screen, entries, inner_height, inner_width)
+        elif screen.focus == "subagents":
+            body = _subagents_tab_body(node, nav, screen, inner_height, inner_width, entries=entries)
         else:
             body = _overview_body(node, nav, screen, entries, inner_height, inner_width, width)
         title = Text(_breadcrumb(nav, max(10, width - 8)), style="bold cyan")

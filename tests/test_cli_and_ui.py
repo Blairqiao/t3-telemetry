@@ -1268,9 +1268,16 @@ def test_browser_frame_60x24_usability():
     assert "RUNNING" in out
     assert "Whole chat · this agent" in out
     assert "Subagents" in out
-    assert "Worker Subage" in out
+    assert "Worker Subage" not in out
     assert "Activity" in out
     assert "Context" in out
+
+    # Dedicated subagents tab shows child
+    nav.current_screen.focus = "subagents"
+    layout_sub = _browser_frame([], node=parent, nav=nav, height=24, width=60)
+    buf_sub = io.StringIO()
+    Console(file=buf_sub, width=60, height=24, color_system=None).print(layout_sub)
+    assert "Worker Subagent" in buf_sub.getvalue()
 
 
 def test_scope_grid_has_two_scopes_and_no_step_counts():
@@ -1360,7 +1367,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert len(lines_act) == 24
     out_act = chr(10).join(lines_act)
     assert "Activity" in out_act
-    assert "Subagents" not in out_act
+    assert "Subagents (1)" in out_act
     assert "Worker Subagent" not in out_act
     # Default selection is the most recent entry
     assert any("tool_5" in line or "Model step #5" in line for line in lines_act)
@@ -1377,7 +1384,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
 
     # 3. 60x24 subagents focus: selected child is visible with marker ▶ and Enter usable
     nav.tab()
-    assert nav.current_screen.focus == "overview"
+    assert nav.current_screen.focus == "subagents"
     layout_sub = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
     buf_sub = io.StringIO()
     Console(file=buf_sub, width=60, height=24, force_terminal=True, color_system=None).print(layout_sub)
@@ -1388,6 +1395,8 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert "Activity" in out_sub
 
     # 4. 120x40 geometry: both subagents and activity tables fully visible
+    nav.tab()
+    assert nav.current_screen.focus == "overview"
     layout_120 = _browser_frame([parent], node=parent, nav=nav, height=40, width=120)
     buf_120 = io.StringIO()
     Console(file=buf_120, width=120, height=40, force_terminal=True, color_system=None).print(layout_120)
@@ -1396,8 +1405,17 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     out_120 = chr(10).join(lines_120)
     assert "Subagents" in out_120
     assert "Activity" in out_120
-    assert "Worker Subagent" in out_120
+    assert "Worker Subagent" not in out_120
     assert "Providers & models" in out_120
+
+    # Dedicated subagents tab shows Worker Subagent
+    nav.tab()
+    nav.tab()
+    assert nav.current_screen.focus == "subagents"
+    layout_sub_120 = _browser_frame([parent], node=parent, nav=nav, height=40, width=120)
+    buf_sub_120 = io.StringIO()
+    Console(file=buf_sub_120, width=120, height=40, force_terminal=True, color_system=None).print(layout_sub_120)
+    assert "Worker Subagent" in buf_sub_120.getvalue()
 
 
 def test_browser_frame_content_accessibility_with_long_model_and_title():
@@ -1974,16 +1992,16 @@ def test_overview_budget_priorities_and_line_accounting():
     stats.add('unknown-model', None, 10, 0, 0, 0, False, family='Codex')
     for height in (24, 40, 80):
         budget = _overview_budget(height, stats, 2, 5, 5, 7, 4, True, expanded=True)
-        used = (2 + 3 + 4 + 1 + budget['headline'] + 2 * budget['legend']
-                + budget['graph'] + 1 + budget['pm_rows'] + 1 + budget['sub_rows'])
+        used = (2 + 3 + 3 + 1 + budget['headline'] + 2 * budget['legend']
+                + budget['graph'] + 1 + budget['pm_rows'] + budget['sub_rows'])
         assert used + budget['spare'] == height
+        assert budget['sub_rows'] == 0
         if height == 24:
-            assert budget['pm_rows'] == 2
-            assert budget['graph'] == 5
+            assert budget['pm_rows'] == 4
+            assert budget['graph'] >= 5
         else:
             assert budget['headline'] and budget['legend']
             assert budget['pm_rows'] == 4
-            assert budget['sub_rows'] == 4
             assert budget['graph'] >= 7
 
 
@@ -2241,3 +2259,242 @@ def test_usage_graph_axis_labels_are_evenly_spaced_and_legend_has_no_glyph():
         gaps = {b - a for a, b in zip(starts, starts[1:])}
         assert len(gaps) == 1, (width, axis)  # one stride: no 9 10 · 12 · 14 jumps
         assert axis[starts[0]] == "1"
+
+
+def test_dedicated_subagents_table_and_tab_body():
+    from t3_telemetry.ui import build_subagents_table
+    from t3_telemetry.cli import _subagents_tab_body, _tab_strip
+
+    # 1. build_subagents_table column structure and rendering (wide >= 76)
+    c1 = ThreadTelemetryNode(
+        thread_id="c1",
+        title="Subagent One",
+        driver="antigravity",
+        provider_instance_id="p1",
+        model="gemini-3.8-flash",
+        status="running",
+        rollup_metrics=TokenMetricsSummary(
+            step_count=5,
+            thinking_tokens=1500,
+            response_tokens=600,
+            input_tokens=2000,
+            output_tokens=2100,
+            duration_seconds=12.5,
+        ),
+    )
+    c2 = ThreadTelemetryNode(
+        thread_id="c2",
+        title="Subagent Two No Think",
+        driver="codex",
+        provider_instance_id="p1",
+        model="gpt-5-codex",
+        status="completed",
+        rollup_metrics=TokenMetricsSummary(
+            step_count=2,
+            thinking_tokens=0,
+            response_tokens=400,
+            input_tokens=800,
+            output_tokens=400,
+            duration_seconds=3.2,
+        ),
+    )
+    table_tokens = build_subagents_table([c1, c2], selected_id="c1", focused=True, width=100, measure="tokens")
+    col_names = [col.header for col in table_tokens.columns]
+    assert col_names == ["", "Model", "Steps", "Thinking", "Response", "Tokens", "Time"]
+
+    console = Console(width=100, record=True)
+    console.print(table_tokens)
+    text_tokens = console.export_text()
+    assert "▶ Subagent One" in text_tokens
+    assert "gemini-3.8-flash" in text_tokens
+    assert "1.5k" in text_tokens  # Thinking tokens for c1
+    assert "600" in text_tokens   # Response tokens for c1
+    assert "-" in text_tokens     # Thinking tokens for c2 (dim -)
+    assert "400" in text_tokens   # Response tokens for c2
+
+    # Verify USD measure switches header to Cost
+    table_usd = build_subagents_table([c1, c2], selected_id="c2", focused=False, width=100, measure="usd")
+    col_names_usd = [col.header for col in table_usd.columns]
+    assert col_names_usd == ["", "Model", "Steps", "Thinking", "Response", "Cost", "Time"]
+
+    # Verify narrow width (< 76) drops Thinking and Response columns
+    table_narrow = build_subagents_table([c1, c2], selected_id="c1", focused=True, width=70, measure="tokens")
+    col_names_narrow = [col.header for col in table_narrow.columns]
+    assert col_names_narrow == ["", "Model", "Steps", "Tokens", "Time"]
+
+    # 2. _tab_strip 3-tab rendering
+    s_ov = ScreenState("th", focus="overview")
+    s_act = ScreenState("th", focus="activity")
+    s_sub = ScreenState("th", focus="subagents")
+
+    t_ov = _tab_strip(s_ov, 10, 80, subagent_count=2)
+    assert "▌ Overview" in t_ov.plain
+    assert "Activity (10)" in t_ov.plain
+    assert "Subagents (2)" in t_ov.plain
+
+    t_act = _tab_strip(s_act, 10, 80, subagent_count=2)
+    assert "▌ Activity (10)" in t_act.plain
+    assert "Overview" in t_act.plain
+    assert "Subagents (2)" in t_act.plain
+
+    t_sub = _tab_strip(s_sub, 10, 80, subagent_count=2)
+    assert "▌ Subagents (2)" in t_sub.plain
+    assert "Overview" in t_sub.plain
+    assert "Activity (10)" in t_sub.plain
+
+    # When subagent_count == 0, returns 2 tabs
+    t_zero = _tab_strip(s_sub, 10, 80, subagent_count=0)
+    assert "Subagents" not in t_zero.plain
+
+    # 3. _subagents_tab_body rendering
+    parent = ThreadTelemetryNode(
+        thread_id="p-sub-test",
+        title="Parent Thread",
+        driver="antigravity",
+        provider_instance_id="p1",
+        model="gemini-3.8-flash",
+        status="running",
+        subagents=[c1, c2],
+    )
+    nav = NavigationState()
+    nav.reconcile(["p-sub-test"])
+    nav.enter()
+    nav.current_screen.focus = "subagents"
+    nav.current_screen.child_ids = ["c1", "c2"]
+    nav.current_screen.selected_child_id = "c1"
+
+    body = _subagents_tab_body(parent, nav, nav.current_screen, inner_height=20, inner_width=100)
+    c_sub = Console(width=100, record=True)
+    for item in body:
+        c_sub.print(item)
+    out_sub = c_sub.export_text()
+    assert "Subagents · 1–2 of 2" in out_sub
+    assert "Subagent One" in out_sub
+    assert "Subagent Two No Think" in out_sub
+    assert "Thinking" in out_sub
+    assert "Response" in out_sub
+
+    # 4. _browser_frame routing to _subagents_tab_body when focus == 'subagents'
+    frame = _browser_frame([parent], node=parent, nav=nav, height=24, width=100)
+    c_frame = Console(width=100, record=True)
+    c_frame.print(frame)
+    frame_text = c_frame.export_text()
+    assert "Subagents · 1–2 of 2" in frame_text
+    assert "Subagent One" in frame_text
+
+
+def test_identity_line_displays_reasoning_level():
+    from t3_telemetry.cli import _identity_line
+    from t3_telemetry.models import ThreadTelemetryNode
+
+    # 1. Node with reasoning level specified: displays in identity line at width >= 76
+    node_with_reasoning = ThreadTelemetryNode(
+        thread_id="th-think",
+        title="Reasoning Session",
+        driver="antigravity",
+        provider_instance_id="p1",
+        model="gemini-3.8-flash",
+        status="running",
+        thinking_level="high",
+    )
+    line_wide = _identity_line(node_with_reasoning, width=100).plain
+    assert "reasoning: high" in line_wide
+    assert "gemini-3.8-flash" in line_wide
+
+    line_med = _identity_line(node_with_reasoning, width=80).plain
+    assert "reasoning: high" in line_med
+
+    # 2. Narrow width (< 76) drops reasoning level to avoid breaking layout
+    line_narrow = _identity_line(node_with_reasoning, width=60).plain
+    assert "reasoning:" not in line_narrow
+
+    # 3. Node without reasoning level does not display reasoning
+    node_no_reasoning = ThreadTelemetryNode(
+        thread_id="th-plain",
+        title="Standard Session",
+        driver="codex",
+        provider_instance_id="p1",
+        model="gpt-5-codex",
+        status="completed",
+        thinking_level=None,
+    )
+    line_plain = _identity_line(node_no_reasoning, width=100).plain
+    assert "reasoning:" not in line_plain
+
+
+def test_scopes_summary_and_models_table_thinking_tokens():
+    from t3_telemetry.activity import ActivityEntry
+    from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary
+    from t3_telemetry.ui import build_activity_table, build_provider_model_table, build_scopes_summary
+    from t3_telemetry.usage import UsageStats
+
+    # 1. build_scopes_summary includes Thinking column when width >= 76
+    sm = TokenMetricsSummary(step_count=5, input_tokens=1000, output_tokens=3000, thinking_tokens=2500, duration_seconds=10.0)
+    rm = TokenMetricsSummary(step_count=8, input_tokens=2000, output_tokens=7000, thinking_tokens=6000, total_subagents=1, duration_seconds=18.0)
+    node = ThreadTelemetryNode(
+        thread_id="th-scopes",
+        title="Scopes Test",
+        driver="antigravity",
+        provider_instance_id="p1",
+        model="gemini-3.8-flash",
+        status="running",
+        self_metrics=sm,
+        rollup_metrics=rm,
+    )
+    scopes_wide = [line.plain for line in build_scopes_summary(node, width=80)]
+    assert len(scopes_wide) == 3
+    assert "Thinking" in scopes_wide[0]
+    assert "2.5k" in scopes_wide[1]  # self thinking tokens
+    assert "6.0k" in scopes_wide[2]  # rollup thinking tokens
+
+    # Narrow width (< 76) drops Thinking column in scopes summary
+    scopes_narrow = [line.plain for line in build_scopes_summary(node, width=60)]
+    assert "Thinking" not in scopes_narrow[0]
+
+    # 2. build_provider_model_table includes Thinking column when width >= 76
+    stats = UsageStats()
+    stats.add("gemini-3.8-flash", None, 1000, 500, 0, 3000, False, family="Antigravity", thinking=2500)
+    table_wide = build_provider_model_table(stats, measure="tokens", width=100, max_rows=5)
+    col_names = [col.header for col in table_wide.columns]
+    assert "Thinking" in col_names
+
+    c_wide = Console(width=100, record=True)
+    c_wide.print(table_wide)
+    text_pm = c_wide.export_text()
+    assert "2.5k" in text_pm
+
+    # Narrow width (< 76) drops Thinking column in provider model table
+    table_narrow = build_provider_model_table(stats, measure="tokens", width=70, max_rows=5)
+    col_names_narrow = [col.header for col in table_narrow.columns]
+    assert "Thinking" not in col_names_narrow
+
+    # 3. build_activity_table displays thinking tokens badge when thinking_tokens > 0
+    step_think = ModelStep(step_index=1, model="gemini-3.8-flash", input_tokens=1000, output_tokens=3000, thinking_tokens=2500)
+    step_nothink = ModelStep(step_index=2, model="gemini-3.8-flash", input_tokens=1000, output_tokens=500, thinking_tokens=0)
+    e_think = ActivityEntry(
+        entry_id="e1",
+        title="Model step #1",
+        kind="step",
+        status="done",
+        total_tokens=4000,
+        duration_seconds=2.0,
+        accounting_scope="self",
+        detail=step_think,
+    )
+    e_nothink = ActivityEntry(
+        entry_id="e2",
+        title="Model step #2",
+        kind="step",
+        status="done",
+        total_tokens=1500,
+        duration_seconds=1.0,
+        accounting_scope="self",
+        detail=step_nothink,
+    )
+    act_table = build_activity_table([e_think, e_nothink], interactive=True, width=80)
+    c_act = Console(width=80, record=True)
+    c_act.print(act_table)
+    text_act = c_act.export_text()
+    assert "[th 2.5k]" in text_act
+    assert "Model step #2 [th" not in text_act
+
