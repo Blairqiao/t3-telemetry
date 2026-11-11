@@ -2498,3 +2498,41 @@ def test_scopes_summary_and_models_table_thinking_tokens():
     assert "[th 2.5k]" in text_act
     assert "Model step #2 [th" not in text_act
 
+
+
+def test_home_chats_filtered_by_provider_and_dynamic_height():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _home_body
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.usage import UsageStats, period_window
+
+    now = datetime(2026, 11, 4, tzinfo=timezone.utc)
+    roots = [SimpleNamespace(thread_id=f"{p}-{i}", title=f"{p}-chat-{i}",
+                             default_provider=p, model="m")
+             for p in ("claude", "codex") for i in range(50)]
+    stats = UsageStats()
+    stats.add("claude-sonnet-4", now, 100, 0, 0, 20, False, family="Claude", thinking=10)
+    stats.add("gpt-5", now, 500, 0, 0, 40, False, family="Codex")
+    usage = SimpleNamespace(periods={key: SimpleNamespace(stats=stats, window=period_window(key, now))
+                                     for key in ("today", "week", "month")},
+                            all_time={}, external=[])
+    limits = [LimitRow("c", "claude", "Claude account"), LimitRow("x", "codex", "Codex account")]
+    nav = NavigationState(home_provider="claude", list_scroll=40)
+    nav.selected_id = "codex-45"
+    def render(height):
+        sections = _home_body(roots, usage, nav, None, height, 100, now, limits=limits)
+        return "\n".join(section.plain for section in sections), sections
+    small, _ = render(20)
+    large, sections = render(40)
+    assert "Claude account" in large and "Codex account" not in large
+    assert "Thinking 10" in large and "120" in large
+    assert "codex-chat" not in large
+    assert large.count("claude-chat") > small.count("claude-chat")
+    assert nav.selected_id.startswith("claude-")
+    assert len(sections) - 1 + len(sections[-1].plain.splitlines()) <= 40
+    nav.home_provider = "antigravity"
+    empty, _ = render(20)
+    assert "No app threads" in empty
+    assert nav.selected_id is None
+    assert nav.list_scroll == 0
