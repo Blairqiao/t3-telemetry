@@ -2393,9 +2393,9 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ tokens  M models  G split  Esc home  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "Tab section  W/S move  E/Enter open  M other chats  $ cost  q quit"
-    assert _footer_line(NavigationState(chats_tab="external"), None, 100).plain == "Tab section  M T3 chats  $ cost  q quit"
-    assert _footer_line(NavigationState(chats_tab="external", home_focus="usage"), None, 100).plain == "Tab section  W/S move  E/Enter open  M T3 chats  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  Tab section  W/S move  E/Enter open  M other chats  $ cost  q quit"
+    assert _footer_line(NavigationState(chats_tab="external"), None, 100).plain == "1-4 provider  Tab section  M T3 chats  $ cost  q quit"
+    assert _footer_line(NavigationState(chats_tab="external", home_focus="usage"), None, 100).plain == "1-4 provider  Tab section  W/S move  E/Enter open  M T3 chats  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
@@ -2809,3 +2809,26 @@ def test_subagents_tab_returns_to_overview_when_last_child_disappears():
     assert screen.focus == "activity"
     nav.tab()
     assert screen.focus == "overview"
+
+
+def test_home_provider_keys_switch_tab():
+    from types import SimpleNamespace
+    nav = NavigationState()
+    roots = [SimpleNamespace(thread_id=p, default_provider=p) for p in ("claude", "codex", "antigravity")]
+    nav.reconcile_roots(roots)
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+    for key, provider in (("2", "claude"), ("3", "codex"), ("4", "antigravity"), ("1", "all")):
+        nav.list_scroll = 10
+        browser.handle_key(key)
+        assert nav.home_provider == provider
+        assert nav.selected_id == ("claude" if provider == "all" else provider)
+        assert nav.list_scroll == 0
+        nav.move(1)
+        assert nav.selected_id in nav.ids
+    nav.enter()
+    browser.handle_key("4")
+    assert nav.home_provider == "all"
+    nav.escape()
+    nav.period = "today"
+    browser.handle_key("4")
+    assert nav.home_provider == "all"

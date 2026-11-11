@@ -9,6 +9,15 @@ from t3_telemetry.context_history import ContextHistoryStore
 from t3_telemetry.usage import PERIODS
 
 
+HOME_PROVIDERS = ("all", "claude", "codex", "antigravity")
+HOME_PROVIDER_KEYS = dict(zip("1234", HOME_PROVIDERS))
+
+
+def home_roots(roots, provider):
+    return [r for r in roots if provider == "all" or provider in
+            (getattr(r, "driver", None), getattr(r, "default_provider", None))]
+
+
 @dataclass
 class ScreenState:
     node_id: str
@@ -64,6 +73,8 @@ class NavigationState:
     list_scroll: int = 0
     notice: str | None = None
     home_focus: str = "threads"  # "usage" or "threads" (the chats section)
+    home_provider: str = "all"
+    provider_ids: dict[str, list[str]] = field(default_factory=dict)
     chats_tab: str = "threads"  # M on Home: "threads" (T3 chats) or "external" (Other chats summary)
     selected_period: str = "today"
     period: str | None = None
@@ -93,7 +104,15 @@ class NavigationState:
     def current_screen(self) -> ScreenState | None:
         return self.stack[-1] if self.stack else None
 
+    def reconcile_roots(self, roots) -> None:
+        self.provider_ids = {p: [r.thread_id for r in home_roots(roots, p)] for p in HOME_PROVIDERS}
+        self.reconcile(self.provider_ids["all"])
+
     def reconcile(self, ids: list[str]) -> None:
+        available_ids = ids
+        if self.provider_ids:
+            visible_ids = set(self.provider_ids[self.home_provider])
+            ids = [i for i in ids if i in visible_ids]
         prior = self.selected_id
         old_index = self.ids.index(prior) if (prior and prior in self.ids) else 0
         self.ids = list(ids)
@@ -104,7 +123,7 @@ class NavigationState:
         else:
             self.selected_id = None
 
-        if self.stack and not self.stack[0].node_id.startswith("session:") and self.stack[0].node_id not in ids:
+        if self.stack and not self.stack[0].node_id.startswith("session:") and self.stack[0].node_id not in available_ids:
             disappeared = self.stack[0].title or self.stack[0].node_id[:8]
             self.notice = f"Thread '{disappeared}' is no longer available"
             self.stack.clear()
@@ -371,7 +390,13 @@ class TelemetryBrowser:
     def handle_key(self, key: str) -> bool:
         if self.navigation.notice:
             self.navigation.notice = None
-        if key in ("UP", "k", "w", "W"):
+        if key in HOME_PROVIDER_KEYS and not self.navigation.stack and not self.navigation.period:
+            nav = self.navigation
+            nav.home_provider = HOME_PROVIDER_KEYS[key]
+            nav.list_scroll = 0
+            nav.selected_id = None
+            nav.reconcile(nav.provider_ids.get("all", nav.ids))
+        elif key in ("UP", "k", "w", "W"):
             self.navigation.move(-1)
         elif key in ("DOWN", "j", "s", "S"):
             self.navigation.move(1)
