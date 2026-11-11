@@ -2786,3 +2786,25 @@ def test_session_three_tab_cycling_and_subagent_navigation():
     assert nav.current_screen.focus == "subagents"
     assert nav.current_screen.selected_child_id == "c2"
     assert nav.current_screen.child_scroll == 5
+
+
+def test_subagents_tab_returns_to_overview_when_last_child_disappears():
+    nav = NavigationState()
+    nav.reconcile(["root"])
+    nav.enter()
+    nav.sync_children(["child"])
+    nav.tab()
+    nav.tab()
+    screen = nav.current_screen
+    assert screen.focus == "subagents"
+    screen.child_scroll = 4
+    nav.sync_children([])
+    assert screen.focus == "overview"
+    assert screen.selected_child_id is None
+    assert screen.child_scroll == 0
+    nav.enter()
+    assert nav.detail_id == "root"
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "overview"
