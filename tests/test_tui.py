@@ -1165,8 +1165,8 @@ def test_recorded_command_gives_title_and_inspectable_details():
     ])
     entry, text = _detail_text(step)
     assert entry.title == "Run command · uv run pytest (+1 more) · #3"
-    assert "Run command  uv run pytest" in text
-    assert "Read file    src/app.py" in text
+    assert "[Run] uv run pytest" in text
+    assert "[Read] src/app.py" in text
     assert "Source " in text
 
 
@@ -1204,7 +1204,7 @@ def test_truncated_text_is_marked():
                      context_texts=[RecordedText(role="user", text="long prompt", truncated=True)])
     entry, text = _detail_text(step)
     assert entry.title.endswith("aaaaaaaaaa… · #1")
-    assert "(truncated)" in text and "─ Prompt" in text
+    assert "(truncated)" in text and "─ Execution Story" in text
 
 
 def test_prompt_section_collapsed_and_expanded_ten_lines():
@@ -1227,12 +1227,12 @@ def test_prompt_section_collapsed_and_expanded_ten_lines():
     lines_collapsed = build_activity_detail_lines(entry, node, prompt_expanded=False)
     text_collapsed = "\n".join(line.plain for line in lines_collapsed)
 
-    # Section order: header -> Tokens -> What it did -> Prompt -> Details
+    # Section order: header -> Resource & Reasoning -> Tokens -> Execution Story -> Details
+    rr_idx = text_collapsed.index("─ Resource & Reasoning")
     tokens_idx = text_collapsed.index("─ Tokens")
-    what_idx = text_collapsed.index("─ What it did")
-    prompt_idx = text_collapsed.index("─ Prompt")
+    story_idx = text_collapsed.index("─ Execution Story")
     details_idx = text_collapsed.index("─ Details")
-    assert 0 < tokens_idx < what_idx < prompt_idx < details_idx
+    assert 0 < rr_idx < tokens_idx < story_idx < details_idx
 
     assert "  line 1" in text_collapsed
     assert "  line 2" in text_collapsed
@@ -1248,7 +1248,7 @@ def test_prompt_section_collapsed_and_expanded_ten_lines():
     lines_expanded = build_activity_detail_lines(entry, node, prompt_expanded=True)
     text_expanded = "\n".join(line.plain for line in lines_expanded)
 
-    assert 0 < text_expanded.index("─ Tokens") < text_expanded.index("─ What it did") < text_expanded.index("─ Prompt") < text_expanded.index("─ Details")
+    assert 0 < text_expanded.index("─ Resource & Reasoning") < text_expanded.index("─ Tokens") < text_expanded.index("─ Execution Story") < text_expanded.index("─ Details")
     for i in range(1, 11):
         assert f"  line {i}" in text_expanded
     assert "more lines · P to expand" not in text_expanded
@@ -1261,7 +1261,7 @@ def test_prompt_section_no_section_without_prompt():
     step1 = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-1")
     _, text1 = _detail_text(step1)
     assert "─ Prompt" not in text1
-    assert "─ What it did" in text1 and "─ Details" in text1
+    assert "─ Execution Story" in text1 and "─ Details" in text1
 
     # 2. Empty context_texts
     step2 = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-2", context_texts=[])
@@ -1756,24 +1756,24 @@ def test_detail_view_claude_turn_with_mixed_timeline():
     step = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-1", timeline=items)
     entry, text = _detail_text(step)
 
-    assert "─ What it did" in text
+    assert "─ Execution Story" in text
     assert "2 commands · 1 edit · 1 tool · 1 search · 1 subagent · 1 thinking · 1 error · 1 compaction" in text
-    assert "10:00:00  run       uv run pytest" in text
+    assert "[Run] uv run pytest" in text
     assert "1.5s" in text
-    assert "10:00:02  edit      src/ui.py" in text
+    assert "[Edit] src/ui.py" in text
     assert "0.8s" in text
-    assert "10:00:03  search    find pattern" in text
+    assert "[Search] find pattern" in text
     assert "0.2s" in text
-    assert "10:00:04  tool      inspect" in text
+    assert "[Tool] inspect" in text
     assert "0.5s" in text
-    assert "10:00:05  subagent  reviewer" in text
+    assert "[Task] reviewer" in text
     assert "3.0s" in text
-    assert "10:00:08  think" in text
+    assert "[Think]" in text
     assert "2.0s" in text
-    assert "10:00:10  error     timeout" in text
+    assert "[Error] timeout" in text
     assert "0.1s" in text
-    assert "10:00:11  compact   context" in text
-    assert "10:00:12  run       git status (running)" in text
+    assert "[Compact] context" in text
+    assert "[Run] git status (running)" in text
 
 
 def test_detail_view_lists_every_item_without_a_view():
@@ -1817,7 +1817,7 @@ def test_action_window_scrolls_and_truncates_selected_rows_like_the_rest():
     view = ActionsView(selected=25, scroll=0, rows=8)
     lines = _actions_lines(step, width=60, view=view)
     assert view.scroll == 18 and view.range_label == "19–26 of 35"
-    row20 = next(line for line in lines if "10:20:00" in line.plain)
+    row20 = next(line for line in lines if "pytest tests/test_module" in line.plain)
     assert row20.plain.rstrip().endswith("1.0s") and "…" in row20.plain
     # A clear gutter separates the cut-off text from the duration column.
     assert row20.plain.index("…") <= 60 - len("1.0s") - 4 - 1
@@ -1907,15 +1907,14 @@ def test_detail_view_antigravity_step_with_thinking_and_two_tools():
 
     assert len(lines) == 4
     assert lines[0].plain == "1 Run command · 1 Read file"
-    # Action rows are two aligned columns: kind, then target.
-    assert lines[1].plain == "Think        1,500 thinking tokens"
-    assert lines[2].plain == "Run command  cargo test"
-    assert lines[3].plain == "Read file    src/main.rs"
+    assert lines[1].plain == "[Think] 1,500 thinking tokens"
+    assert lines[2].plain == "[Run] cargo test"
+    assert lines[3].plain == "[Read] src/main.rs"
 
     assert "1 Run command · 1 Read file" in text
-    assert "Think        1,500 thinking tokens" in text
-    assert "Run command  cargo test" in text
-    assert "Read file    src/main.rs" in text
+    assert "[Think] 1,500 thinking tokens" in text
+    assert "[Run] cargo test" in text
+    assert "[Read] src/main.rs" in text
 
 
 def test_detail_view_timeline_row_formatting_and_gotchas():
@@ -2557,12 +2556,16 @@ def test_detail_token_rows_and_step_pricing():
         assert value in text
     cost = step_usd(step.model, step)
     assert abs(sum(round(getattr(cost, kind), 2) for kind in ("cache_read", "cache_write", "input", "output")) - cost.total) <= 0.02
-    for kind in ("cache_read", "cache_write", "input", "output"):
+    for kind in ("cache_read", "cache_write", "input"):
         assert f"${getattr(cost, kind):.2f}" in text
+    resp_usd = cost.output * (step.response_tokens / step.output_tokens)
+    think_usd = cost.output - resp_usd
+    assert f"${resp_usd:.2f}" in text
+    assert f"${think_usd:.2f}" in text
     step.cache_creation_tokens = 0
     step.thinking_tokens = 0
     _, text = _detail_text(step)
-    assert "Cache write" not in text and "Response" not in text and "Thinking" not in text
+    assert "Cache write" not in text and "Thinking" not in text and "Response" in text
 
 
 def test_other_chats_summary_navigation():

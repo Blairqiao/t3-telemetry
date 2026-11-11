@@ -1019,6 +1019,16 @@ def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry,
     total_lines = prefix[-1]
     screen.action_positions = [prefix[offset] for offset in actions.item_line_offsets]
 
+    if screen.action_positions:
+        last_pos = screen.action_positions[-1]
+        target_scroll = max(0, int(math.ceil(last_pos - view_height / 2)))
+        needed_total = target_scroll + view_height
+        extra_lines = max(0, needed_total - total_lines)
+    else:
+        extra_lines = 0
+
+    total_lines += extra_lines
+
     screen.max_detail_scroll = max(0, total_lines - view_height)
     screen.detail_scroll = max(0, min(screen.detail_scroll, screen.max_detail_scroll))
 
@@ -1037,6 +1047,9 @@ def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry,
         detail_lines = build_activity_detail_lines(
             entry, node, width=inner_width, prompt_expanded=screen.detail_prompt_expanded, actions_view=actions
         )
+
+    if extra_lines > 0:
+        detail_lines.extend([Text("")] * extra_lines)
 
     screen.detail_item_scroll = 0
     detail_group = Group(*detail_lines)
