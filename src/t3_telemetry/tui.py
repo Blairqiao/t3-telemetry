@@ -162,6 +162,11 @@ class NavigationState:
         if screen is None:
             return
         screen.child_ids = list(ids)
+        if not screen.child_ids:
+            screen.selected_child_id = None
+            screen.child_scroll = 0
+            if screen.focus == "subagents":
+                screen.focus = "overview"
         if screen.child_ids and screen.selected_child_id not in screen.child_ids:
             screen.selected_child_id = screen.child_ids[0]
 
