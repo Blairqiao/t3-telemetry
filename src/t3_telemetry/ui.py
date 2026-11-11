@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from math import floor
 import textwrap
@@ -1537,12 +1537,21 @@ def _tool_detail_page(detail: ToolCallDetail | None, text: str, width: int) -> l
 
 @dataclass
 class ActionsView:
-    """Selection state for the scrollable 'What it did' list.
+    """Selection state for the 'What it did' execution timeline.
 
-    Inputs: ``selected`` item index, ``scroll`` (first visible item), ``rows``
-    (line budget for items), ``focused``. After rendering, ``selected`` and
-    ``scroll`` are clamped, ``count`` is the item total, and ``selected_line``
-    / ``selected_height`` locate the selected item within the returned lines.
+    Contract for Task 1 and Task 2:
+    Inputs:
+      - ``selected``: index of the currently selected action item.
+      - ``scroll``: first visible item index for windowed views (defaults to 0).
+      - ``rows``: item budget (if >= count, all items are displayed without windowing).
+      - ``focused``: whether the selection highlight should be rendered with SELECTED_ROW_STYLE.
+    Outputs populated during rendering:
+      - ``count``: total number of action items in this turn.
+      - ``selected``: clamped selection index.
+      - ``selected_line``: line offset of the selected action within the rendered lines.
+      - ``selected_height``: number of rendered lines occupied by the selected action.
+      - ``range_label``: range text (e.g. "1–8 of 35") or "" when all items are shown.
+      - ``item_line_offsets``: line offsets in rendered lines where each action item begins.
     """
 
     selected: int = 0
@@ -1553,6 +1562,7 @@ class ActionsView:
     selected_line: int | None = None
     selected_height: int = 0
     range_label: str = ""
+    item_line_offsets: list[int] = field(default_factory=list)
 
 
 def _action_items(step: ModelStep, width: int) -> tuple[str | None, list[tuple[Text, Any]]]:
@@ -1626,6 +1636,7 @@ def _actions_lines(step: ModelStep, width: int = 80, view: ActionsView | None = 
         if view is not None:
             view.count = 0
             view.selected_line = None
+            view.item_line_offsets = []
         return [Text("No actions recorded for this turn.", style="dim")]
 
     summary = neutralize(summary, single_line=True) if summary else ""
@@ -1652,6 +1663,7 @@ def _actions_lines(step: ModelStep, width: int = 80, view: ActionsView | None = 
         view.range_label = f"{start + 1} of {count}"
     else:
         view.range_label = f"{start + 1}–{start + len(shown)} of {count}"
+    item_offsets: list[int] = []
     for offset, (collapsed, _) in enumerate(shown):
         is_sel = start + offset == sel
         highlighted = is_sel and view.focused
@@ -1659,10 +1671,12 @@ def _actions_lines(step: ModelStep, width: int = 80, view: ActionsView | None = 
         row.append_text(collapsed)
         if highlighted:
             row.stylize(SELECTED_ROW_STYLE)
+        item_offsets.append(len(lines))
         if is_sel:
             view.selected_line = len(lines)
             view.selected_height = 1
         lines.append(row)
+    view.item_line_offsets = item_offsets
     return lines
 
 
@@ -1724,6 +1738,9 @@ def build_activity_detail_lines(
             )
             if actions_view.selected_line is not None:
                 actions_view.selected_line += actions_start
+            actions_view.item_line_offsets = [
+                offset + actions_start for offset in actions_view.item_line_offsets
+            ]
         user_rec = next((r for r in step.context_texts if r.role == "user"), None) if step.context_texts else None
         if user_rec is not None and user_rec.text:
             prompt_lines = neutralize(user_rec.text).splitlines()

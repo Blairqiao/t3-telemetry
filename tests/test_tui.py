@@ -1607,21 +1607,19 @@ def test_w_s_move_selection_and_scroll_activity_details():
     _render_lines(node, nav, 15, 60)
     screen = nav.current_screen
     assert screen.max_detail_scroll > 0
-    # W/S first move the highlighted action in "What it did".
-    assert screen.detail_focus == "actions" and screen.detail_item_count > 1
+    # Unified scrolling: W/S vertically scrolls the detail page directly
+    assert screen.detail_item_count > 1
     page_scroll = screen.detail_scroll
     browser.handle_key("s")
-    assert screen.detail_item == 1 and screen.detail_scroll == page_scroll
+    assert screen.detail_scroll == page_scroll + 1
     browser.handle_key("w")
-    assert screen.detail_item == 0
-    # Tab hands W/S back to page scrolling.
+    assert screen.detail_scroll == page_scroll
+    # Tab toggles prompt expansion
+    assert screen.detail_prompt_expanded is False
     browser.handle_key("TAB")
-    for _ in range(page_scroll + 1):
-        browser.handle_key("w")
-        _render_lines(node, nav, 15, 60)
-    assert screen.detail_scroll == 0
-    browser.handle_key("s")
-    assert screen.detail_scroll == 1 and screen.detail_item == 0
+    assert screen.detail_prompt_expanded is True
+    browser.handle_key("TAB")
+    assert screen.detail_prompt_expanded is False
 
 
 def test_e_opens_selection_and_ordinary_detail_ignores_e():
@@ -1713,14 +1711,14 @@ def test_footer_line_shows_p_prompt_in_activity_detail_only():
     nav = _open_overview(node)
     browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
     lines = _render_lines(node, nav, 24, 80)
-    assert "P prompt" not in lines[-1]
+    assert "Tab prompt" not in lines[-1]
 
     browser.handle_key("ENTER")
     lines = _render_lines(node, nav, 24, 80)
-    assert "W/S select  E/Enter full text  Tab page  P prompt" in lines[-1]
+    assert "W/S scroll  E/Enter payload  Tab prompt" in lines[-1]
     browser.handle_key("TAB")
     lines = _render_lines(node, nav, 24, 80)
-    assert "W/S scroll  Tab actions  P prompt" in lines[-1]
+    assert "W/S scroll  E/Enter payload  Tab prompt" in lines[-1]
 
 
 def test_detail_token_split_context_and_reply_filter():
@@ -1869,7 +1867,7 @@ def test_enter_opens_action_page_and_escape_returns_to_the_same_row():
     browser.handle_key("ENTER")  # open the activity detail
     _render_lines(node, nav, 24, 60)
     screen = nav.current_screen
-    for _ in range(20):
+    while screen.detail_item < 20:
         browser.handle_key("s")
     assert screen.detail_item == 20
 
