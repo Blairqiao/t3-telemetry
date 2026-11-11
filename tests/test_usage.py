@@ -423,3 +423,19 @@ def test_session_node_tree_for_a_chat_outside_t3(tmp_path):
     assert build_session_node('session:claude:missing', store) is None
     assert build_session_node('root', store) is None
     store.close()
+
+
+def test_filter_period_stats():
+    from t3_telemetry.usage import UsageStats, filter_period_stats
+    stats = UsageStats()
+    stats.add("claude-sonnet-4", NOW, 100, 20, 5, 40, False, family="Claude", thinking=15)
+    stats.add("gpt-5", NOW, 300, 0, 0, 60, False, family="Codex", thinking=30)
+    filtered = filter_period_stats(stats, "claude")
+    assert filtered.tokens.total == 165
+    assert filtered.cost.total == stats.provider_cost["Claude"].total
+    assert filtered.thinking_tokens == 15
+    assert filtered.steps == 1
+    assert filter_period_stats(stats, "antigravity").tokens.total == 0
+    assert filter_period_stats(stats, "all").tokens.total == stats.tokens.total
+    filtered.tokens.input_tokens = 0
+    assert stats.provider_tokens["Claude"].input_tokens == 100
