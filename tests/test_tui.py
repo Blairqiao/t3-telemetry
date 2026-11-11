@@ -285,7 +285,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
 
     # 2. Tab to switch focus to subagents
     nav.tab()
-    assert screen1.focus == "overview"
+    assert screen1.focus == "subagents"
     nav.move(1)
     assert screen1.selected_child_id == "child-2"
 
@@ -302,7 +302,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
 
     # 4. Tab and enter gc-1 -> depth 3
     nav.tab()
-    assert screen2.focus == "overview"
+    assert screen2.focus == "subagents"
     nav.enter()
     assert nav.detail_id == "gc-1"
     assert len(nav.stack) == 3
@@ -314,7 +314,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     assert nav.detail_id == "child-2"
     assert len(nav.stack) == 2
     restored2 = nav.current_screen
-    assert restored2.focus == "overview"
+    assert restored2.focus == "subagents"
     assert restored2.selected_child_id == "gc-1"
     assert restored2.activity_offset == 5
 
@@ -323,7 +323,7 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     assert nav.detail_id == "root-1"
     assert len(nav.stack) == 1
     restored1 = nav.current_screen
-    assert restored1.focus == "overview"
+    assert restored1.focus == "subagents"
     assert restored1.selected_child_id == "child-2"
     assert restored1.activity_offset == 3
 
@@ -341,13 +341,13 @@ def test_disappearance_reconciliation_to_nearest_available_ancestor():
     nav.current_screen.title = "Root Thread"
     nav.current_screen.child_ids = ["child-1"]
     nav.current_screen.selected_child_id = "child-1"
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
 
     nav.enter()
     nav.current_screen.title = "Child 1"
     nav.current_screen.child_ids = ["gc-1"]
     nav.current_screen.selected_child_id = "gc-1"
-    nav.current_screen.focus = "overview"
+    nav.current_screen.focus = "subagents"
 
     nav.enter()
     nav.current_screen.title = "Grandchild 1"
@@ -903,7 +903,7 @@ def test_child_selection_is_visible_after_every_key_across_all_children(height, 
     browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
     _render_lines(node, nav, height, width)
     browser.handle_key("TAB")
-    assert nav.current_screen.focus == "overview"
+    assert nav.current_screen.focus == "subagents"
 
     visible_rows_seen = set()
     for expected in range(1, 6):
@@ -970,6 +970,7 @@ def test_activity_detail_opens_selected_entry_scrolls_and_escape_restores_overvi
     _render_lines(node, nav, 24, 60)
     browser.handle_key("TAB")
     browser.handle_key("DOWN")
+    browser.handle_key("TAB")
     browser.handle_key("TAB")  # back to activity
     for _ in range(7):
         browser.handle_key("UP")  # select step 5
@@ -1115,6 +1116,7 @@ def test_focus_stays_on_overview_when_subagents_disappear():
     node = _activity_node()
     nav = _open_overview(node)
     nav.sync_activities([e.entry_id for e in build_activity_entries(node, 50)])
+    nav.tab()
     nav.tab()
     assert nav.current_screen.focus == "overview"
 
@@ -1462,6 +1464,8 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
         os.write(master, b"\x1b[Z")
         key = adapter.read_key(0.2)
         assert key == "SHIFT_TAB"
+        browser.handle_key(key)
+        assert nav.current_screen.focus == "subagents"
         browser.handle_key(key)
         assert nav.current_screen.focus == "overview"
         browser.handle_key(key)
@@ -2514,6 +2518,10 @@ def test_session_tabs_without_children_and_activity_escape():
     nav.tab()
     assert screen.focus == "overview"
     nav.sync_children(["child"])
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "subagents"
     nav.enter()
     assert nav.detail_id == "child"
 
@@ -2630,7 +2638,7 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
     args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "--t3-dir", str(tmp_path), "--interval", "0.01"])
     capture = CaptureLive()
     # M shows the Other summary; then Usage › Today › the chat › its subagent.
-    adapter = ScriptedAdapter([None, "m", "TAB", "ENTER", "ENTER", "ENTER", "q"])
+    adapter = ScriptedAdapter([None, "m", "TAB", "ENTER", "ENTER", "TAB", "TAB", "ENTER", "q"])
     run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture)
 
     def render(frame):
@@ -2644,3 +2652,113 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
     assert opened, "the outside chat's Overview screen opened from the period screen"
     assert "Explore code" in opened[0]
     assert any("Today › Terminal refactor › Explore code" in f for f in frames)
+
+
+def test_session_three_tab_cycling_and_subagent_navigation():
+    nav = NavigationState()
+    nav.reconcile(["root"])
+    nav.enter()
+    screen = nav.current_screen
+    assert screen is not None
+    assert screen.focus == "overview"
+    assert screen.child_ids == []
+
+    # 1. Two-tab cycling without subagents: overview <-> activity
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "overview"
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "overview"
+
+    # 2. Three-tab cycling with subagents: overview -> activity -> subagents -> overview
+    nav.sync_children(["c1", "c2", "c3"])
+    assert screen.child_ids == ["c1", "c2", "c3"]
+    assert screen.selected_child_id == "c1"
+    assert screen.focus == "overview"
+
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "subagents"
+    assert screen.selected_child_id == "c1"
+    nav.tab()
+    assert screen.focus == "overview"
+    nav.tab()
+    assert screen.focus == "activity"
+    nav.tab()
+    assert screen.focus == "subagents"
+
+    # 3. Move cursor on subagents tab
+    nav.move(-1)  # clamped at top
+    assert screen.selected_child_id == "c1"
+    nav.move(1)
+    assert screen.selected_child_id == "c2"
+    nav.move(1)
+    assert screen.selected_child_id == "c3"
+    nav.move(1)  # clamped at bottom
+    assert screen.selected_child_id == "c3"
+    nav.move(-1)
+    assert screen.selected_child_id == "c2"
+
+    screen.child_scroll = 5
+
+    # 4. Enter on subagents drills down into selected child
+    nav.enter()
+    assert len(nav.stack) == 2
+    assert nav.detail_id == "c2"
+    child_screen = nav.current_screen
+    assert child_screen.node_id == "c2"
+    assert child_screen.focus == "overview"
+
+    # 5. Escape from child overview restores parent subagents focus and preserves child_scroll
+    nav.escape()
+    assert len(nav.stack) == 1
+    assert nav.detail_id == "root"
+    restored_parent = nav.current_screen
+    assert restored_parent.focus == "subagents"
+    assert restored_parent.selected_child_id == "c2"
+    assert restored_parent.child_scroll == 5
+
+    # 6. Escape from child activity also restores parent subagents focus without corrupting child_scroll
+    nav.enter()
+    assert len(nav.stack) == 2
+    child_screen = nav.current_screen
+    nav.tab()
+    assert child_screen.focus == "activity"
+    nav.escape()
+    assert len(nav.stack) == 1
+    assert nav.detail_id == "root"
+    restored_parent = nav.current_screen
+    assert restored_parent.focus == "subagents"
+    assert restored_parent.selected_child_id == "c2"
+    assert restored_parent.child_scroll == 5
+
+    # 7. Multi-level subagent drill-down and restoration
+    nav.enter()
+    child_screen = nav.current_screen
+    child_screen.child_ids = ["gc1"]
+    child_screen.selected_child_id = "gc1"
+    child_screen.focus = "subagents"
+    child_screen.child_scroll = 2
+    nav.enter()
+    assert len(nav.stack) == 3
+    assert nav.detail_id == "gc1"
+
+    # Escape back to child
+    nav.escape()
+    assert len(nav.stack) == 2
+    assert nav.detail_id == "c2"
+    assert nav.current_screen.focus == "subagents"
+    assert nav.current_screen.selected_child_id == "gc1"
+    assert nav.current_screen.child_scroll == 2
+
+    # Escape back to root
+    nav.escape()
+    assert len(nav.stack) == 1
+    assert nav.detail_id == "root"
+    assert nav.current_screen.focus == "subagents"
+    assert nav.current_screen.selected_child_id == "c2"
+    assert nav.current_screen.child_scroll == 5
