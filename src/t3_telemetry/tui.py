@@ -191,7 +191,7 @@ class NavigationState:
                     ids = screen.activity_ids
                     curr_idx = ids.index(screen.selected_activity_id) if screen.selected_activity_id in ids else len(ids) - 1
                     screen.selected_activity_id = ids[max(0, min(len(ids) - 1, curr_idx + delta))]
-            elif screen.focus == "overview":
+            elif screen.focus == "subagents":
                 if screen.child_ids:
                     curr_idx = (
                         screen.child_ids.index(screen.selected_child_id)
@@ -220,12 +220,20 @@ class NavigationState:
                 if screen.detail_item_count > 0 and not screen.action_open:
                     screen.detail_focus = "page" if screen.detail_focus == "actions" else "actions"
                 return
-            if screen.focus == "activity":
-                screen.focus = "overview"
-                if screen.child_ids and screen.selected_child_id not in screen.child_ids:
-                    screen.selected_child_id = screen.child_ids[0]
+            if screen.child_ids:
+                if screen.focus == "overview":
+                    screen.focus = "activity"
+                elif screen.focus == "activity":
+                    screen.focus = "subagents"
+                    if screen.child_ids and screen.selected_child_id not in screen.child_ids:
+                        screen.selected_child_id = screen.child_ids[0]
+                else:
+                    screen.focus = "overview"
             else:
-                screen.focus = "activity"
+                if screen.focus == "activity":
+                    screen.focus = "overview"
+                else:
+                    screen.focus = "activity"
 
         elif not self.period:
             self.home_focus = "threads" if self.home_focus == "usage" else "usage"
@@ -254,7 +262,7 @@ class NavigationState:
                     screen.action_open = True
                     screen.action_scroll = 0
                 return
-            if screen.focus == "overview":
+            if screen.focus == "subagents":
                 target = screen.selected_child_id
                 if target and target in screen.child_ids:
                     self.stack.append(ScreenState(node_id=target))
@@ -274,6 +282,8 @@ class NavigationState:
                 screen.reset_detail()
             else:
                 self.stack.pop()
+                if self.stack and not self.stack[-1].detail_activity_id:
+                    self.stack[-1].focus = "subagents"
         elif self.period:
             self.period = None
 
