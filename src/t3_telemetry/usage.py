@@ -14,7 +14,7 @@ from datetime import datetime, time, timedelta, timezone
 
 from .models import ModelStep, ThreadTelemetryNode
 from .prices import CostBreakdown, model_key, step_cost
-from .providers import family_label, provider_key
+from .providers import FAMILY_LABELS, family_label, provider_key
 from .store import TelemetryStore, attribute_session, utc_iso
 
 PERIODS = ("today", "week", "month")
@@ -22,6 +22,7 @@ PERIOD_LABELS = {"today": "Today", "week": "This week", "month": "This month"}
 PROVIDER_ORDER = ("Claude", "Codex", "Antigravity", "Other")
 LARGE_CONTEXT_TOKENS = 200_000
 SCOPE_ORDER: tuple[str, ...] = ("Main", "Subagents")
+RECENT_DAYS = 14
 
 
 @dataclass(slots=True)
@@ -212,6 +213,11 @@ class ThreadUsage:
     providers: list[str]
     tokens: TokenBreakdown
     cost: CostBreakdown = field(default_factory=CostBreakdown)
+    thinking_tokens: int = 0              # already included in tokens.output_tokens
+    steps: int = 0
+    first_ts: datetime | None = None      # UTC-aware; all_time rows only
+    last_ts: datetime | None = None       # UTC-aware; all_time rows only
+    recent_days: list[int] = field(default_factory=list)  # all_time rows only: RECENT_DAYS token totals, oldest first, last = today (local)
 
     def value(self, measure: str) -> float:
         return self.cost.total if measure == "usd" else self.tokens.total
@@ -243,6 +249,27 @@ class PeriodUsage:
         if split == "scope":
             return self.scope_cost_buckets if measure == "usd" else self.scope_buckets
         return self.cost_buckets if measure == "usd" else self.buckets
+
+
+def period_spark(period: PeriodUsage, measure: str, now: datetime, provider: str = "all") -> list[float | None]:
+    """One value per window bucket; None for buckets starting after `now`."""
+    buckets = period.cost_buckets if measure == "usd" else period.buckets
+    starts = period.window.bucket_starts
+    result: list[float | None] = []
+    target_family = FAMILY_LABELS.get(provider, provider) if provider != "all" else None
+    for i, start in enumerate(starts):
+        if start > now:
+            result.append(None)
+            continue
+        if i < len(buckets):
+            b = buckets[i]
+            if target_family is not None:
+                result.append(b.get(target_family, 0.0 if measure == "usd" else 0))
+            else:
+                result.append(sum(b.values()) if b else (0.0 if measure == "usd" else 0))
+        else:
+            result.append(0.0 if measure == "usd" else 0)
+    return result
 
 
 ORIGIN_LABELS = {"cli": "CLI", "sdk": "SDK"}
@@ -324,6 +351,21 @@ class UsageReport:
     def lifetime(self, thread_id: str, measure: str = "tokens") -> float | None:
         row = self.all_time.get(thread_id)
         return row.value(measure) if row is not None else None
+
+    def hour_value(self, now: datetime, measure: str = "tokens", provider: str = "all") -> float:
+        today = self.periods.get("today")
+        if today is None:
+            return 0.0
+        if not (today.window.start <= now < today.window.end):
+            return 0.0
+        i = bisect_right(today.window.bucket_starts, now) - 1
+        if i < 0:
+            return 0.0
+        spark = period_spark(today, measure, now, provider=provider)
+        if i >= len(spark):
+            return 0.0
+        val = spark[i]
+        return float(val) if val is not None else 0.0
 
 
 def _new_period(w: PeriodWindow) -> PeriodUsage:
@@ -413,6 +455,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     start = min(w.start.astimezone(timezone.utc) for w in windows.values())
     end = max(w.end.astimezone(timezone.utc) for w in windows.values())
     period_steps = store.all_steps() if hasattr(store, "all_steps") else store.steps_between(utc_iso(start), utc_iso(end))
+    today_local = now.astimezone(now.tzinfo).date()
     for step in period_steps:
         t = datetime.fromisoformat(step["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
         family = provider_family(step["provider"])
@@ -428,9 +471,21 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         counts = tuple(step[name] for name in ("input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"))
         model = step["model"] or sessions[step["session_key"]].model if step["session_key"] in sessions else step["model"]
         cost = step_cost(model, t, *counts)
-        life, life_families = all_time.setdefault(row_id, (ThreadUsage(row_id, title, status, [], TokenBreakdown()), set()))
+        thinking = step["thinking_tokens"] if "thinking_tokens" in step.keys() else 0
+        if row_id not in all_time:
+            all_time[row_id] = (ThreadUsage(row_id, title, status, [], TokenBreakdown(), recent_days=[0] * RECENT_DAYS), set())
+        life, life_families = all_time[row_id]
         life.tokens.add_counts(*counts)
         life.cost.add(cost)
+        life.thinking_tokens += thinking
+        life.steps += 1
+        if life.first_ts is None or t < life.first_ts:
+            life.first_ts = t
+        if life.last_ts is None or t > life.last_ts:
+            life.last_ts = t
+        offset = (today_local - t.astimezone(now.tzinfo).date()).days
+        if 0 <= offset < RECENT_DAYS:
+            life.recent_days[RECENT_DAYS - 1 - offset] += sum(counts)
         if sum(counts):
             life_families.add(family)
         if row_id in external_ids:
@@ -442,12 +497,14 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             if not w.start.astimezone(timezone.utc) <= t < w.end.astimezone(timezone.utc):
                 continue
             usage.stats.add(model, t, *counts, subagent=is_subagent, family=family,
-                            thinking=step["thinking_tokens"] if "thinking_tokens" in step.keys() else 0)
+                            thinking=thinking)
             _add_to_period(usage, bisect_right(utc_starts[key], t) - 1, family,
                            "Subagents" if is_subagent else "Main", counts, cost)
             row, families = rows[key].setdefault(row_id, (ThreadUsage(row_id, title, status, [], TokenBreakdown()), set()))
             row.tokens.add_counts(*counts)
             row.cost.add(cost)
+            row.thinking_tokens += thinking
+            row.steps += 1
             if sum(counts):
                 families.add(family)
     for key, usage in periods.items():
