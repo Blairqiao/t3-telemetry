@@ -2574,3 +2574,153 @@ def test_home_chats_filtered_by_provider_and_dynamic_height():
     assert "No app threads" in empty
     assert nav.selected_id is None
     assert nav.list_scroll == 0
+
+
+def test_home_header_parts_and_dropping():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _home_header
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.usage import UsageStats, period_window
+
+    now = datetime(2026, 11, 4, 15, 30, tzinfo=timezone.utc)
+    roots = [
+        SimpleNamespace(thread_id="c1", default_provider="claude", status="running"),
+        SimpleNamespace(thread_id="c2", default_provider="claude", status="running"),
+        SimpleNamespace(thread_id="c3", default_provider="claude", status="idle"),
+        SimpleNamespace(thread_id="x1", default_provider="codex", status="running"),
+    ]
+    stats = UsageStats()
+    stats.add("claude-sonnet-4", now, 100, 0, 0, 20, False, family="Claude")
+    usage = SimpleNamespace(
+        periods={"today": SimpleNamespace(stats=stats, window=period_window("today", now))},
+        hour_value=lambda now, measure, provider: 50,
+    )
+    nav = NavigationState(home_provider="claude")
+
+    # At width 120: contains today, this hour, and 2 running
+    hdr_120 = _home_header(roots, usage, nav, None, now, 120, syncing=False)
+    assert hdr_120.cell_len == 120
+    assert "t3-top" in hdr_120.plain
+    assert "today" in hdr_120.plain
+    assert "this hour" in hdr_120.plain
+    assert "2 running" in hdr_120.plain
+    assert f"{now:%a} {now.day} {now:%b}" in hdr_120.plain
+
+    # At width 40: drops parts without exceeding the width
+    hdr_40 = _home_header(roots, usage, nav, None, now, 40, syncing=False)
+    assert hdr_40.cell_len == 40
+    assert "today" in hdr_40.plain
+    assert "this hour" not in hdr_40.plain
+    assert "running" not in hdr_40.plain
+    assert f"{now:%a} {now.day} {now:%b}" in hdr_40.plain
+
+    # Idle when no running roots
+    idle_roots = [SimpleNamespace(thread_id="c3", default_provider="claude", status="idle")]
+    hdr_idle = _home_header(idle_roots, usage, nav, None, now, 120, syncing=False)
+    assert "idle" in hdr_idle.plain
+    assert "running" not in hdr_idle.plain
+
+    # Syncing flag adds syncing…
+    hdr_sync = _home_header(roots, usage, nav, None, now, 120, syncing=True)
+    assert "syncing…" in hdr_sync.plain
+
+    # When usage is None, today shows …
+    hdr_no_usage = _home_header(roots, None, nav, None, now, 120, syncing=False)
+    assert "today …" in hdr_no_usage.plain
+
+
+def test_provider_tabs_title():
+    from t3_telemetry.cli import _provider_tabs_title
+    from t3_telemetry.tui import NavigationState
+
+    nav_all = NavigationState(home_provider="all")
+    title_all = _provider_tabs_title(nav_all)
+    assert title_all.plain == " 1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity "
+
+    nav_claude = NavigationState(home_provider="claude")
+    title_claude = _provider_tabs_title(nav_claude)
+    assert title_claude.plain == " 1 All │ 2 ● Claude │ 3 Codex │ 4 Antigravity "
+
+    nav_codex = NavigationState(home_provider="codex")
+    title_codex = _provider_tabs_title(nav_codex)
+    assert title_codex.plain == " 1 All │ 2 Claude │ 3 ● Codex │ 4 Antigravity "
+
+    nav_agy = NavigationState(home_provider="antigravity")
+    title_agy = _provider_tabs_title(nav_agy)
+    assert title_agy.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 ● Antigravity "
+
+
+def test_browser_frame_home_header_and_provider_tabs():
+    import io
+    from datetime import datetime, timezone, timedelta
+    from types import SimpleNamespace
+    from rich.console import Console
+    from t3_telemetry.cli import _browser_frame
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.models import ThreadTelemetryNode
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.usage import UsageStats, period_window
+
+    now = datetime(2026, 11, 4, tzinfo=timezone.utc)
+    limits = [LimitRow("c", "claude", "Claude account", used=0.45, resets_at=now + timedelta(hours=1), observed_at=now)]
+    roots = [SimpleNamespace(thread_id="c-1", title="chat 1", default_provider="claude", model="claude-sonnet-4", status="running")]
+    stats = UsageStats()
+    stats.add("claude-sonnet-4", now, 100, 0, 0, 20, False, family="Claude")
+    usage = SimpleNamespace(
+        periods={key: SimpleNamespace(stats=stats, window=period_window(key, now))
+                 for key in ("today", "week", "month")},
+        all_time={},
+        external=[],
+        hour_value=lambda now, measure, provider: 10,
+    )
+    nav = NavigationState(home_provider="all")
+
+    # Render Home frame
+    buf = io.StringIO()
+    console = Console(file=buf, width=120, height=30, color_system=None)
+    frame = _browser_frame(roots, None, nav, height=30, width=120, usage=usage, now=now, limits=limits)
+    console.print(frame)
+    output = buf.getvalue()
+    lines = output.splitlines()
+
+    # The header has no `Claude account` limit text and no `%` limit values
+    assert "Claude account" not in lines[0]
+    assert "%" not in lines[0]
+    assert "t3-top" in lines[0]
+
+    # The provider tabs are in the top border line
+    border_line = lines[1]
+    assert "1 ● All" in border_line
+    assert "2 Claude" in border_line
+    assert "3 Codex" in border_line
+    assert "4 Antigravity" in border_line
+
+    # Period frames still have limits_strip headers
+    nav_period = NavigationState(period="today")
+    buf_p = io.StringIO()
+    Console(file=buf_p, width=120, height=30, color_system=None).print(
+        _browser_frame(roots, None, nav_period, height=30, width=120, usage=None, now=now, limits=limits)
+    )
+    p_lines = buf_p.getvalue().splitlines()
+    assert "Claude account" in p_lines[0]
+    assert "45%" in p_lines[0]
+
+    # Session/detail frames still have limits_strip headers
+    node = ThreadTelemetryNode(
+        thread_id="c-1",
+        title="chat 1",
+        driver="claude",
+        provider_instance_id="claude",
+        model="claude-sonnet-4",
+    )
+    nav_session = NavigationState()
+    nav_session.detail_id = "c-1"
+    buf_s = io.StringIO()
+    Console(file=buf_s, width=120, height=30, color_system=None).print(
+        _browser_frame([node], node, nav_session, height=30, width=120, usage=usage, now=now, limits=limits)
+    )
+    s_lines = buf_s.getvalue().splitlines()
+    assert "Claude account" in s_lines[0]
+    assert "45%" in s_lines[0]
+
