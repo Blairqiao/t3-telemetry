@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from t3_telemetry.context_history import ContextHistoryStore
+from t3_telemetry.providers import provider_key
 from t3_telemetry.usage import PERIODS
 
 
@@ -13,9 +15,63 @@ HOME_PROVIDERS = ("all", "claude", "codex", "antigravity")
 HOME_PROVIDER_KEYS = dict(zip("1234", HOME_PROVIDERS))
 
 
-def home_roots(roots, provider):
-    return [r for r in roots if provider == "all" or provider in
-            (getattr(r, "driver", None), getattr(r, "default_provider", None))]
+@dataclass(slots=True)
+class HomeChat:
+    thread_id: str            # T3 thread id, or "session:<key>" for chats outside T3
+    title: str
+    model: str | None
+    provider: str | None      # canonical key: "claude" | "codex" | "antigravity" | None
+    origin: str               # "T3" | "CLI" | "SDK" | "unknown"
+    last_active: str | None   # ISO timestamp, used for sorting
+    created_at: str | None = None   # for the inspector
+    reasoning: str | None = None    # T3 thinking_level, for the inspector
+
+
+def home_chats(roots, external=()) -> list[HomeChat]:
+    chats: list[HomeChat] = []
+    for r in roots:
+        title = getattr(r, "title", None) or r.thread_id
+        drv = getattr(r, "driver", None) or getattr(r, "default_provider", None)
+        inst = getattr(r, "provider_instance_id", None)
+        provider = provider_key(drv, inst)
+        last_active = getattr(r, "updated_at", None) or getattr(r, "created_at", None)
+        chats.append(
+            HomeChat(
+                thread_id=r.thread_id,
+                title=title,
+                model=getattr(r, "model", None),
+                provider=provider,
+                origin="T3",
+                last_active=last_active,
+                created_at=getattr(r, "created_at", None),
+                reasoning=getattr(r, "thinking_level", None),
+            )
+        )
+    for c in external:
+        provider = c.provider.lower() if getattr(c, "provider", None) and c.provider != "Other" else None
+        chats.append(
+            HomeChat(
+                thread_id=c.thread_id,
+                title=c.title,
+                model=c.model,
+                provider=provider,
+                origin=c.origin,
+                last_active=c.last_active,
+            )
+        )
+
+    def _ts(value: str | None) -> datetime:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except (AttributeError, ValueError):
+            return datetime.min.replace(tzinfo=timezone.utc)
+
+    chats.sort(key=lambda c: _ts(c.last_active), reverse=True)
+    return chats
+
+
+def home_roots(chats: list[HomeChat], provider: str) -> list[HomeChat]:
+    return [c for c in chats if provider == "all" or c.provider == provider]
 
 
 @dataclass
@@ -75,7 +131,6 @@ class NavigationState:
     home_focus: str = "threads"  # "usage" or "threads" (the chats section)
     home_provider: str = "all"
     provider_ids: dict[str, list[str]] = field(default_factory=dict)
-    chats_tab: str = "threads"  # M on Home: "threads" (T3 chats) or "external" (Other chats summary)
     selected_period: str = "today"
     period: str | None = None
     top_ids: list[str] = field(default_factory=list)
@@ -105,8 +160,9 @@ class NavigationState:
     def current_screen(self) -> ScreenState | None:
         return self.stack[-1] if self.stack else None
 
-    def reconcile_roots(self, roots) -> None:
-        self.provider_ids = {p: [r.thread_id for r in home_roots(roots, p)] for p in HOME_PROVIDERS}
+    def reconcile_roots(self, roots, external=()) -> None:
+        chats = home_chats(roots, external)
+        self.provider_ids = {p: [c.thread_id for c in home_roots(chats, p)] for p in HOME_PROVIDERS}
         self.reconcile(self.provider_ids["all"])
 
     def reconcile(self, ids: list[str]) -> None:
@@ -239,8 +295,6 @@ class NavigationState:
         elif self.home_focus == "usage":
             i = PERIODS.index(self.selected_period)
             self.selected_period = PERIODS[max(0, min(len(PERIODS) - 1, i + delta))]
-        elif self.chats_tab == "external":
-            pass  # the Other summary has no rows to select
         elif self.ids:
             i = self.ids.index(self.selected_id) if (self.selected_id and self.selected_id in self.ids) else 0
             self.selected_id = self.ids[max(0, min(len(self.ids) - 1, i + delta))]
@@ -289,8 +343,6 @@ class NavigationState:
                 self.period = self.selected_period
                 self.selected_top_id = None
                 self.top_scroll = 0
-            elif self.chats_tab == "external":
-                pass
             elif self.selected_id:
                 self.stack = [ScreenState(node_id=self.selected_id)]
         else:
@@ -336,10 +388,6 @@ class NavigationState:
 
     def toggle_measure(self) -> None:
         self.measure = "usd" if self.measure == "tokens" else "tokens"
-
-    def toggle_chats(self) -> None:
-        """Home's chat section: T3 chats, or lifetime totals of chats run outside T3."""
-        self.chats_tab = "threads" if self.chats_tab == "external" else "external"
 
     def toggle_models(self) -> None:
         self.models_expanded = not self.models_expanded
@@ -449,8 +497,6 @@ class TelemetryBrowser:
         elif key in ("m", "M"):
             if self.navigation.stack or self.navigation.period:
                 self.navigation.toggle_models()
-            else:
-                self.navigation.toggle_chats()
         elif key in ("ESC", chr(27)):
             self.navigation.escape()
         elif key in ("q", chr(3)):
