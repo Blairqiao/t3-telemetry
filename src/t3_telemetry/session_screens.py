@@ -26,6 +26,8 @@ from t3_telemetry.tui import (
 from t3_telemetry.ui import (
     SELECTED_ROW_STYLE,
     activity_range_label,
+    activity_preview_lines,
+    subagent_inspector_lines,
     breakdown_lines,
     boxed,
     hstack,
@@ -88,29 +90,34 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
 
 
 def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, show_header: bool, focused: bool, width: int, range_label: str, measure: str = "tokens") -> Table:
-    # The section rule above carries the name, range and focus; the header names columns only.
-    table = Table(box=None, expand=True, padding=(0, 1), show_header=show_header, pad_edge=False, show_edge=False, header_style="dim")
+    table = Table(box=None, expand=True, padding=(0, 1), show_header=show_header,
+                  pad_edge=False, show_edge=False, header_style="dim")
     table.add_column("", ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
     table.add_column("Steps", justify="right", no_wrap=True)
+    wide = width >= 76
+    if wide:
+        table.add_column("Thinking", justify="right", no_wrap=True)
+        table.add_column("Response", justify="right", no_wrap=True)
     table.add_column("Cost" if measure == "usd" else "Tokens", justify="right", no_wrap=True)
     table.add_column("Time", justify="right", no_wrap=True)
+    selected_id = screen.selected_child_id
+    if selected_id not in [child.thread_id for child in node.subagents] and node.subagents:
+        selected_id = node.subagents[0].thread_id
     for child in window:
-        is_sel = child.thread_id == screen.selected_child_id
-        highlighted = is_sel and focused
-        # On the highlight background the row style supplies bright text.
+        selected = child.thread_id == selected_id
+        highlighted = selected and focused
         title = Text()
-        title.append("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
-        title.append(child.title, style="" if highlighted else (get_status_style(child.status) or "bold"))
-        m = child.rollup_metrics
-        table.add_row(
-            title,
-            child.model or "unknown",
-            str(m.step_count),
-            magnitude_text(_agent_total(child, measure)),
-            format_duration(m.duration_seconds),
-            style=SELECTED_ROW_STYLE if highlighted else "",
-        )
+        title.append("▶ " if selected else "  ", style="bold" if highlighted else "bold cyan")
+        title.append(child.title or child.thread_id, style="" if highlighted else (get_status_style(child.status) or "bold"))
+        metrics = child.rollup_metrics
+        cells = [title, model_pill(child.model, child.provider), str(metrics.step_count)]
+        if wide:
+            thinking = metrics.thinking_tokens or 0
+            cells.extend([magnitude_text(format_tokens(thinking)) if thinking else Text("-", style="dim"),
+                          magnitude_text(format_tokens(metrics.response_tokens or 0))])
+        cells.extend([magnitude_text(_agent_total(child, measure)), format_duration(metrics.duration_seconds)])
+        table.add_row(*cells, style=SELECTED_ROW_STYLE if highlighted else "")
     return table
 
 
@@ -157,57 +164,34 @@ def _activity_tab_body(
     inner_height: int,
     inner_width: int,
 ) -> list:
-    """Full-height activity tab for an agent screen."""
-    identity = _identity_line(node, inner_width, nav.measure)
-    tab_strip = _tab_strip(screen, len(entries), inner_width, subagent_count=len(node.subagents))
-    lines = max(0, inner_height - 3)
-
-    entry_ids = [e.entry_id for e in entries]
-    act_total = len(entries)
-    act_sel = entry_ids.index(screen.selected_activity_id) if screen.selected_activity_id in entry_ids else max(0, act_total - 1)
-
-    if not entries:
-        note = "0 of 0"
-        table = build_activity_table(
-            [],
-            interactive=True,
-            focused=True,
-            range_label=note,
-            measure=nav.measure,
-            detailed=True,
-            width=inner_width,
-        )
-        return [
-            identity,
-            tab_strip,
-            section_rule("Activity", inner_width, note=note, focused=True),
-            Viewport(table, height=lines, width=inner_width),
-        ]
-
-    header_lines, rows = table_geometry(lines)
-    start = window_start(act_total, act_sel, screen.activity_offset, rows)
+    """Render the windowed activity list and its optional preview."""
+    if inner_height <= 0:
+        return []
+    split = nav.inspector and inner_width >= 110
+    list_w = round(inner_width * 0.6) if split else inner_width
+    table_w = max(1, list_w - 4)
+    header, rows = table_geometry(max(0, inner_height - 2))
+    ids = [entry.entry_id for entry in entries]
+    selected = ids.index(screen.selected_activity_id) if screen.selected_activity_id in ids else max(0, len(entries) - 1)
+    start = window_start(len(entries), selected, screen.activity_offset, rows)
     screen.activity_offset = start
-    window = entries[start : start + rows]
-    note = activity_range_label(start, len(window), act_total)
-    table = build_activity_table(
-        window,
-        selected_id=entry_ids[act_sel],
-        focused=True,
-        interactive=True,
-        show_header=header_lines > 0,
-        range_label=note,
-        measure=nav.measure,
-        model=node.model,
-        syncing=node.store_state == "syncing",
-        detailed=True,
-        width=inner_width,
-    )
-    return [
-        identity,
-        tab_strip,
-        section_rule("Activity", inner_width, note=note, focused=True),
-        Viewport(table, height=lines, width=inner_width),
-    ]
+    window = entries[start:start + rows]
+    note = activity_range_label(start, len(window), len(entries))
+    if entries:
+        table = build_activity_table(
+            window, selected_id=ids[selected], focused=True, interactive=True,
+            show_header=header > 0, measure=nav.measure, model=node.model,
+            syncing=node.store_state == "syncing", detailed=True, width=table_w,
+        )
+        content = renderable_lines(table, table_w)
+    else:
+        content = [Text("No recorded activity for this agent.", style="dim italic")]
+    left = boxed(content, list_w, title="Activity", note=note, focused=True, height=inner_height)[:inner_height]
+    if not split:
+        return left
+    right_w = inner_width - list_w - 1
+    right = activity_preview_lines(entries[selected] if entries else None, nav.measure, right_w, inner_height)
+    return hstack([left, right[:inner_height]], [list_w, right_w], gap=1)[:inner_height]
 
 
 def _subagents_tab_body(
@@ -218,53 +202,32 @@ def _subagents_tab_body(
     inner_width: int,
     entries: list | None = None,
 ) -> list:
-    """Full-height subagents tab for an agent screen."""
-    identity = _identity_line(node, inner_width, nav.measure)
+    """Render the windowed subagent list and its optional inspector."""
+    if inner_height <= 0:
+        return []
     children = list(node.subagents)
-    act_count = len(entries) if entries is not None else len(build_activity_entries(node, 20))
-    tab_strip = _tab_strip(screen, act_count, inner_width, subagent_count=len(children))
-    lines = max(0, inner_height - 3)
-
-    child_ids = [c.thread_id for c in children]
-    sub_total = len(children)
-    child_sel = child_ids.index(screen.selected_child_id) if screen.selected_child_id in child_ids else 0
-
-    if not children:
-        note = "0 of 0"
-        table = build_subagents_table(
-            [],
-            selected_id=None,
-            focused=True,
-            width=inner_width,
-            measure=nav.measure,
-            show_header=True,
-        )
-        return [
-            identity,
-            tab_strip,
-            section_rule("Subagents", inner_width, note=note, focused=True),
-            Viewport(table, height=lines, width=inner_width),
-        ]
-
-    header_lines, rows = table_geometry(lines)
-    start = window_start(sub_total, child_sel, screen.child_scroll, rows)
+    split = nav.inspector and inner_width >= 110
+    list_w = round(inner_width * 0.6) if split else inner_width
+    table_w = max(1, list_w - 4)
+    header, rows = table_geometry(max(0, inner_height - 2))
+    ids = [child.thread_id for child in children]
+    selected = ids.index(screen.selected_child_id) if screen.selected_child_id in ids else 0
+    start = window_start(len(children), selected, screen.child_scroll, rows)
     screen.child_scroll = start
-    window = children[start : start + rows]
-    note = activity_range_label(start, len(window), sub_total)
-    table = build_subagents_table(
-        window,
-        selected_id=screen.selected_child_id,
-        focused=True,
-        width=inner_width,
-        measure=nav.measure,
-        show_header=header_lines > 0,
-    )
-    return [
-        identity,
-        tab_strip,
-        section_rule("Subagents", inner_width, note=note, focused=True),
-        Viewport(table, height=lines, width=inner_width),
-    ]
+    window = children[start:start + rows]
+    note = activity_range_label(start, len(window), len(children))
+    if children:
+        # Use the effective selection for both the highlight and inspector.
+        table = _child_table(node, screen, window, header > 0, True, table_w, note, nav.measure)
+        content = renderable_lines(table, table_w)
+    else:
+        content = [Text("No subagents.", style="dim italic")]
+    left = boxed(content, list_w, title="Subagents", note=note, focused=True, height=inner_height)[:inner_height]
+    if not split:
+        return left
+    right_w = inner_width - list_w - 1
+    right = subagent_inspector_lines(children[selected] if children else None, nav.measure, right_w, inner_height)
+    return hstack([left, right[:inner_height]], [list_w, right_w], gap=1)[:inner_height]
 
 
 def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int,
@@ -414,6 +377,8 @@ def session_frame(
     active = "activity" if screen.detail_activity_id else screen.focus
     body_panel = Panel(Group(*body), title=tab_title(tabs, active), title_align="left", box=box.ROUNDED, expand=True)
     crumbs = [s.title or s.node_id[:8] for s in nav.stack]
+    if nav.stack and not nav.stack[-1].title:
+        crumbs[-1] = node.title
     if nav.period:
         crumbs.insert(0, PERIOD_LABELS[nav.period])
     header = session_header(node, crumbs, nav.measure, width, today)
