@@ -24,6 +24,15 @@ from t3_telemetry.prices import CostBreakdown, model_key, rate_for, step_cost
     ("fable", "claude-fable-5-2"),
     ("argon", "gemini-4-argon"),
     ("flash", "gemini-3.8-flash"),
+    ("carbon", "gemini-4-carbon"),
+    ("hydrogen", "gemini-4-hydrogen"),
+    ("gemini-carbon", "gemini-4-carbon"),
+    ("gemini-hydrogen", "gemini-4-hydrogen"),
+    ("gemini-4-carbon-high", "gemini-4-carbon"),
+    ("gemini-4-hydrogen-medium", "gemini-4-hydrogen"),
+    ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite"),
+    ("gemini-3.6-flash", "gemini-3.6-flash"),
+    ("gemini-3.1-pro-preview", "gemini-3.1-pro-preview"),
     ("sol", "gpt-6.1-sol"),
     ("terra", "gpt-6.1-terra"),
     ("astra", "gpt-6-astra"),
@@ -56,6 +65,10 @@ def test_effective_date():
     assert rate_for("gemini-4-argon", datetime(2026, 11, 30, 12)).input == 2
     assert rate_for("gemini-4-argon", datetime(2026, 12, 1, 12)).input == 4
     assert rate_for("gemini-4-argon", None).input == 2
+    assert rate_for("gemini-4-carbon", datetime(2026, 11, 30, 12)).input == 2
+    assert rate_for("gemini-4-carbon", datetime(2026, 12, 1, 12)).input == 4
+    assert rate_for("gemini-4-hydrogen", None).input == 1.5
+    assert rate_for("gemini-3.5-flash-lite", None).output == 2.5
 
 
 def test_long_tier():

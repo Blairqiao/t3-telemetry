@@ -2014,6 +2014,44 @@ def test_overview_budget_syncing_replaces_usage_blocks():
     assert not budget['headline'] and not budget['legend']
 
 
+def test_overview_budget_context_graph_height_limit():
+    from t3_telemetry.cli import _overview_budget
+    from t3_telemetry.usage import UsageStats
+
+    stats = UsageStats()
+    stats.add('claude-opus-5-5', None, 100, 200, 20, 50, False, family='Claude')
+    # Default limit caps graph at graph_natural (7) even with ample spare height
+    b_80 = _overview_budget(80, stats, 2, 5, 5, 7, 0, has_samples=True)
+    assert b_80['graph'] == 7
+    assert b_80['spare'] > 0
+
+    # Explicit graph_max allows controlled growth up to that limit
+    b_custom = _overview_budget(80, stats, 2, 5, 5, 7, 0, has_samples=True, graph_max=10)
+    assert b_custom['graph'] == 10
+
+    # Explicit graph_max tighter than graph_natural caps graph at that tighter limit
+    b_tight = _overview_budget(80, stats, 2, 5, 5, 7, 0, has_samples=True, graph_max=6)
+    assert b_tight['graph'] == 6
+
+
+def test_render_context_graph_max_height():
+    from rich.console import Console
+    import io
+    from t3_telemetry.ui import render_context_graph
+    from test_cli_and_ui import _graph_node
+
+    node = _graph_node([1000 * i for i in range(1, 10)], limit=200_000)
+    # Without max_height, height=20 produces 20 lines
+    buf20 = io.StringIO()
+    Console(file=buf20, width=60, color_system=None).print(render_context_graph(node, width=60, as_panel=False, height=20))
+    assert len(buf20.getvalue().splitlines()) == 20
+
+    # With max_height=8, height is capped at 8 lines
+    buf8 = io.StringIO()
+    Console(file=buf8, width=60, color_system=None).print(render_context_graph(node, width=60, as_panel=False, height=20, max_height=8))
+    assert len(buf8.getvalue().splitlines()) == 8
+
+
 def test_activity_table_detailed_columns_by_width():
     from rich.console import Console
     from t3_telemetry.activity import ActivityEntry

@@ -113,33 +113,75 @@ def _bucket_reading(bucket: dict) -> tuple[float, datetime] | None:
     return max(0.0, min(1.0, 1 - remaining)), resets.astimezone(timezone.utc)
 
 
+def _is_gemini_models_group(group: dict) -> bool:
+    name = _bucket_field(group, "name", "displayName")
+    if isinstance(name, str) and name:
+        clean = name.strip().lower()
+        if any(marker in clean for marker in ("claude", "gpt", "3p", "argon")):
+            return False
+        if clean in ("gemini models", "gemini") or clean.startswith("gemini models"):
+            return True
+        return False
+    buckets = group.get("buckets", [])
+    if isinstance(buckets, list):
+        for b in buckets:
+            if isinstance(b, dict):
+                bid = (_bucket_field(b, "id", "bucketId") or "").lower()
+                if "argon" in bid or "3p" in bid:
+                    return False
+                if bid in ("gemini-weekly", "gemini-5h") or bid.startswith("gemini-"):
+                    return True
+    return False
+
+
+def _is_excluded_group(group: dict) -> bool:
+    name = _bucket_field(group, "name", "displayName")
+    if isinstance(name, str) and name:
+        clean = name.strip().lower()
+        if any(marker in clean for marker in ("claude", "gpt", "3p", "argon")):
+            return True
+    buckets = group.get("buckets", [])
+    if isinstance(buckets, list):
+        for b in buckets:
+            if isinstance(b, dict):
+                bid = (_bucket_field(b, "id", "bucketId") or "").lower()
+                if "argon" in bid or "3p" in bid:
+                    return True
+    return False
+
+
 def parse_quota_summary(data: dict, now: datetime) -> Observation | None:
-    """Most-used 5h bucket across groups, plus the most-used weekly bucket of a group that
-    also has a 5h bucket. Groups with only a weekly bucket (e.g. a single model's own cap)
-    are sub-limits and would otherwise pin the weekly reading at 100%.
-    Accepts agy's snake_case and Google's camelCase keys."""
+    """Most-used active bucket for each window in the Gemini models shared quota group.
+
+    Excludes 3rd-party models (Claude/GPT) and model-specific sub-limits (e.g. Argon).
+    A weekly cap still applies when its group's 5h window is disabled or absent.
+    With only weekly data, the required 5h fields are an expired zero reading;
+    the weekly utilization and reset remain available to consumers.
+    Accepts agy's snake_case and Google's camelCase keys.
+    """
     five_hour: list[tuple[float, datetime]] = []
     weekly: list[tuple[float, datetime]] = []
     groups = data.get("groups", [])
     if not isinstance(groups, list):
         return None
-    for group in groups:
-        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+    gemini_groups = [g for g in groups if isinstance(g, dict) and _is_gemini_models_group(g)]
+    target_groups = gemini_groups if gemini_groups else [g for g in groups if isinstance(g, dict) and not _is_excluded_group(g)]
+    for group in target_groups:
+        if not isinstance(group.get("buckets"), list):
             continue
         found: dict[str, list[tuple[float, datetime]]] = {"5h": [], "weekly": []}
         for bucket in group["buckets"]:
-            if not isinstance(bucket, dict):
+            if not isinstance(bucket, dict) or bucket.get("disabled") is True:
                 continue
             window = _bucket_window(bucket)
             reading = _bucket_reading(bucket) if window else None
             if window and reading:
                 found[window].append(reading)
         five_hour.extend(found["5h"])
-        if found["5h"]:
-            weekly.extend(found["weekly"])
-    if not five_hour:
+        weekly.extend(found["weekly"])
+    if not five_hour and not weekly:
         return None
-    used, resets = max(five_hour, key=lambda r: r[0])
+    used, resets = max(five_hour, key=lambda r: r[0], default=(0.0, now))
     week = max(weekly, key=lambda r: r[0], default=None)
     return Observation(used, resets, now, week[0] if week else None, week[1] if week else None)
 
@@ -190,7 +232,7 @@ class AgyQuotaClient:
         command = payload.get("command") if isinstance(payload, dict) else None
         data = command.get("data") if isinstance(command, dict) else None
         if isinstance(data, dict):
-            return parse_quota_summary(data, now) or "no 5h window reported"
+            return parse_quota_summary(data, now) or "no quota window reported"
         if any(marker in f"{out}\n{err}".lower() for marker in AUTH_MARKERS):
             return "not signed in"
         return f"agy failed (exit {code})" if code else "unexpected agy output"

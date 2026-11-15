@@ -1150,15 +1150,22 @@ def render_context_graph(
     height: int | None = None,
     plot_rows: int | None = None,
     min_plot_rows: int = 1,
+    max_height: int | None = None,
 ) -> Panel | Group:
     """Render context occupancy as bars on an automatic token axis.
 
     `width` caps the line width; `height`, when given, is the exact number of
-    lines to produce (plot rows absorb the remainder). Otherwise `plot_rows`
-    applies, defaulting to 3 when compact and 5 otherwise.
+    lines to produce (plot rows absorb the remainder). `max_height`, when given,
+    caps the maximum lines produced. Otherwise `plot_rows` applies, defaulting
+    to 3 when compact and 5 otherwise.
     """
     rows = plot_rows if plot_rows is not None else (3 if compact else 5)
-    body = _ContextGraphBody(node, width - 4 if as_panel else width, rows, height, min_plot_rows)
+    eff_height = height
+    if eff_height is not None and max_height is not None:
+        eff_height = min(eff_height, max_height)
+    elif eff_height is None and max_height is not None:
+        eff_height = max_height
+    body = _ContextGraphBody(node, width - 4 if as_panel else width, rows, eff_height, min_plot_rows)
     if as_panel:
         return Panel(Group(body), title="[bold]Context History[/]", box=box.ROUNDED, expand=True)
     return Group(body)

@@ -1468,6 +1468,7 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
     adapter = PosixTerminalAdapter(Stream())
     node = _activity_node()
     nav = _open_overview(node)
+    nav.current_screen.focus = "overview"
     browser = TelemetryBrowser(adapter, navigation=nav)
     try:
         adapter.begin()
@@ -1477,10 +1478,16 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
         browser.handle_key(key)
         assert nav.current_screen.focus == "subagents"
         browser.handle_key(key)
-        assert nav.current_screen.focus == "overview"
-        browser.handle_key(key)
         assert nav.current_screen.focus == "activity"
+        browser.handle_key(key)
+        assert nav.current_screen.focus == "overview"
         assert nav.detail_id == node.thread_id
+        # Tab goes forward: overview -> activity
+        browser.handle_key("TAB")
+        assert nav.current_screen.focus == "activity"
+        # Shift-Tab goes reverse: activity -> overview
+        browser.handle_key(key)
+        assert nav.current_screen.focus == "overview"
     finally:
         adapter.end()
         os.close(master)
@@ -2716,6 +2723,14 @@ def test_session_three_tab_cycling_and_subagent_navigation():
     nav.tab()
     assert screen.focus == "subagents"
 
+    # Reverse cycling: subagents -> activity -> overview -> subagents
+    nav.tab(reverse=True)
+    assert screen.focus == "activity"
+    nav.tab(reverse=True)
+    assert screen.focus == "overview"
+    nav.tab(reverse=True)
+    assert screen.focus == "subagents"
+
     # 3. Move cursor on subagents tab
     nav.move(-1)  # clamped at top
     assert screen.selected_child_id == "c1"
@@ -2832,3 +2847,59 @@ def test_home_provider_keys_switch_tab():
     nav.period = "today"
     browser.handle_key("4")
     assert nav.home_provider == "all"
+
+
+def test_session_overview_context_graph_has_height_limit():
+    from test_cli_and_ui import _graph_node
+    node = _activity_node()
+    node.context_samples = _graph_node([1000 * i for i in range(1, 20)], limit=200_000).context_samples
+    nav = _open_overview(node)
+    nav.current_screen.focus = "overview"
+
+    lines = _render_lines(node, nav, 80, 100)
+    assert len(lines) == 80
+    # Find line index of Context section and Providers & models section
+    ctx_idx = next(i for i, line in enumerate(lines) if "─ Context ─" in line)
+    pm_idx = next(i for i, line in enumerate(lines) if "─ Providers & models" in line)
+    graph_lines = pm_idx - ctx_idx - 1
+    # Graph height is capped and reasonably sized (e.g. <= 16 lines), not ballooning to 50+ lines
+    assert 5 <= graph_lines <= 16
+    assert pm_idx < 35
+
+
+def test_tab_reverse_direction_on_overview_activity_subagents():
+    node = _activity_node()
+    nav = _open_overview(node)
+    nav.current_screen.focus = "overview"
+    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
+
+    # 3 tabs with children: overview <-> activity <-> subagents
+    # Forward: overview -> activity -> subagents -> overview
+    browser.handle_key("TAB")
+    assert nav.current_screen.focus == "activity"
+    browser.handle_key("TAB")
+    assert nav.current_screen.focus == "subagents"
+    browser.handle_key("TAB")
+    assert nav.current_screen.focus == "overview"
+
+    # Reverse: overview -> subagents -> activity -> overview
+    browser.handle_key("SHIFT_TAB")
+    assert nav.current_screen.focus == "subagents"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.current_screen.focus == "activity"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.current_screen.focus == "overview"
+
+    # Tab and Shift-Tab are exact opposites
+    browser.handle_key("TAB")
+    assert nav.current_screen.focus == "activity"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.current_screen.focus == "overview"
+
+    # Without children (2 tabs: overview <-> activity)
+    nav.current_screen.child_ids = []
+    nav.current_screen.focus = "overview"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.current_screen.focus == "activity"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.current_screen.focus == "overview"

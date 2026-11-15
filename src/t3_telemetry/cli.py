@@ -917,7 +917,8 @@ def _subagents_tab_body(
 
 def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int,
                      graph_full: int, graph_natural: int, children: int = 0,
-                     has_samples: bool = False, syncing: bool = False, expanded: bool = False) -> dict:
+                     has_samples: bool = False, syncing: bool = False, expanded: bool = False,
+                     graph_max: int | None = None) -> dict:
     """Allocate overview lines in display priority order."""
     providers = sum(1 for tokens in stats.provider_tokens.values() if tokens.total > 0)
     pm_rows = 0 if syncing else provider_model_row_count(stats, max_rows=max(1, providers))
@@ -947,15 +948,17 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
             if count - pm_rows <= spare:
                 spare -= count - pm_rows
                 pm_rows = count
+    limit = graph_max if graph_max is not None else graph_natural
     def grow_graph(amount):
         nonlocal graph, spare
-        added = min(max(0, amount), spare)
+        allowed = max(0, limit - graph)
+        added = min(max(0, amount), spare, allowed)
         graph += added
         spare -= added
     grow_graph(graph_full - graph)
-    grow_graph(min(graph_natural - graph, spare))
+    grow_graph(graph_natural - graph)
     if has_samples:
-        grow_graph(spare)
+        grow_graph(limit - graph)
     return dict(graph=graph, pm_rows=pm_rows, sub_rows=0,
                 headline=headline, legend=legend, spare=spare)
 
@@ -974,14 +977,14 @@ def _overview_body(
     children = list(node.subagents)
     stats = stats_for_node(node)
     syncing = node.store_state == "syncing"
-    plot_rows = 3 if inner_height <= 20 else (5 if inner_height <= 30 else 7)
+    plot_rows = 3 if inner_height <= 20 else (5 if inner_height <= 26 else (7 if inner_height <= 32 else (9 if inner_height <= 44 else 11)))
     graph_min = context_graph_min_height(node, inner_width, 3)
     graph_full = max(graph_min, len(context_graph_lines(node, inner_width, 3)))
     graph_natural = max(graph_full, len(context_graph_lines(node, inner_width, plot_rows)))
     legend_count = len(breakdown_lines(stats, nav.measure, inner_width, scope="this chat's", headline_on=False, legend="compact")) - 1
     alloc = _overview_budget(inner_height, stats, legend_count, graph_min, graph_full,
                              graph_natural, len(children), bool(node.context_samples), syncing,
-                             expanded=nav.models_expanded)
+                             expanded=nav.models_expanded, graph_max=graph_natural)
     block = [] if syncing else breakdown_lines(stats, nav.measure, inner_width, scope="this chat's",
                                                 headline_on=alloc["headline"],
                                                 legend="compact" if alloc["legend"] else "none")
