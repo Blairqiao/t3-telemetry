@@ -2289,16 +2289,14 @@ def test_models_toggle_key_handling():
     assert browser.navigation.models_expanded is True
     browser.handle_key("M")
     assert browser.navigation.models_expanded is False
-    assert browser.navigation.chats_tab == "threads"
 
 
-def test_m_on_home_switches_to_other_chats():
+def test_m_on_home_leaves_models_collapsed():
     browser = TelemetryBrowser(TerminalAdapter())
     browser.handle_key("m")
-    assert browser.navigation.chats_tab == "external"
     assert browser.navigation.models_expanded is False
     browser.handle_key("M")
-    assert browser.navigation.chats_tab == "threads"
+    assert browser.navigation.models_expanded is False
 
 
 def test_measure_toggle_key_handling():
@@ -2569,18 +2567,9 @@ def test_detail_token_rows_and_step_pricing():
     assert "Cache write" not in text and "Thinking" not in text and "Response" in text
 
 
-def test_other_chats_summary_navigation():
+def test_home_chat_navigation():
     nav = NavigationState()
     nav.reconcile(["t3-a", "t3-b"])
-    nav.toggle_chats()
-    # The summary has no rows: W/S and Enter leave the T3 selection and the screen alone.
-    nav.move(1)
-    nav.enter()
-    assert nav.selected_id == "t3-a" and nav.stack == []
-    nav.tab()
-    assert (nav.home_focus, nav.chats_tab) == ("usage", "external")
-    nav.tab()
-    nav.toggle_chats()
     nav.move(1)
     nav.enter()
     assert nav.detail_id == "t3-b"
@@ -2897,6 +2886,144 @@ def test_tab_reverse_direction_on_overview_activity_subagents():
     assert nav.current_screen.focus == "activity"
     browser.handle_key("SHIFT_TAB")
     assert nav.current_screen.focus == "overview"
+
+
+def test_home_chats_merge_sources_and_map_real_providers():
+    from types import SimpleNamespace
+    from t3_telemetry.usage import ExternalChat
+    from t3_telemetry.tui import home_chats, home_roots
+
+    roots = [
+        SimpleNamespace(
+            thread_id="t1",
+            title="Claude thread",
+            default_provider="claudeAgent",
+            model="claude-3-7-sonnet",
+            thinking_level="high",
+            created_at="2026-11-01T00:00:00Z",
+            updated_at="2026-11-02T07:34:06.425Z",
+        ),
+        SimpleNamespace(
+            thread_id="t2",
+            default_provider="antigravity_gemini_main",
+            created_at="2026-11-03T10:00:00Z",
+        ),
+        SimpleNamespace(
+            thread_id="t3",
+            default_provider="codex_e2b9c7",
+            created_at="2026-11-01T12:00:00Z",
+        ),
+        SimpleNamespace(
+            thread_id="t_none",
+            default_provider="unknown_provider",
+        ),
+    ]
+    external = [
+        ExternalChat(
+            thread_id="session:claude:cli",
+            title="Outside Claude",
+            origin="CLI",
+            provider="Claude",
+            model="claude-3-5-sonnet",
+            last_active="2026-11-04T09:00:00Z",
+        ),
+        ExternalChat(
+            thread_id="session:codex:sdk",
+            title="Outside Codex",
+            origin="SDK",
+            provider="Codex",
+            model="o3",
+            last_active="2026-11-02T12:00:00Z",
+        ),
+        ExternalChat(
+            thread_id="session:other:cli",
+            title="Other CLI",
+            origin="CLI",
+            provider="Other",
+            model=None,
+            last_active=None,
+        ),
+    ]
+
+    chats = home_chats(roots, external)
+
+    # Ordering: newest first by parsed timestamp; None goes last, stable tie-breaking
+    assert [c.thread_id for c in chats] == [
+        "session:claude:cli",
+        "t2",
+        "session:codex:sdk",
+        "t1",
+        "t3",
+        "t_none",
+        "session:other:cli",
+    ]
+
+    # Verify field population and canonical provider mapping
+    t1_chat = next(c for c in chats if c.thread_id == "t1")
+    assert t1_chat.provider == "claude"
+    assert t1_chat.title == "Claude thread"
+    assert t1_chat.model == "claude-3-7-sonnet"
+    assert t1_chat.origin == "T3"
+    assert t1_chat.last_active == "2026-11-02T07:34:06.425Z"
+    assert t1_chat.created_at == "2026-11-01T00:00:00Z"
+    assert t1_chat.reasoning == "high"
+
+    t2_chat = next(c for c in chats if c.thread_id == "t2")
+    assert t2_chat.provider == "antigravity"
+    assert t2_chat.title == "t2"
+    assert t2_chat.model is None
+    assert t2_chat.origin == "T3"
+    assert t2_chat.last_active == "2026-11-03T10:00:00Z"
+
+    t3_chat = next(c for c in chats if c.thread_id == "t3")
+    assert t3_chat.provider == "codex"
+
+    ext_claude = next(c for c in chats if c.thread_id == "session:claude:cli")
+    assert ext_claude.provider == "claude"
+    assert ext_claude.origin == "CLI"
+    assert ext_claude.created_at is None
+    assert ext_claude.reasoning is None
+
+    ext_other = next(c for c in chats if c.thread_id == "session:other:cli")
+    assert ext_other.provider is None
+
+    # Filtering with home_roots
+    assert [c.thread_id for c in home_roots(chats, "all")] == [c.thread_id for c in chats]
+    assert [c.thread_id for c in home_roots(chats, "claude")] == ["session:claude:cli", "t1"]
+    assert [c.thread_id for c in home_roots(chats, "antigravity")] == ["t2"]
+    assert [c.thread_id for c in home_roots(chats, "codex")] == ["session:codex:sdk", "t3"]
+
+
+def test_home_provider_tab_selects_outside_chat():
+    from t3_telemetry.usage import ExternalChat
+    from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter
+
+    nav = NavigationState()
+    assert not hasattr(nav, "chats_tab")
+
+    external = [
+        ExternalChat(
+            thread_id="session:claude:cli-123",
+            title="Terminal refactor",
+            origin="CLI",
+            provider="Claude",
+            model="claude-3-5-sonnet",
+            last_active="2026-11-04T09:00:00Z",
+        )
+    ]
+    nav.reconcile_roots([], external=external)
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    # Pressing '2' switches to the "claude" provider tab
+    browser.handle_key("2")
+    assert nav.home_provider == "claude"
+    assert nav.selected_id == "session:claude:cli-123"
+
+    # Enter pushes ScreenState with the session: id
+    browser.handle_key("ENTER")
+    assert len(nav.stack) == 1
+    assert nav.stack[0].node_id == "session:claude:cli-123"
+    assert nav.detail_id == "session:claude:cli-123"
 
 
 def test_navigation_state_inspector_toggle():
