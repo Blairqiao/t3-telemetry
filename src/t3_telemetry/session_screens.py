@@ -27,6 +27,11 @@ from t3_telemetry.ui import (
     SELECTED_ROW_STYLE,
     activity_range_label,
     breakdown_lines,
+    boxed,
+    hstack,
+    renderable_lines,
+    model_pill,
+    format_tokens,
     build_action_detail_lines,
     build_activity_table,
     build_provider_model_table,
@@ -270,8 +275,8 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
     providers = sum(1 for tokens in stats.provider_tokens.values() if tokens.total > 0)
     pm_rows = 0 if syncing else provider_model_row_count(stats, max_rows=max(1, providers))
     # Syncing replaces the table with a single status line.
-    # identity + strip, scope grid (header + 2 rows), 3 section rules (Usage, Context, Providers & models), kind bar
-    fixed = 2 + 3 + 3 + (0 if syncing else 1)
+    # Three box borders, scope grid, and (unless syncing) the kind bar.
+    fixed = 6 + 3 + (0 if syncing else 1)
     fixed += 1 if syncing else 1 + pm_rows
     sub_rows = 0
     graph = graph_min
@@ -295,7 +300,7 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
             if count - pm_rows <= spare:
                 spare -= count - pm_rows
                 pm_rows = count
-    limit = graph_max if graph_max is not None else graph_natural
+    limit = graph_max if graph_max is not None else graph + spare
     def grow_graph(amount):
         nonlocal graph, spare
         allowed = max(0, limit - graph)
@@ -304,8 +309,7 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
         spare -= added
     grow_graph(graph_full - graph)
     grow_graph(graph_natural - graph)
-    if has_samples:
-        grow_graph(limit - graph)
+    grow_graph(limit - graph)
     return dict(graph=graph, pm_rows=pm_rows, sub_rows=0,
                 headline=headline, legend=legend, spare=spare)
 
@@ -319,34 +323,53 @@ def _overview_body(
     inner_width: int,
     width: int,
 ) -> list:
-    identity = _identity_line(node, inner_width, nav.measure)
-    scope_lines = [_fit(line, inner_width) for line in build_scopes_summary(node, width=inner_width, measure=nav.measure)]
-    children = list(node.subagents)
     stats = stats_for_node(node)
     syncing = node.store_state == "syncing"
-    plot_rows = 3 if inner_height <= 20 else (5 if inner_height <= 26 else (7 if inner_height <= 32 else (9 if inner_height <= 44 else 11)))
-    graph_min = context_graph_min_height(node, inner_width, 3)
-    graph_full = max(graph_min, len(context_graph_lines(node, inner_width, 3)))
-    graph_natural = max(graph_full, len(context_graph_lines(node, inner_width, plot_rows)))
-    legend_count = len(breakdown_lines(stats, nav.measure, inner_width, scope="this chat's", headline_on=False, legend="compact")) - 1
+    wide = inner_width >= 110
+    usage_width = round((inner_width - 1) * 0.6) if wide else inner_width
+    content_width = max(1, usage_width - 4)
+    graph_width = max(1, inner_width - 4)
+    graph_min = context_graph_min_height(node, graph_width, 3)
+    graph_full = max(graph_min, len(context_graph_lines(node, graph_width, 3)))
+    legend_count = len(breakdown_lines(stats, nav.measure, content_width, scope="this chat's", headline_on=False, legend="compact")) - 1
     alloc = _overview_budget(inner_height, stats, legend_count, graph_min, graph_full,
-                             graph_natural, len(children), bool(node.context_samples), syncing,
-                             expanded=nav.models_expanded, graph_max=graph_natural)
-    block = [] if syncing else breakdown_lines(stats, nav.measure, inner_width, scope="this chat's",
-                                                headline_on=alloc["headline"],
-                                                legend="compact" if alloc["legend"] else "none")
-    body: list = [identity, _tab_strip(screen, len(entries), inner_width, subagent_count=len(children)),
-                  section_rule("Usage", inner_width), *scope_lines, *block,
-                  section_rule("Context", inner_width),
-                  render_context_graph(node, width=inner_width, as_panel=False, height=alloc["graph"], min_plot_rows=3),
-                  section_rule("Providers & models", inner_width, note="est. $" if nav.measure == "usd" else "tokens")]
-    if syncing:
-        body.append(Text("syncing…", style="dim"))
+                             graph_full, len(node.subagents), bool(node.context_samples), syncing,
+                             expanded=nav.models_expanded)
+    usage = build_scopes_summary(node, width=content_width, measure=nav.measure)
+    if not syncing:
+        usage += breakdown_lines(stats, nav.measure, content_width, scope="this chat's",
+                                 headline_on=alloc["headline"],
+                                 legend="compact" if alloc["legend"] else "none")
+    if wide:
+        about_width = inner_width - usage_width - 1
+        model = model_pill(node.model, node.provider)
+        model.append(f" · {node.thinking_level or 'unknown'} · {node.driver}", style="dim")
+        status = Text(node.status.upper(), style=get_status_style(node.status))
+        status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")
+        limit = node.context_limit or node.context_max_tokens
+        context = f"Context {format_tokens(node.context_used_tokens)} / {format_tokens(limit)} ({node.context_pct:.0f}%)" if limit else f"Context {format_tokens(node.context_used_tokens)} / unknown"
+        about = [model, status, Text(f"Steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}"), Text(context)]
+        usage_height = max(len(usage), len(about)) + 2
+        top = hstack([boxed(usage, usage_width, title="Usage", height=usage_height),
+                      boxed(about, about_width, title="About", height=usage_height)],
+                     [usage_width, about_width])
     else:
-        table = build_provider_model_table(stats, nav.measure, inner_width, max_rows=alloc["pm_rows"], show_header=True,
-                                           expanded=nav.models_expanded)
-        body.append(Viewport(table, height=1 + alloc["pm_rows"], width=inner_width))
+        top = boxed(usage, usage_width, title="Usage")
+    if syncing:
+        providers = [Text("syncing…", style="dim")]
+    else:
+        table = build_provider_model_table(stats, nav.measure, graph_width, max_rows=alloc["pm_rows"],
+                                           show_header=True, expanded=nav.models_expanded)
+        providers = renderable_lines(table, graph_width)[:1 + alloc["pm_rows"]]
+    provider_box = boxed(providers, inner_width, title="Providers & models",
+                         note="est. $" if nav.measure == "usd" else "tokens")
+    graph_height = max(0, inner_height - len(top) - len(provider_box) - 2)
+    graph = context_graph_lines(node, graph_width, height=graph_height, min_plot_rows=3) if graph_height else []
+    body = top + boxed(graph, inner_width, title="Context", height=graph_height + 2) + provider_box
+    body = body[:inner_height]
+    body += [Text(" " * inner_width, no_wrap=True) for _ in range(inner_height - len(body))]
     return body
+
 
 
 def session_frame(
