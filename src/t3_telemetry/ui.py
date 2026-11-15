@@ -2872,7 +2872,8 @@ def build_activity_detail_lines(
         if has_actions:
             story_content.append(Text("  Enter to inspect tool payloads · Esc to return", style="dim"))
 
-        box_story = boxed(story_content, width=width, title="Execution Story", note=range_label, focused=True)
+        story_focused = actions_view is not None and actions_view.focused and has_actions
+        box_story = boxed(story_content, width=width, title="Execution Story", note=range_label, focused=story_focused)
         story_box_start = len(lines)
         lines.extend(box_story)
 
