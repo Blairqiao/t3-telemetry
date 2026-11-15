@@ -1,14 +1,22 @@
 from datetime import datetime, timedelta, timezone
+import pytest
 from rich.text import Text
 
 from t3_telemetry.ui import (
     BOX_DIM_STYLE,
     BOX_FOCUSED_STYLE,
     CHART_BLUE,
+    CHART_NEUTRAL,
+    MODEL_DOT,
+    PROVIDER_STYLES,
     SPARK_BLOCKS,
+    UNIT_MILLIONS_STYLE,
     boxed,
     format_ago,
     hstack,
+    magnitude_text,
+    model_pill,
+    short_model,
     sparkline,
 )
 
@@ -280,3 +288,76 @@ def test_format_ago():
     # Naive ts with aware now
     naive_ts = datetime(2026, 11, 14, 11, 55, 0)
     assert format_ago(naive_ts, now) == "5m ago"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("claude-opus-5-5", "opus-5.5"),
+        ("claude-sonnet-5-5-20261001", "sonnet-5.5"),
+        ("gemini-3.8-flash", "flash-3.8"),
+        ("gemini-4-hydrogen", "hydrogen-4"),
+        ("gpt-6.1-terra", "terra-6.1"),
+        ("gpt-6-astra", "astra-6"),
+        ("Claude Opus 5.5", "opus-5.5"),
+        ("m", "m"),
+        (None, "unknown"),
+    ],
+)
+def test_short_model_examples(model, expected):
+    assert short_model(model) == expected
+
+
+def test_magnitude_text_unit_colored():
+    # M: digits bold, unit letter UNIT_MILLIONS_STYLE
+    m = magnitude_text("116.1M")
+    assert m.plain == "116.1M"
+    assert [(s.start, s.end, s.style) for s in m.spans] == [(0, 5, "bold"), (5, 6, "bold #ffd75f")]
+
+    # B: digits bold, unit letter UNIT_MILLIONS_STYLE
+    b = magnitude_text("2.50B")
+    assert b.plain == "2.50B"
+    assert [(s.start, s.end, s.style) for s in b.spans] == [(0, 4, "bold"), (4, 5, "bold #ffd75f")]
+
+    # k: plain digits, dim k
+    k = magnitude_text("202k")
+    assert k.plain == "202k"
+    assert [(s.start, s.end, s.style) for s in k.spans] == [(3, 4, "dim")]
+
+    # integer: dim digits
+    num = magnitude_text("850")
+    assert num.plain == "850"
+    assert [(s.start, s.end, s.style) for s in num.spans] == [(0, 3, "dim")]
+
+    # $1.20: unstyled
+    usd = magnitude_text("$1.20")
+    assert usd.plain == "$1.20"
+    assert not usd.spans
+
+    # 3.1M~: trailing ~ kept unstyled
+    approx = magnitude_text("3.1M~")
+    assert approx.plain == "3.1M~"
+    assert [(s.start, s.end, s.style) for s in approx.spans] == [(0, 3, "bold"), (3, 4, "bold #ffd75f")]
+
+
+def test_model_pill():
+    pill = model_pill("claude-opus-5-5", "Claude")
+    assert "[" not in pill.plain and "]" not in pill.plain
+    assert pill.plain == f"{MODEL_DOT} opus-5.5"
+    assert pill.style == PROVIDER_STYLES["Claude"]
+
+    pill_codex = model_pill("gpt-6-astra", "Codex")
+    assert "[" not in pill_codex.plain and "]" not in pill_codex.plain
+    assert pill_codex.plain == f"{MODEL_DOT} astra-6"
+    assert pill_codex.style == PROVIDER_STYLES["Codex"]
+
+    pill_none = model_pill(None, "Other")
+    assert "[" not in pill_none.plain and "]" not in pill_none.plain
+    assert pill_none.plain == f"{MODEL_DOT} unknown"
+    assert pill_none.style == PROVIDER_STYLES["Other"]
+
+    pill_unknown_family = model_pill("m", "nonexistent")
+    assert "[" not in pill_unknown_family.plain and "]" not in pill_unknown_family.plain
+    assert pill_unknown_family.plain == f"{MODEL_DOT} m"
+    assert pill_unknown_family.style == CHART_NEUTRAL
+
