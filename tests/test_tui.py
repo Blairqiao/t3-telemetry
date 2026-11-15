@@ -2205,7 +2205,7 @@ def test_home_sections(width, height):
     Console(file=buf, width=width, height=height, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
     assert len(output.splitlines()) == height
-    for text in ("Limits", "Today", "This week", "This month", "T3 (0)", "Other (0)", "T3 chats"):
+    for text in ("Limits", "Today", "This week", "This month", "T3 0", "Other 0"):
         assert text in output
     assert "Live" not in output
 
@@ -2500,7 +2500,7 @@ def test_chat_list_shows_lifetime_totals_in_active_measure():
 
 
 def test_chats_pointer_stays_but_highlight_only_when_focused():
-    from t3_telemetry.cli import _root_list_body
+    from t3_telemetry.cli import _root_list_rows
 
     root = AppThreadRecord(
         thread_id="th-1", project_id=None, title="Only chat", default_provider="claudeAgent",
@@ -2510,23 +2510,23 @@ def test_chats_pointer_stays_but_highlight_only_when_focused():
     )
     nav = NavigationState()
     nav.selected_id = "th-1"
-    focused = _root_list_body([root], nav, 5, 60, None, True)
-    unfocused = _root_list_body([root], nav, 5, 60, None, False)
-    assert "▶ Only chat" in focused.plain
+    focused = _root_list_rows([root], nav, 5, 60, None, True)
+    unfocused = _root_list_rows([root], nav, 5, 60, None, False)
+    assert "▶ Only chat" in focused[0].plain
     # The pointer stays (dim) so the selection is visible from the Usage section.
-    assert "▶ Only chat" in unfocused.plain
-    assert not any("bright_yellow" in str(span.style) for span in unfocused.spans)
+    assert "▶ Only chat" in unfocused[0].plain
+    assert not any("bright_yellow" in str(span.style) for span in unfocused[0].spans)
 
 
 def test_root_list_shows_syncing_for_missing_usage():
-    from t3_telemetry.cli import _root_list_body
+    from t3_telemetry.cli import _root_list_rows
     root = AppThreadRecord(
         thread_id="root", project_id=None, title="Chat", default_provider="claudeAgent",
         provider_instance_id=None, model=None, thinking_level=None, active_provider_thread_id=None,
         parent_thread_id=None, root_thread_id=None, relationship_to_parent=None,
         created_at=None, updated_at=None,
     )
-    assert "syncing…" in _root_list_body([root], NavigationState(), 5, 60, None, True).plain
+    assert "syncing…" in _root_list_rows([root], NavigationState(), 5, 60, None, True)[0].plain
 
 
 def test_session_tabs_without_children_and_activity_escape():
@@ -2632,10 +2632,10 @@ def test_home_renders_other_chats_summary(tmp_path):
 
     nav = NavigationState()
     out = render(nav)
-    assert "T3 (0)" in out and "Other (3)" in out and "Other chats" not in out
+    assert "T3 0" in out and "Other 3" in out and "Other chats" not in out
     nav.toggle_chats()
     out = render(nav)
-    assert "Other chats · 3 chats · lifetime tokens" in out
+    assert "3 chats · lifetime tokens" in out
     lines = out.splitlines()
     claude = next(l for l in lines if "Claude" in l and "1.50M" in l)
     codex = next(l for l in lines if "Codex" in l and "250k" in l)
@@ -2645,7 +2645,7 @@ def test_home_renders_other_chats_summary(tmp_path):
     nav.measure = "usd"
     assert "lifetime est. $" in render(nav)
     loading = render(nav, usage=None)
-    assert "Other (…)" in loading and "Loading chats…" in loading
+    assert "Other …" in loading and "Loading chats…" in loading
 
 
 def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
@@ -2678,7 +2678,7 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
         return buf.getvalue()
 
     frames = [render(f) for f in capture.updates]
-    assert any("Other chats · 1 chat ·" in f and "4.6k" in f for f in frames)
+    assert any("1 chats ·" in f and "4.6k" in f for f in frames)
     opened = [f for f in frames if "Terminal refactor (cli-1)" in f]
     assert opened, "the outside chat's Overview screen opened from the period screen"
     assert "Subagents (1)" in opened[0]
