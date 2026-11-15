@@ -356,7 +356,7 @@ def test_live_reading_beats_older_file_reading(tmp_path):
     assert {r.instance_id: r for r in reader.rows()}["claudeAgent"].used == pytest.approx(.25)  # File is newer.
 
 
-def test_detail_frame_shows_limits_header():
+def test_detail_frame_shows_session_header():
     from t3_telemetry.models import ThreadTelemetryNode
     from t3_telemetry.tui import ScreenState
 
@@ -365,7 +365,8 @@ def test_detail_frame_shows_limits_header():
     nav = NavigationState(stack=[ScreenState(node_id="root")])
     console = Console(file=io.StringIO(), width=100, height=30, color_system=None)
     console.print(_browser_frame([], node, nav, 30, 100, now=NOW, limits=rows))
-    assert "Claude 43%" in console.file.getvalue().splitlines()[0]
+    line0 = console.file.getvalue().splitlines()[0]
+    assert "t3-top" in line0 and "Chat" in line0 and "IDLE" in line0
 
 
 WEEK_RESET = datetime.fromtimestamp(RESET + 99999, tz=timezone.utc)

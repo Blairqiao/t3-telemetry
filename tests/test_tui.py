@@ -447,8 +447,8 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     assert len(lines) == 24
     # Immediate subagent must be visible with selection marker ▶ on dedicated tab
     assert any("▶" in line and "Immediate Subagent" in line for line in lines)
-    # Status column must not exist as dedicated column; textual status in header
-    assert any("RUNNING" in line for line in lines)
+    # Border tab has subagents tab active
+    assert any("3 ● Subagents 1" in line for line in lines)
 
     # In overview, subagents table is not in body
     nav.current_screen.focus = "overview"
@@ -458,7 +458,7 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     lines_ov = buf_ov.getvalue().splitlines()
     assert len(lines_ov) == 24
     assert not any("Immediate Subagent" in line for line in lines_ov)
-    assert any("Subagents (1)" in line for line in lines_ov)
+    assert any("Subagents 1" in line for line in lines_ov)
 
 
 # --- Task 5: Live loop context history integration, navigation retention & summary isolation ---
@@ -1502,25 +1502,24 @@ def test_list_ranges_and_focus_are_in_section_rules():
         lines = _render_lines(node, nav, 24, 60)
         labels = ("Activity",) if focus == "activity" else ("Subagents",)
         for label in labels:
-            rules = [i for i, line in enumerate(lines) if f" {label} · " in line and "of 12" in line]
+            rules = [i for i, line in enumerate(lines) if label in line and "of 12" in line]
             assert len(rules) == 1
             rule = lines[rules[0]]
-            assert "───" in rule
-            assert "▌" in rule
-            # Column names sit on the line directly under the rule.
+            assert "─" in rule
+            # Column names sit on the line directly under the box border.
             assert "Tokens" in lines[rules[0] + 1] and "Time" in lines[rules[0] + 1]
 
 
-def test_every_overview_section_uses_the_standard_rule():
+def test_every_overview_section_uses_a_box():
     node = _activity_node(n_children=3)
     nav = _open_overview(node)
     nav.current_screen.focus = "overview"
     text = "\n".join(_render_lines(node, nav, 40, 100))
-    for label in ("─ Usage ─", "─ Context ─", "─ Providers & models · "):
+    for label in ("Usage", "Context", "Providers & models"):
         assert label in text
     nav.current_screen.focus = "subagents"
     text_sub = "\n".join(_render_lines(node, nav, 40, 100))
-    assert "▌ Subagents · " in text_sub
+    assert "Subagents" in text_sub
 
 
 def test_subagent_table_shows_total_tokens_not_in_out():
@@ -1558,44 +1557,19 @@ def test_activity_tab_full_height_and_tab_strip():
     lines_act = _render_lines(node, nav, 30, 100)
     text_act = "\n".join(lines_act)
     assert "1–20 of 20" in text_act
-    tab_strip_act = next(line for line in lines_act if "Overview" in line and "Activity (20)" in line)
-    assert "▌ Activity" in tab_strip_act
+    tab_strip_act = next(line for line in lines_act if "Overview" in line and "Activity 20" in line)
+    assert "2 ● Activity 20" in tab_strip_act
 
     # 2. On Overview tab, tab strip text appears with Overview active
     nav.current_screen.focus = "overview"
     lines_ov = _render_lines(node, nav, 30, 100)
-    tab_strip_ov = next(line for line in lines_ov if "Overview" in line and "Activity (20)" in line)
-    assert "▌ Overview" in tab_strip_ov
+    tab_strip_ov = next(line for line in lines_ov if "Overview" in line and "Activity 20" in line)
+    assert "1 ● Overview" in tab_strip_ov
     text_ov = "\n".join(lines_ov)
     assert "Usage" in text_ov
     assert "Context" in text_ov
     assert "Subagents" in text_ov
     assert "Activity" in text_ov
-
-
-def test_tab_strip_styling_and_fitting():
-    from t3_telemetry.cli import _tab_strip
-    from t3_telemetry.tui import ScreenState
-
-    # Overview active
-    s_ov = ScreenState("th", focus="overview")
-    t_ov = _tab_strip(s_ov, 42, 80)
-    assert t_ov.plain == "▌ Overview   Activity (42) "
-    spans_ov = [(t_ov.plain[s.start:s.end], s.style) for s in t_ov.spans]
-    assert ("▌ Overview", "bold cyan") in spans_ov
-    assert ("Activity (42) ", "dim") in spans_ov
-
-    # Activity active
-    s_act = ScreenState("th", focus="activity")
-    t_act = _tab_strip(s_act, 42, 80)
-    assert t_act.plain == " Overview  ▌ Activity (42) "
-    spans_act = [(t_act.plain[s.start:s.end], s.style) for s in t_act.spans]
-    assert (" Overview", "dim") in spans_act
-    assert ("▌ Activity (42) ", "bold cyan") in spans_act
-
-    # Fitting to narrow width
-    assert _tab_strip(s_ov, 42, 20).plain == "▌ Overview   Activi…"
-    assert _tab_strip(s_ov, 42, 10).plain == "▌ Overvie…"
 
 
 def test_w_s_move_selection_and_scroll_activity_details():
@@ -2409,17 +2383,23 @@ def test_footer_line_cost_and_split():
     parent = ThreadTelemetryNode(thread_id="p1", title="Parent", driver="codex", provider_instance_id="codex", model="m", subagents=[child])
     nav_detail = NavigationState()
     nav_detail.stack = [ScreenState(node_id="p1", focus="overview")]
-    assert _footer_line(nav_detail, parent, 100).plain == "Tab activity  $ cost  M models  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab activity  $ cost  M models  Esc back  q quit"
 
     # Overview screens: with subagents, focus == "activity"
     nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
-    assert _footer_line(nav_detail, parent, 100).plain == "Tab subagents  W/S move  E/Enter details  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I preview  $ cost  Esc back  q quit"
+
+    # Overview screens: with subagents, focus == "subagents"
+    nav_detail.stack = [ScreenState(node_id="p1", focus="subagents")]
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I preview  $ cost  Esc back  q quit"
 
     # Overview screens: without subagents
     lone = ThreadTelemetryNode(thread_id="l1", title="Lone", driver="codex", provider_instance_id="codex", model="m")
     nav_lone = NavigationState()
     nav_lone.stack = [ScreenState(node_id="l1")]
-    assert _footer_line(nav_lone, lone, 100).plain == "Tab activity  $ cost  M models  Esc back  q quit"
+    assert _footer_line(nav_lone, lone, 100).plain == "1-2 tab  Tab activity  $ cost  M models  Esc back  q quit"
 
 
 def _priced_tree():
@@ -2448,7 +2428,7 @@ def test_dollar_toggle_reaches_overview_subagents_and_activity():
     nav.stack = [ScreenState(node_id=root.thread_id)]
     text = "\n".join(_render_lines(root, nav, 40, 120))
     # Identity carries the agent's total (self + subagents): $4 + $2.
-    assert "Total $6.00 est." in text
+    assert "Total $6.00" in text
     assert "est. $" in text
 
     # On dedicated subagents tab, Cost column and kid cost are visible
@@ -2463,7 +2443,7 @@ def test_dollar_toggle_reaches_overview_subagents_and_activity():
 
     nav.measure = "tokens"
     text_tokens = "\n".join(_render_lines(root, nav, 40, 120))
-    assert "Total 1.50M tokens" in text_tokens and "Cost" not in text_tokens
+    assert "Total 1.50M" in text_tokens and "Cost" not in text_tokens
 
 
 def test_chat_list_shows_lifetime_totals_in_active_measure():
@@ -2679,9 +2659,9 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
 
     frames = [render(f) for f in capture.updates]
     assert any("1 chats ·" in f and "4.6k" in f for f in frames)
-    opened = [f for f in frames if "Terminal refactor (cli-1)" in f]
+    opened = [f for f in frames if "Today › Terminal refactor" in f]
     assert opened, "the outside chat's Overview screen opened from the period screen"
-    assert "Subagents (1)" in opened[0]
+    assert "Subagents 1" in opened[0]
     assert any("Explore code" in f for f in opened)
     assert any("Today › Terminal refactor › Explore code" in f for f in frames)
 
@@ -2849,7 +2829,7 @@ def test_home_provider_keys_switch_tab():
     assert nav.home_provider == "all"
 
 
-def test_session_overview_context_graph_has_height_limit():
+def test_session_overview_context_graph_fills_spare_height():
     from test_cli_and_ui import _graph_node
     node = _activity_node()
     node.context_samples = _graph_node([1000 * i for i in range(1, 20)], limit=200_000).context_samples
@@ -2859,12 +2839,12 @@ def test_session_overview_context_graph_has_height_limit():
     lines = _render_lines(node, nav, 80, 100)
     assert len(lines) == 80
     # Find line index of Context section and Providers & models section
-    ctx_idx = next(i for i, line in enumerate(lines) if "─ Context ─" in line)
-    pm_idx = next(i for i, line in enumerate(lines) if "─ Providers & models" in line)
+    ctx_idx = next(i for i, line in enumerate(lines) if "Context" in line)
+    pm_idx = next(i for i, line in enumerate(lines) if "Providers & models" in line)
     graph_lines = pm_idx - ctx_idx - 1
-    # Graph height is capped and reasonably sized (e.g. <= 16 lines), not ballooning to 50+ lines
-    assert 5 <= graph_lines <= 16
-    assert pm_idx < 35
+    # Graph height absorbs spare height
+    assert graph_lines > 50
+    assert pm_idx >= 70
 
 
 def test_tab_reverse_direction_on_overview_activity_subagents():
@@ -2977,7 +2957,7 @@ def test_home_chats_focus_period_keys_are_noop():
         assert nav.selected_id == "chat2"
 
 
-def test_non_home_screens_period_and_inspector_keys_are_noop():
+def test_period_keys_are_noop_outside_home_and_period_inspector_is_noop():
     from t3_telemetry.tui import ScreenState
 
     # 1. In a session (stack not empty)
@@ -2986,7 +2966,7 @@ def test_non_home_screens_period_and_inspector_keys_are_noop():
     browser_session = TelemetryBrowser(TerminalAdapter(), nav_session)
 
     assert nav_session.inspector is True
-    for key in ("a", "A", "d", "D", "h", "l", "i", "I", "LEFT", "RIGHT"):
+    for key in ("a", "A", "d", "D", "h", "l", "LEFT", "RIGHT"):
         handled = browser_session.handle_key(key)
         assert handled is True
         assert nav_session.inspector is True
