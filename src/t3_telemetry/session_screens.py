@@ -19,7 +19,6 @@ from t3_telemetry.thread_view import SESSION_PREFIX
 from t3_telemetry.tui import (
     NavigationState,
     ScreenState,
-    Viewport,
     table_geometry,
     window_start,
 )
@@ -38,15 +37,12 @@ from t3_telemetry.ui import (
     build_activity_table,
     build_provider_model_table,
     build_scopes_summary,
-    build_subagents_table,
     context_graph_lines,
     context_graph_min_height,
     format_duration,
     get_status_style,
     magnitude_text,
     provider_model_row_count,
-    render_context_graph,
-    section_rule,
     session_header,
     tab_title,
 )
@@ -119,41 +115,6 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
         cells.extend([magnitude_text(_agent_total(child, measure)), format_duration(metrics.duration_seconds)])
         table.add_row(*cells, style=SELECTED_ROW_STYLE if highlighted else "")
     return table
-
-
-def _tab_strip(screen: ScreenState, activity_count: int, width: int, subagent_count: int = 0) -> Text:
-    """Tab strip for an agent screen: Overview, Activity (N), and optionally Subagents (N)."""
-    strip = Text()
-    if subagent_count <= 0:
-        if screen.focus == "activity":
-            strip.append(" Overview", style="dim")
-            strip.append("  ")
-            strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
-        else:
-            strip.append("▌ Overview", style="bold cyan")
-            strip.append("   ")
-            strip.append(f"Activity ({activity_count}) ", style="dim")
-        return _fit(strip, width)
-
-    if screen.focus == "activity":
-        strip.append(" Overview", style="dim")
-        strip.append("  ")
-        strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
-        strip.append("  ")
-        strip.append(f"Subagents ({subagent_count}) ", style="dim")
-    elif screen.focus == "subagents":
-        strip.append(" Overview", style="dim")
-        strip.append("   ")
-        strip.append(f"Activity ({activity_count})", style="dim")
-        strip.append("  ")
-        strip.append(f"▌ Subagents ({subagent_count}) ", style="bold cyan")
-    else:
-        strip.append("▌ Overview", style="bold cyan")
-        strip.append("   ")
-        strip.append(f"Activity ({activity_count})", style="dim")
-        strip.append("   ")
-        strip.append(f"Subagents ({subagent_count}) ", style="dim")
-    return _fit(strip, width)
 
 
 def _activity_tab_body(
