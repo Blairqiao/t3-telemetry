@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from math import floor
+from math import ceil, floor
+import re
 import textwrap
 from typing import Any
 
@@ -74,21 +75,86 @@ def format_tokens(value: int | float | None) -> str:
     return f"{value / 1_000_000_000:.1f}B"
 
 
+# Chart colors: categorical hues validated on a dark terminal surface (lightness band,
+# chroma floor, colorblind separation). Glyph textures stay as a second cue.
+# Bright, saturated hues for dark terminals. Each sits on an xterm-256 cube point,
+# so terminals or multiplexers that fall back to 256 colors show the same color
+# instead of a muddier nearest match.
+CHART_BLUE = "#5fafff"
+CHART_ORANGE = "#ff875f"
+CHART_AQUA = "#5fd7af"
+CHART_YELLOW = "#ffd75f"
+CHART_MAGENTA = "#ff5faf"
+CHART_VIOLET = "#af87ff"
+CHART_NEUTRAL = "#a8a8a8"
+
+PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
+
 # Millions and billions are bold so they stand out when scanning a column.
 TOKEN_MILLIONS_STYLE = "bold"
+UNIT_MILLIONS_STYLE = f"bold {CHART_YELLOW}"
+
+MODEL_DOT = "●"
+
+
+def short_model(model: str | None) -> str:
+    """Compact model label for pills, tables, and headers."""
+    if not model:
+        return "unknown"
+    s = model.strip()
+    if not s or s.startswith("<"):
+        return "unknown"
+
+    # Rule 2: Lowercase and strip, replace whitespace/underscores with -, drop trailing -\d{8} date
+    s = s.lower()
+    s = re.sub(r"[\s_]+", "-", s)
+    s = re.sub(r"-\d{8}$", "", s)
+
+    # Rule 3: Strip one leading vendor prefix from ("claude-", "gemini-", "gpt-")
+    for prefix in ("claude-", "gemini-", "gpt-"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+
+    # Rule 4: If the rest matches ^(\d+(?:[.-]\d+)?)-([a-z][a-z0-9-]*)$ (version first), swap it to name-version
+    m4 = re.match(r"^(\d+(?:[.-]\d+)?)-([a-z][a-z0-9-]*)$", s)
+    if m4:
+        s = f"{m4.group(2)}-{m4.group(1)}"
+
+    # Rule 5: If it matches ^([a-z][a-z-]*?)-(\d+)-(\d+)$ (name then two numeric parts), rewrite it to name-N.M
+    m5 = re.match(r"^([a-z][a-z-]*?)-(\d+)-(\d+)$", s)
+    if m5:
+        s = f"{m5.group(1)}-{m5.group(2)}.{m5.group(3)}"
+
+    # Rule 6: Normalize any - between two digits inside the version to .
+    s = re.sub(r"(?<=\d)-(?=\d)", ".", s)
+
+    return s
+
+
+def model_pill(model: str | None, family: str | None = None) -> Text:
+    """Formatted model badge with provider dot and short model name."""
+    style = PROVIDER_STYLES.get(family, CHART_NEUTRAL)
+    return Text(f"{MODEL_DOT} {short_model(model)}", style=style)
 
 
 def magnitude_text(label: str) -> Text:
     """Style a formatted token label by its unit, for table and list cells.
 
-    Millions and billions are bold, thousands stay plain, and counts
-    under 1,000 are dim. Anything else ($ amounts, "syncing…", "—") is
-    returned unstyled. A trailing "~" (approximate) is kept.
+    Millions and billions carry bold digits with a colored unit letter
+    (UNIT_MILLIONS_STYLE), thousands have plain digits with a dim unit
+    letter, and counts under 1,000 are dim throughout. Anything else
+    ($ amounts, "syncing…", "—", "unpriced") is returned unstyled.
+    A trailing "~" (approximate) is kept unstyled.
     """
     core, mark = (label[:-1], "~") if label.endswith("~") else (label, "")
     text = Text()
     if core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
-        text.append(core, style=TOKEN_MILLIONS_STYLE)
+        text.append(core[:-1], style="bold")
+        text.append(core[-1], style=UNIT_MILLIONS_STYLE)
+    elif core.endswith("k") and core[:-1].replace(".", "", 1).isdigit():
+        text.append(core[:-1])
+        text.append(core[-1], style="dim")
     elif core.isdigit():
         text.append(core, style="dim")
     else:
@@ -369,20 +435,6 @@ def format_axis_tokens(value: float) -> str:
     return f"{value:g}"
 
 
-# Chart colors: categorical hues validated on a dark terminal surface (lightness band,
-# chroma floor, colorblind separation). Glyph textures stay as a second cue.
-# Bright, saturated hues for dark terminals. Each sits on an xterm-256 cube point,
-# so terminals or multiplexers that fall back to 256 colors show the same color
-# instead of a muddier nearest match.
-CHART_BLUE = "#5fafff"
-CHART_ORANGE = "#ff875f"
-CHART_AQUA = "#5fd7af"
-CHART_YELLOW = "#ffd75f"
-CHART_MAGENTA = "#ff5faf"
-CHART_VIOLET = "#af87ff"
-CHART_NEUTRAL = "#a8a8a8"
-
-PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
 
 KIND_LABELS = {"cache_read": "Cache hit", "cache_write": "Cache write", "input": "Uncached", "output": "Output"}
 KIND_STYLES = {"cache_read": CHART_BLUE, "cache_write": CHART_ORANGE, "output": CHART_AQUA, "input": CHART_YELLOW}
@@ -1430,6 +1482,583 @@ def section_rule(title: str, width: int, *, note: str = "", focused: bool = Fals
 
 def _section_rule(title: str, width: int) -> Text:
     return section_rule(title, width)
+
+
+BOX_FOCUSED_STYLE = "bold cyan"
+BOX_DIM_STYLE = "dim"
+SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def boxed(
+    lines: Sequence[str | Text],
+    width: int,
+    *,
+    title: str | Text = "",
+    note: str | Text = "",
+    footer: str | Text = "",
+    focused: bool = False,
+    height: int | None = None,
+) -> list[Text]:
+    """Rounded box with exact width and optional title, note, footer, and height.
+
+    Every returned line has cell_len == width and no_wrap=True.
+    """
+    target_height = max(2, height) if height is not None else len(lines) + 2
+    if width < 6:
+        return [Text(" " * max(0, width), no_wrap=True) for _ in range(target_height)]
+
+    border_style = BOX_FOCUSED_STYLE if focused else BOX_DIM_STYLE
+
+    # Parse title
+    has_title = False
+    title_t = Text()
+    if title:
+        if isinstance(title, Text):
+            if title.plain:
+                has_title = True
+                title_t = title.copy()
+        else:
+            title_str = str(title)
+            if title_str:
+                has_title = True
+                title_t = Text(title_str, style="bold cyan" if focused else "bold")
+
+    # Parse note
+    has_note = False
+    note_t = Text()
+    if note:
+        if isinstance(note, Text):
+            if note.plain:
+                has_note = True
+                note_t = note.copy()
+        else:
+            note_str = str(note)
+            if note_str:
+                has_note = True
+                note_t = Text(note_str, style="dim")
+
+    # Fit title and note
+    if has_title and has_note:
+        if width < title_t.cell_len + note_t.cell_len + 9:
+            avail_note = width - 9 - title_t.cell_len
+            if avail_note >= 4:
+                note_t.truncate(avail_note, overflow="ellipsis")
+            else:
+                has_note = False
+
+    if has_title and not has_note:
+        if width < title_t.cell_len + 6:
+            avail_title = width - 6
+            if avail_title >= 1:
+                title_t.truncate(avail_title, overflow="ellipsis")
+            else:
+                has_title = False
+
+    if not has_title and has_note:
+        if width < note_t.cell_len + 6:
+            avail_note = width - 6
+            if avail_note >= 4:
+                note_t.truncate(avail_note, overflow="ellipsis")
+            else:
+                has_note = False
+
+    # Top line
+    top = Text(no_wrap=True)
+    if has_title and has_note:
+        fill = width - (title_t.cell_len + note_t.cell_len + 8)
+        top.append("╭─", style=border_style)
+        top.append(" ")
+        top.append_text(title_t)
+        top.append(" ")
+        top.append("─" * fill, style=border_style)
+        top.append(" ")
+        top.append_text(note_t)
+        top.append(" ")
+        top.append("─╮", style=border_style)
+    elif has_title:
+        fill = width - (title_t.cell_len + 5)
+        top.append("╭─", style=border_style)
+        top.append(" ")
+        top.append_text(title_t)
+        top.append(" ")
+        top.append("─" * fill, style=border_style)
+        top.append("╮", style=border_style)
+    elif has_note:
+        fill = width - (note_t.cell_len + 5)
+        top.append("╭", style=border_style)
+        top.append("─" * fill, style=border_style)
+        top.append(" ")
+        top.append_text(note_t)
+        top.append(" ")
+        top.append("─╮", style=border_style)
+    else:
+        top.append("╭" + "─" * (width - 2) + "╮", style=border_style)
+
+    # Footer
+    has_footer = False
+    footer_t = Text()
+    if footer:
+        if isinstance(footer, Text):
+            if footer.plain:
+                has_footer = True
+                footer_t = footer.copy()
+        else:
+            footer_str = str(footer)
+            if footer_str:
+                has_footer = True
+                footer_t = Text(footer_str, style="dim")
+
+    if has_footer:
+        if width < footer_t.cell_len + 6:
+            avail_footer = width - 6
+            if avail_footer >= 4:
+                footer_t.truncate(avail_footer, overflow="ellipsis")
+            else:
+                has_footer = False
+
+    # Bottom line
+    bot = Text(no_wrap=True)
+    if has_footer:
+        fill = width - (footer_t.cell_len + 5)
+        bot.append("╰", style=border_style)
+        bot.append("─" * fill, style=border_style)
+        bot.append(" ")
+        bot.append_text(footer_t)
+        bot.append(" ")
+        bot.append("─╯", style=border_style)
+    else:
+        bot.append("╰" + "─" * (width - 2) + "╯", style=border_style)
+
+    # Content lines
+    content_count = target_height - 2
+    inner_width = width - 4
+    lines_to_show = list(lines[:content_count])
+    while len(lines_to_show) < content_count:
+        lines_to_show.append("")
+
+    content_rows = []
+    for line in lines_to_show:
+        if isinstance(line, Text):
+            c = line.copy()
+        elif line is not None:
+            c = Text(str(line))
+        else:
+            c = Text()
+        if c.cell_len > inner_width:
+            c.truncate(inner_width, overflow="ellipsis")
+        if c.cell_len < inner_width:
+            c.pad_right(inner_width - c.cell_len)
+        row = Text(no_wrap=True)
+        row.append("│", style=border_style)
+        row.append(" ")
+        row.append_text(c)
+        row.append(" ")
+        row.append("│", style=border_style)
+        content_rows.append(row)
+
+    return [top, *content_rows, bot]
+
+
+def hstack(
+    columns: Sequence[Sequence[str | Text]],
+    widths: Sequence[int],
+    gap: int = 1,
+) -> list[Text]:
+    """Horizontal stack of columns joined left to right.
+
+    A shorter column is padded with blank lines of widths[i].
+    Each piece is padded or truncated to its width.
+    Result length is the max column length.
+    """
+    n = len(columns)
+    if n == 0:
+        return []
+    max_len = max((len(c) for c in columns), default=0)
+    if max_len == 0:
+        return []
+
+    result = []
+    for k in range(max_len):
+        row = Text(no_wrap=True)
+        for i in range(n):
+            if i > 0 and gap > 0:
+                row.append(" " * gap)
+            w = widths[i] if i < len(widths) else 0
+            if k < len(columns[i]):
+                piece = columns[i][k]
+                cell = piece.copy() if isinstance(piece, Text) else Text(str(piece))
+            else:
+                cell = Text()
+            if w <= 0:
+                cell = Text()
+            else:
+                if cell.cell_len > w:
+                    cell.truncate(w, overflow="ellipsis")
+                if cell.cell_len < w:
+                    cell.pad_right(w - cell.cell_len)
+            row.append_text(cell)
+        result.append(row)
+    return result
+
+
+def sparkline(
+    values: Sequence[float | int | None],
+    width: int,
+    style: str = CHART_BLUE,
+) -> Text:
+    """Sparkline rendered in exactly width cells."""
+    if width <= 0:
+        return Text("", no_wrap=True)
+    n = len(values)
+    if n > width:
+        items = []
+        for i in range(width):
+            start = floor(i * n / width)
+            end = floor((i + 1) * n / width)
+            group = values[start:end]
+            non_none = [x for x in group if x is not None]
+            if not non_none:
+                items.append(None)
+            else:
+                items.append(sum(non_none))
+        pad = 0
+    else:
+        items = list(values)
+        pad = width - n
+
+    non_none_items = [x for x in items if x is not None]
+    vmax = max(non_none_items) if non_none_items else 0
+
+    res = Text(no_wrap=True)
+    if pad > 0:
+        res.append(" " * pad)
+
+    for v in items:
+        if v is None:
+            res.append(" ")
+        elif vmax <= 0 or v <= 0:
+            res.append("▁", style="dim")
+        else:
+            idx = min(7, max(0, ceil(v / vmax * 8) - 1))
+            res.append(SPARK_BLOCKS[idx], style=style)
+
+    return res
+
+
+def format_ago(ts: datetime | None, now: datetime) -> str:
+    """Relative time helper: 'now', '5m ago', '3h ago', '2d ago', or 'Nov 14'."""
+    if ts is None:
+        return "—"
+    if ts.tzinfo is None and now.tzinfo is not None:
+        ts = ts.replace(tzinfo=now.tzinfo)
+    elif ts.tzinfo is not None and now.tzinfo is None:
+        now = now.replace(tzinfo=ts.tzinfo)
+    s = max(0.0, (now - ts).total_seconds())
+    if s < 60:
+        return "now"
+    if s < 3600:
+        m = int(s // 60)
+        return f"{m}m ago"
+    if s < 86400:
+        h = int(s // 3600)
+        return f"{h}h ago"
+    if s < 30 * 86400:
+        d = int(s // 86400)
+        return f"{d}d ago"
+    return f"{ts.astimezone(now.tzinfo):%b %d}"
+
+
+def usage_card_lines(
+    stats: UsageStats | None,
+    measure: str,
+    width: int,
+    *,
+    title: str,
+    date_label: str,
+    spark: Sequence[float | None],
+    focused: bool,
+    selected: bool,
+) -> list[Text]:
+    """Usage card for period summaries (5 lines, boxed)."""
+    iw = max(0, width - 4)
+
+    title_str = f"▶ {title}" if selected else title
+    if selected and focused:
+        title_style = "bold cyan"
+    elif selected:
+        title_style = "bold"
+    else:
+        title_style = "dim"
+    box_title = Text(title_str, style=title_style)
+
+    if stats is not None:
+        cost_obj = getattr(stats, "cost", None)
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+        tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+        val = cost_total if measure == "usd" else tokens_total
+        total_str = format_measure(val, measure)
+        line1 = magnitude_text(total_str)
+        thinking = getattr(stats, "thinking_tokens", 0) or 0
+        if thinking > 0:
+            think_str = f"think {format_tokens(thinking)}"
+            if line1.cell_len + 1 + len(think_str) <= iw:
+                pad = iw - line1.cell_len - len(think_str)
+                line1.append(" " * pad)
+                line1.append(think_str, style="dim")
+    else:
+        line1 = magnitude_text("…")
+
+    if stats is not None:
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_obj = getattr(stats, "cost", None)
+        values = _kind_values_of(tokens_obj, cost_obj, measure)
+        line2 = kind_bar_line(values, iw)
+    else:
+        line2 = Text("░" * iw, style="dim")
+
+    line3 = sparkline(spark, iw)
+
+    return boxed(
+        [line1, line2, line3],
+        width=width,
+        title=box_title,
+        note=date_label,
+        focused=selected and focused,
+        height=5,
+    )
+
+
+def usage_row_line(
+    label: str,
+    date_label: str,
+    stats: UsageStats | None,
+    measure: str,
+    width: int,
+    *,
+    pointed: bool,
+    focused: bool,
+) -> Text:
+    """Compact usage row for narrow layouts."""
+    line = Text()
+    pointer_style = "bold cyan" if focused else "dim"
+    line.append("▶ " if pointed else "  ", style=pointer_style)
+    line.append(label.ljust(11))
+
+    if stats is not None:
+        cost_obj = getattr(stats, "cost", None)
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+        tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+        val = cost_total if measure == "usd" else tokens_total
+        total_str = format_measure(val, measure)
+    else:
+        total_str = "…"
+    total_text = magnitude_text(total_str)
+
+    if date_label and (line.cell_len + len(date_label) + total_text.cell_len + 2 <= width):
+        line.append(date_label, style="dim")
+
+    left_len = line.cell_len
+    gap = width - left_len - total_text.cell_len
+
+    if gap >= 6:
+        bar_w = gap - 2
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_obj = getattr(stats, "cost", None)
+        values = _kind_values_of(tokens_obj, cost_obj, measure) if stats is not None else {}
+        bar = kind_bar_line(values, bar_w)
+        line.append(" ")
+        line.append_text(bar)
+        line.append(" ")
+    else:
+        line.append(" " * max(0, gap))
+
+    line.append_text(total_text)
+
+    if line.cell_len > width:
+        line.truncate(width, overflow="ellipsis")
+    elif line.cell_len < width:
+        line.append(" " * (width - line.cell_len))
+    line.no_wrap = True
+
+    if pointed and focused:
+        line.stylize(SELECTED_ROW_STYLE)
+
+    return line
+
+
+def inspector_lines(
+    *,
+    title: str,
+    status: str | None,
+    model: str | None,
+    family: str | None,
+    reasoning: str | None,
+    created_at: str | None,
+    usage: Any | None,
+    measure: str,
+    width: int,
+    height: int,
+    now: datetime,
+) -> list[Text]:
+    """Thread usage inspector card (boxed to height lines)."""
+    iw = max(0, width - 4)
+    content: list[Text] = []
+
+    # 1. title, bold, truncated
+    line1 = Text(title, style="bold")
+    line1.no_wrap = True
+    line1.truncate(iw, overflow="ellipsis")
+    content.append(line1)
+
+    # 2. model_pill(model, family) + dim " · {family}" + (dim " · reasoning {reasoning}" when given)
+    line2 = model_pill(model, family)
+    if family:
+        line2.append(f" · {family}", style="dim")
+    if reasoning:
+        line2.append(f" · reasoning {reasoning}", style="dim")
+    line2.no_wrap = True
+    content.append(line2)
+
+    # 3. Status word styled with get_status_style(status) + dim " · created {created}"
+    #    (from created_at ISO: datetime.fromisoformat(created_at.replace("Z","+00:00")) formatted %b %d;
+    #     skipped when missing or unparseable) + dim " · active {format_ago(usage.last_ts, now)}" when usage has last_ts.
+    line3 = Text()
+    if status:
+        line3.append(status, style=get_status_style(status))
+    if created_at:
+        try:
+            dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            created_str = dt.strftime("%b %d")
+            sep = " · " if line3.plain else ""
+            line3.append(f"{sep}created {created_str}", style="dim")
+        except (ValueError, TypeError):
+            pass
+    last_ts = getattr(usage, "last_ts", None) if usage is not None else None
+    if last_ts is not None:
+        ago_str = format_ago(last_ts, now)
+        sep = " · " if line3.plain else ""
+        line3.append(f"{sep}active {ago_str}", style="dim")
+    line3.no_wrap = True
+    content.append(line3)
+
+    # 4. A blank line
+    content.append(Text(""))
+
+    # 5. When usage is None: one italic dim "No usage recorded" line, then stop.
+    if usage is None:
+        content.append(Text("No usage recorded", style="italic dim"))
+        return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
+
+    # Otherwise, four kind rows in order cache_read, cache_write, input, output.
+    bw = max(4, iw - 12 - 10)
+    tokens_obj = getattr(usage, "tokens", None)
+    tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+    if tokens_obj and not hasattr(tokens_obj, "total"):
+        tokens_total = (
+            getattr(tokens_obj, "input_tokens", 0)
+            + getattr(tokens_obj, "cache_read_tokens", 0)
+            + getattr(tokens_obj, "cache_creation_tokens", 0)
+            + getattr(tokens_obj, "output_tokens", 0)
+        )
+
+    cost_obj = getattr(usage, "cost", None)
+    cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+    if cost_obj and not hasattr(cost_obj, "total"):
+        cost_total = (
+            getattr(cost_obj, "input", 0.0)
+            + getattr(cost_obj, "cache_read", 0.0)
+            + getattr(cost_obj, "cache_write", 0.0)
+            + getattr(cost_obj, "output", 0.0)
+        )
+
+    kind_tokens_map = {
+        "cache_read": getattr(tokens_obj, "cache_read_tokens", 0) if tokens_obj else 0,
+        "cache_write": getattr(tokens_obj, "cache_creation_tokens", 0) if tokens_obj else 0,
+        "input": getattr(tokens_obj, "input_tokens", 0) if tokens_obj else 0,
+        "output": getattr(tokens_obj, "output_tokens", 0) if tokens_obj else 0,
+    }
+
+    kinds_order = ("cache_read", "cache_write", "input", "output")
+    for k in kinds_order:
+        k_tok = kind_tokens_map[k]
+        share = k_tok / tokens_total if tokens_total > 0 else 0.0
+        filled = min(bw, max(0, round(share * bw)))
+
+        if measure == "usd":
+            k_cost = getattr(cost_obj, k, 0.0) if cost_obj else 0.0
+            val_text = Text(format_usd(k_cost))
+        else:
+            val_text = magnitude_text(format_tokens(k_tok))
+
+        row = Text()
+        row.append(KIND_LABELS[k].ljust(12))
+        row.append(KIND_GLYPHS[k] * filled, style=KIND_STYLES[k])
+        row.append("░" * (bw - filled), style="dim")
+        pad = max(1, iw - 12 - bw - val_text.cell_len)
+        row.append(" " * pad)
+        row.append_text(val_text)
+        row.no_wrap = True
+        content.append(row)
+
+    # 6. When usage.thinking_tokens > 0: a dim "  of which thinking" row with its value.
+    thinking = getattr(usage, "thinking_tokens", 0) or 0
+    if thinking > 0:
+        th_val = format_tokens(thinking)
+        th_row = Text()
+        th_row.append("  of which thinking", style="dim")
+        pad = max(1, iw - 19 - len(th_val))
+        th_row.append(" " * pad)
+        th_row.append(th_val, style="dim")
+        th_row.no_wrap = True
+        content.append(th_row)
+
+    # 7. A Total row (bold label) with tokens. Then an Est. cost row with format_usd(usage.cost.total)
+    #    (show "unpriced" when the total is 0 and usage.cost.unpriced_tokens). Then Steps with f"{usage.steps:,}".
+    tot_row = Text()
+    tot_row.append("Total", style="bold")
+    tot_val = magnitude_text(format_tokens(tokens_total))
+    pad = max(1, iw - 5 - tot_val.cell_len)
+    tot_row.append(" " * pad)
+    tot_row.append_text(tot_val)
+    tot_row.no_wrap = True
+    content.append(tot_row)
+
+    unpriced_tokens = getattr(cost_obj, "unpriced_tokens", 0) if cost_obj else 0
+    if cost_total == 0 and unpriced_tokens:
+        cost_str = "unpriced"
+    else:
+        cost_str = format_usd(cost_total)
+    cost_row = Text()
+    cost_row.append("Est. cost")
+    pad = max(1, iw - 9 - len(cost_str))
+    cost_row.append(" " * pad)
+    cost_row.append(cost_str)
+    cost_row.no_wrap = True
+    content.append(cost_row)
+
+    steps = getattr(usage, "steps", 0) or 0
+    steps_str = f"{steps:,}"
+    steps_row = Text()
+    steps_row.append("Steps")
+    pad = max(1, iw - 5 - len(steps_str))
+    steps_row.append(" " * pad)
+    steps_row.append(steps_str)
+    steps_row.no_wrap = True
+    content.append(steps_row)
+
+    # 8. A blank line, then "Last 14 days " dim + sparkline(usage.recent_days, iw - 13) when usage.recent_days is non-empty.
+    recent_days = getattr(usage, "recent_days", None)
+    if recent_days:
+        content.append(Text(""))
+        spark_row = Text()
+        spark_row.append("Last 14 days ", style="dim")
+        spark_row.append_text(sparkline(recent_days, max(0, iw - 13)))
+        spark_row.no_wrap = True
+        content.append(spark_row)
+
+    return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
 
 
 ORDERED_TIMELINE_KINDS = [
