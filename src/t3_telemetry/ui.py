@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from math import floor
+from math import ceil, floor
 import textwrap
 from typing import Any
 
@@ -1430,6 +1430,290 @@ def section_rule(title: str, width: int, *, note: str = "", focused: bool = Fals
 
 def _section_rule(title: str, width: int) -> Text:
     return section_rule(title, width)
+
+
+BOX_FOCUSED_STYLE = "bold cyan"
+BOX_DIM_STYLE = "dim"
+SPARK_BLOCKS = "▁▂▃▄▅▆▇█"
+
+
+def boxed(
+    lines: Sequence[str | Text],
+    width: int,
+    *,
+    title: str | Text = "",
+    note: str | Text = "",
+    footer: str | Text = "",
+    focused: bool = False,
+    height: int | None = None,
+) -> list[Text]:
+    """Rounded box with exact width and optional title, note, footer, and height.
+
+    Every returned line has cell_len == width and no_wrap=True.
+    """
+    target_height = max(2, height) if height is not None else len(lines) + 2
+    if width < 6:
+        return [Text(" " * max(0, width), no_wrap=True) for _ in range(target_height)]
+
+    border_style = BOX_FOCUSED_STYLE if focused else BOX_DIM_STYLE
+
+    # Parse title
+    has_title = False
+    title_t = Text()
+    if title:
+        if isinstance(title, Text):
+            if title.plain:
+                has_title = True
+                title_t = title.copy()
+        else:
+            title_str = str(title)
+            if title_str:
+                has_title = True
+                title_t = Text(title_str, style="bold cyan" if focused else "bold")
+
+    # Parse note
+    has_note = False
+    note_t = Text()
+    if note:
+        if isinstance(note, Text):
+            if note.plain:
+                has_note = True
+                note_t = note.copy()
+        else:
+            note_str = str(note)
+            if note_str:
+                has_note = True
+                note_t = Text(note_str, style="dim")
+
+    # Fit title and note
+    if has_title and has_note:
+        if width < title_t.cell_len + note_t.cell_len + 9:
+            avail_note = width - 9 - title_t.cell_len
+            if avail_note >= 4:
+                note_t.truncate(avail_note, overflow="ellipsis")
+            else:
+                has_note = False
+
+    if has_title and not has_note:
+        if width < title_t.cell_len + 6:
+            avail_title = width - 6
+            if avail_title >= 1:
+                title_t.truncate(avail_title, overflow="ellipsis")
+            else:
+                has_title = False
+
+    if not has_title and has_note:
+        if width < note_t.cell_len + 6:
+            avail_note = width - 6
+            if avail_note >= 4:
+                note_t.truncate(avail_note, overflow="ellipsis")
+            else:
+                has_note = False
+
+    # Top line
+    top = Text(no_wrap=True)
+    if has_title and has_note:
+        fill = width - (title_t.cell_len + note_t.cell_len + 8)
+        top.append("╭─", style=border_style)
+        top.append(" ")
+        top.append_text(title_t)
+        top.append(" ")
+        top.append("─" * fill, style=border_style)
+        top.append(" ")
+        top.append_text(note_t)
+        top.append(" ")
+        top.append("─╮", style=border_style)
+    elif has_title:
+        fill = width - (title_t.cell_len + 5)
+        top.append("╭─", style=border_style)
+        top.append(" ")
+        top.append_text(title_t)
+        top.append(" ")
+        top.append("─" * fill, style=border_style)
+        top.append("╮", style=border_style)
+    elif has_note:
+        fill = width - (note_t.cell_len + 5)
+        top.append("╭", style=border_style)
+        top.append("─" * fill, style=border_style)
+        top.append(" ")
+        top.append_text(note_t)
+        top.append(" ")
+        top.append("─╮", style=border_style)
+    else:
+        top.append("╭" + "─" * (width - 2) + "╮", style=border_style)
+
+    # Footer
+    has_footer = False
+    footer_t = Text()
+    if footer:
+        if isinstance(footer, Text):
+            if footer.plain:
+                has_footer = True
+                footer_t = footer.copy()
+        else:
+            footer_str = str(footer)
+            if footer_str:
+                has_footer = True
+                footer_t = Text(footer_str, style="dim")
+
+    if has_footer:
+        if width < footer_t.cell_len + 6:
+            avail_footer = width - 6
+            if avail_footer >= 4:
+                footer_t.truncate(avail_footer, overflow="ellipsis")
+            else:
+                has_footer = False
+
+    # Bottom line
+    bot = Text(no_wrap=True)
+    if has_footer:
+        fill = width - (footer_t.cell_len + 5)
+        bot.append("╰", style=border_style)
+        bot.append("─" * fill, style=border_style)
+        bot.append(" ")
+        bot.append_text(footer_t)
+        bot.append(" ")
+        bot.append("─╯", style=border_style)
+    else:
+        bot.append("╰" + "─" * (width - 2) + "╯", style=border_style)
+
+    # Content lines
+    content_count = target_height - 2
+    inner_width = width - 4
+    lines_to_show = list(lines[:content_count])
+    while len(lines_to_show) < content_count:
+        lines_to_show.append("")
+
+    content_rows = []
+    for line in lines_to_show:
+        if isinstance(line, Text):
+            c = line.copy()
+        elif line is not None:
+            c = Text(str(line))
+        else:
+            c = Text()
+        if c.cell_len > inner_width:
+            c.truncate(inner_width, overflow="ellipsis")
+        if c.cell_len < inner_width:
+            c.pad_right(inner_width - c.cell_len)
+        row = Text(no_wrap=True)
+        row.append("│", style=border_style)
+        row.append(" ")
+        row.append_text(c)
+        row.append(" ")
+        row.append("│", style=border_style)
+        content_rows.append(row)
+
+    return [top, *content_rows, bot]
+
+
+def hstack(
+    columns: Sequence[Sequence[str | Text]],
+    widths: Sequence[int],
+    gap: int = 1,
+) -> list[Text]:
+    """Horizontal stack of columns joined left to right.
+
+    A shorter column is padded with blank lines of widths[i].
+    Each piece is padded or truncated to its width.
+    Result length is the max column length.
+    """
+    n = len(columns)
+    if n == 0:
+        return []
+    max_len = max((len(c) for c in columns), default=0)
+    if max_len == 0:
+        return []
+
+    result = []
+    for k in range(max_len):
+        row = Text(no_wrap=True)
+        for i in range(n):
+            if i > 0 and gap > 0:
+                row.append(" " * gap)
+            w = widths[i] if i < len(widths) else 0
+            if k < len(columns[i]):
+                piece = columns[i][k]
+                cell = piece.copy() if isinstance(piece, Text) else Text(str(piece))
+            else:
+                cell = Text()
+            if w <= 0:
+                cell = Text()
+            else:
+                if cell.cell_len > w:
+                    cell.truncate(w, overflow="ellipsis")
+                if cell.cell_len < w:
+                    cell.pad_right(w - cell.cell_len)
+            row.append_text(cell)
+        result.append(row)
+    return result
+
+
+def sparkline(
+    values: Sequence[float | int | None],
+    width: int,
+    style: str = CHART_BLUE,
+) -> Text:
+    """Sparkline rendered in exactly width cells."""
+    if width <= 0:
+        return Text("", no_wrap=True)
+    n = len(values)
+    if n > width:
+        items = []
+        for i in range(width):
+            start = floor(i * n / width)
+            end = floor((i + 1) * n / width)
+            group = values[start:end]
+            non_none = [x for x in group if x is not None]
+            if not non_none:
+                items.append(None)
+            else:
+                items.append(sum(non_none))
+        pad = 0
+    else:
+        items = list(values)
+        pad = width - n
+
+    non_none_items = [x for x in items if x is not None]
+    vmax = max(non_none_items) if non_none_items else 0
+
+    res = Text(no_wrap=True)
+    if pad > 0:
+        res.append(" " * pad)
+
+    for v in items:
+        if v is None:
+            res.append(" ")
+        elif vmax <= 0 or v <= 0:
+            res.append("▁", style="dim")
+        else:
+            idx = min(7, max(0, ceil(v / vmax * 8) - 1))
+            res.append(SPARK_BLOCKS[idx], style=style)
+
+    return res
+
+
+def format_ago(ts: datetime | None, now: datetime) -> str:
+    """Relative time helper: 'now', '5m ago', '3h ago', '2d ago', or 'Nov 14'."""
+    if ts is None:
+        return "—"
+    if ts.tzinfo is None and now.tzinfo is not None:
+        ts = ts.replace(tzinfo=now.tzinfo)
+    elif ts.tzinfo is not None and now.tzinfo is None:
+        now = now.replace(tzinfo=ts.tzinfo)
+    s = max(0.0, (now - ts).total_seconds())
+    if s < 60:
+        return "now"
+    if s < 3600:
+        m = int(s // 60)
+        return f"{m}m ago"
+    if s < 86400:
+        h = int(s // 3600)
+        return f"{h}h ago"
+    if s < 30 * 86400:
+        d = int(s // 86400)
+        return f"{d}d ago"
+    return f"{ts.astimezone(now.tzinfo):%b %d}"
 
 
 ORDERED_TIMELINE_KINDS = [
