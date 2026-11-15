@@ -652,11 +652,13 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         models = "M fewer models" if nav.models_expanded else "M models"
         keys = f"W/S move  E/Enter open thread  {money}  {models}  G split  Esc home  q quit"
     else:
-        chats = "M T3 chats" if nav.chats_tab == "external" else "M other chats"
-        if nav.chats_tab == "external" and nav.home_focus == "threads":
-            keys = f"1-4 provider  Tab section  {chats}  {money}  q quit"  # the summary has nothing to move to or open
+        if nav.home_focus == "usage":
+            keys = f"1-4 provider  Tab chats  A/D period  E/Enter open  {money}  q quit"
+        elif nav.chats_tab == "external":
+            keys = f"1-4 provider  Tab usage  M T3 chats  {money}  q quit"
         else:
-            keys = f"1-4 provider  Tab section  W/S move  E/Enter open  {chats}  {money}  q quit"
+            inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
+            keys = f"1-4 provider  Tab usage  W/S move  E/Enter open  M other chats{inspector}  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")

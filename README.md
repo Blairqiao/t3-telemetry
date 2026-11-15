@@ -74,9 +74,9 @@ Press `$` to switch between tokens and estimated USD. Costs are **estimates at A
 
 ## 5-hour and weekly limits
 
-The top header on every screen displays a compact limits strip across all configured providers (for example, `Claude 43% 2h 10m (wk 20%)  ·  Codex --%  ·  Gemini - Main 74% 4h 10m (wk 41%)`). On narrow screens or split panes, the 5h countdowns are dropped first, then the weekly shares, to keep the strip on a single line (`Claude 43%  ·  Codex --%  ·  Gemini - Main 74%`).
+The top header on period and session screens displays a compact limits strip across all configured providers (for example, `Claude 43% 2h 10m (wk 20%)  ·  Codex --%  ·  Gemini - Main 74% 4h 10m (wk 41%)`). On narrow screens or split panes, the 5h countdowns are dropped first, then the weekly shares, to keep the strip on a single line (`Claude 43%  ·  Codex --%  ·  Gemini - Main 74%`).
 
-The Home screen also includes a dedicated **Limits** section with one row per provider account showing the used share of the current 5-hour window, a visual bar, and when the window resets, followed by the same for the weekly window when the provider reports one. Narrow terminals drop the weekly reset time, then the weekly bar, then the weekly window, before touching the 5h countdown.
+The Home screen includes a dedicated boxed **Limits** panel with one row per provider account showing the used share of the current 5-hour window, a visual bar, and when the window resets, followed by the same for the weekly window when the provider reports one. Narrow terminals drop the weekly reset time, then the weekly bar, then the weekly window, before touching the 5h countdown. When terminal height is constrained, this box is omitted to preserve space for the chats list.
 
 Weekly windows come from the same sources as the 5h ones: Claude's `seven_day` / `weekly_all` window (per-model `weekly_scoped` caps are skipped), Codex's 10080-minute window, and agy's `weekly` buckets (only in groups that also have a 5h bucket, so a single model's own weekly cap doesn't pin the reading at 100%). `t3-top --limits` prints the same rows to standard output (combine with `--json` for machine-readable output).
 
@@ -184,10 +184,13 @@ t3-top --max-steps 15
 
 The bottom footer dynamically reflects the available keys for the current screen and focus:
 
-- **Tab**: Switch between Usage and Chats on Home (`Tab section`), toggle between the **Overview** and **Activity** tabs in a session (`Tab activity` / `Tab overview`), or switch between page and actions in activity details (`Tab actions` / `Tab page`).
+- **1-4**: Switch provider filter tab on Home (`1-4 provider`: All, Claude, Codex, Antigravity).
+- **Tab**: Switch between Usage and Chats on Home (`Tab chats` when Usage focused, `Tab usage` when Chats focused), toggle between the **Overview** and **Activity** tabs in a session (`Tab activity` / `Tab overview`), or switch between page and actions in activity details (`Tab actions` / `Tab page`).
+- **A / D** (or **← / →**, **h / l**): When Usage is focused on Home, move selection across calendar periods (`A/D period`).
 - **W / S** (or **Up / Down**, **k / j**): Move selection in lists (`W/S move`), scroll details (`W/S scroll`), or select an action item (`W/S select`).
 - **E / Enter**: Open selected chat thread or period (`E/Enter open`), open top thread on period screens (`E/Enter open thread`), drill into child subagent on Overview (`E/Enter open subagent`), open activity details on Activity tab (`E/Enter details`), or expand full action text (`E/Enter full text`).
 - **$** or **c**: Toggle usage numbers between token counts and estimated USD cost (`$ tokens` / `$ cost`).
+- **I**: Toggle the Inspector side pane in the chats box on Home (`I inspector`), available when terminal inner width is at least 110 columns.
 - **P**: Toggle prompt expansion in activity details (`P prompt`).
 - **M**: On Home, switch the Chats section between **T3** chats and the **Other** chats summary (`M other chats` / `M T3 chats`). Elsewhere, expand or collapse per-model rows in the Providers & models tables on the session Overview and period screens (`M models` / `M fewer models`). Collapsed, a provider with several models is one row of totals (`▸ Claude · 2 models`); expanded, the provider row is a label (`▾`) and each model gets its own row, as space allows.
 - **G**: Switch period chart between provider and scope splits (`G split`).
@@ -231,10 +234,13 @@ t3-top th-root-alpha --json
 
 Live watch mode provides an interactive terminal browser with full keyboard navigation across root application threads, session tabs, and subagent trees:
 
-- Up / Down, k / j, or W / S: Move selection in the home T3 or Other chat list or Usage periods (`W/S move`), select top threads on a period screen (`W/S move`), move child subagent selection on the session Overview tab when subagents are present (`W/S move`), select activity entries on the session Activity tab (`W/S move`), scroll open activity details (`W/S scroll`), or select an action item when the actions list is focused (`W/S select`).
-- Tab: Switch between Usage and Chats sections on the home screen (`Tab section`), toggle between the **Overview** and **Activity** tabs in a session (`Tab activity` from Overview, `Tab overview` from Activity), or switch focus between the page and actions list in activity details (`Tab actions` / `Tab page`).
+- 1 through 4: Switch the provider filter tab on the home screen border (`1-4 provider`: All, Claude, Codex, Antigravity).
+- Up / Down, k / j, or W / S: Move selection in the home T3 chat list (`W/S move`), select top threads on a period screen (`W/S move`), move child subagent selection on the session Overview tab when subagents are present (`W/S move`), select activity entries on the session Activity tab (`W/S move`), scroll open activity details (`W/S scroll`), or select an action item when the actions list is focused (`W/S select`).
+- Left / Right, h / l, or A / D: Move selection across usage periods (Today, This week, This month) when the Usage section is focused on Home (`A/D period`).
+- Tab: Switch between Usage and Chats sections on the home screen (`Tab chats` when Usage is focused, `Tab usage` when Chats is focused), toggle between the **Overview** and **Activity** tabs in a session (`Tab activity` from Overview, `Tab overview` from Activity), or switch focus between the page and actions list in activity details (`Tab actions` / `Tab page`).
 - E or Enter: Open the session screen for the selected app thread or period screen for a selected usage period (`E/Enter open`), open a top thread from a period screen (`E/Enter open thread`), drill down into a highlighted child subagent on the Overview tab (`E/Enter open subagent`), open details for the selected activity entry on the Activity tab (`E/Enter details`), drill into a linked child subagent in a launch activity detail (`E/Enter open subagent`), or open full text for a selected action item (`E/Enter full text`).
 - $ or c: Toggle all usage numbers between token counts and estimated USD cost (`$ tokens` / `$ cost`).
+- I: Toggle the Inspector side pane in the chats box on Home (`I inspector`), available when terminal inner width is at least 110 columns.
 - M: On the home screen, switch Chats between T3 chats and the Other chats summary (`M other chats` / `M T3 chats`). On session and period screens, expand or collapse per-model rows in Providers & models tables (`M models` / `M fewer models`).
 - P: Toggle prompt expansion in activity details (`P prompt`).
 - G: Switch the period usage chart between provider and scope splits (`G split`).
@@ -246,11 +252,14 @@ Live watch mode provides an interactive terminal browser with full keyboard navi
 The browser supports hierarchical navigation across primary view levels:
 
 1. Home screen: Combines real-time workspace activity, aggregated token usage, and recent chats:
-   - Limits section: Displays each provider account's 5-hour and weekly rate-limit windows: used share of each window, a visual bar, and the reset time or countdown. When terminal height is constrained, this section is omitted to preserve space for the chats list.
-   - Usage section: Displays token consumption across local calendar periods: Today, This week (starting Monday), and This month, along with each period's date range. Totals sum input + cache read + cache creation + output tokens across all threads. The usage report is cached and refreshes at most every 5 seconds, in the background so keys stay responsive; a failed read is retried after the same 5 seconds. Pressing Tab toggles focus between the Usage and Chats sections; Up / Down selects a period, and Enter opens the period screen.
-   - Chats section: Two views, `T3 (n)` and `Other (n)`, switched with `M`.
-     - **T3 chats**: Root application threads ordered by most recent update, with model labels and status-colored titles.
+   - Header metrics: Top header displays `t3-top` alongside live workspace metrics: today's total usage, usage this hour, running/idle thread status, background syncing indicator, and the current date.
+   - Provider tabs: Outer panel border features provider filter tabs (`1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity`) switched with keys `1`–`4` to filter both usage and chat lists.
+   - Limits box: Dedicated boxed panel (`Limits · 5h · week`) displaying each provider account's 5-hour and weekly rate-limit windows: used share of each window, a visual bar, and the reset time or countdown. When terminal height is constrained, this box is omitted to preserve space for the chats list.
+   - Usage cards: Displays token consumption across local calendar periods: Today, This week (starting Monday), and This month, along with each period's date range. When terminal inner width is at least 72 columns, usage is displayed as three side-by-side cards with proportional bars and sparklines; under 72 columns, it falls back to a compact row list. Pressing Tab switches focus to the Chats section (`Tab chats`). When Usage is focused, navigate periods horizontally with `A / D` (or `← / →`, `h / l`), and press `Enter` to open the selected period screen.
+   - Chats box: Boxed chats section with inline border tabs (`● T3 n ─ ○ Other n`), switched with `M`. Pressing Tab switches focus to the Usage section (`Tab usage`).
+     - **T3 chats**: Root application threads ordered by most recent update, with tinted model pills (e.g. `● opus-5.5`), status-colored titles, and lifetime token or cost usage. Navigate with `W / S` (or `Up / Down`, `k / j`) and press `Enter` to open.
      - **Other chats**: Chats run outside T3 (`claude`, `codex` or `agy` in a terminal, or an SDK call), compressed to one lifetime total per provider plus a grand total, in tokens or estimated USD (`$`). A provider whose models have no list price reads `unpriced` and adds nothing to the dollar total. A session T3 started is never counted here, even when its thread record is gone. Individual outside chats still appear in a period screen's Top threads, and Enter opens them with the same Overview and Activity screens a T3 chat has. Antigravity sessions are marked T3 or CLI by the folder their file is in.
+     - **Inspector**: When the terminal provides at least 110 inner columns (`width - 4 >= 110`), pressing `I` toggles a side Inspector pane in the chats box showing title, provider thread status, model, provider family, reasoning/thinking level, creation time, and usage for the selected chat.
 2. Period screen: Detailed breakdown for a selected calendar period (Today, This week, or This month):
    - Breakdown: A headline, the token-mix bar, then a grid with one column per token kind (in bar order) plus Total, and rows for amount and share. Below it, the key figures (Cost, Subagents, Top model, Cache hit, Large context) sit in aligned name/value columns.
    - Usage over time: Stacked bar chart broken into hourly buckets (Today) or daily buckets (This week and This month; merged when terminal width requires). Bars stack provider tokens with distinct glyphs and colors: Claude (`█`, dark orange), Codex (`▓`, green), Antigravity (`▒`, medium purple), and Other (`░`, grey). A legend displays each provider's color and total tokens. Axis labels are evenly spaced, each under its own bar. Future time buckets display `·`.
