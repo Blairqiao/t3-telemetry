@@ -11,7 +11,7 @@ import textwrap
 from typing import Any
 
 from rich import box
-from rich.console import Group
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -181,6 +181,10 @@ def format_duration(seconds: float | None) -> str:
         return "0.0s"
     if seconds < 60:
         return f"{seconds:.1f}s"
+    if seconds >= 3600:
+        h = int(seconds // 3600)
+        m = int((seconds % 3600) // 60)
+        return f"{h}h{m:02d}m"
     m = int(seconds // 60)
     s = int(seconds % 60)
     return f"{m}m{s:02d}s"
@@ -1699,6 +1703,46 @@ def hstack(
             row.append_text(cell)
         result.append(row)
     return result
+
+
+def tab_title(tabs: Sequence[tuple[str, str]], active: str) -> Text:
+    """Border tabs. tabs = [(key, label)]; renders ' 1 ● Overview │ 2 Activity 23 │ 3 Subagents 3 '.
+
+    Digit = 1-based position. Active: '{n} ● {label}' bold cyan; others '{n} {label}' dim; ' │ ' dim separators;
+    one leading and one trailing space. Same look as cli._provider_tabs_title.
+    """
+    if not tabs:
+        return Text("")
+    title = Text()
+    title.append(" ")
+    for i, (key, label) in enumerate(tabs, 1):
+        if i > 1:
+            title.append(" │ ", style="dim")
+        is_active = key == active
+        if is_active:
+            title.append(f"{i} ● {label}", style="bold cyan")
+        else:
+            title.append(f"{i} {label}", style="dim")
+    title.append(" ")
+    return title
+
+
+def renderable_lines(renderable: Any, width: int) -> list[Text]:
+    """Render any Rich renderable at `width` into styled Text lines, each padded/truncated to exactly width, no_wrap=True."""
+    console = Console(width=width, force_terminal=True, color_system="truecolor", record=False)
+    lines = console.render_lines(renderable, console.options.update(width=width, height=None), pad=True)
+    out: list[Text] = []
+    for line in lines:
+        t = Text(no_wrap=True)
+        for seg in line:
+            t.append(seg.text, style=seg.style)
+        if t.cell_len < width:
+            t.pad_right(width - t.cell_len)
+        elif t.cell_len > width:
+            t.truncate(width)
+        t.no_wrap = True
+        out.append(t)
+    return out
 
 
 def sparkline(

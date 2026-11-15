@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import pytest
+from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.prices import CostBreakdown
@@ -21,8 +22,10 @@ from t3_telemetry.ui import (
     inspector_lines,
     magnitude_text,
     model_pill,
+    renderable_lines,
     short_model,
     sparkline,
+    tab_title,
     usage_card_lines,
     usage_row_line,
 )
@@ -580,6 +583,98 @@ def test_inspector_lines():
     assert len(lines_usd) == 18
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
+
+
+def test_tab_title():
+    # Empty tabs
+    assert tab_title([], "overview").plain == ""
+    assert len(tab_title([], "overview").spans) == 0
+
+    # 2 tabs
+    tabs2 = [("overview", "Overview"), ("activity", "Activity")]
+    res2_active0 = tab_title(tabs2, "overview")
+    assert res2_active0.plain == " 1 ● Overview │ 2 Activity "
+    spans2_0 = [(res2_active0.plain[s.start:s.end], s.style) for s in res2_active0.spans]
+    assert spans2_0 == [
+        ("1 ● Overview", "bold cyan"),
+        (" │ ", "dim"),
+        ("2 Activity", "dim"),
+    ]
+
+    res2_active1 = tab_title(tabs2, "activity")
+    assert res2_active1.plain == " 1 Overview │ 2 ● Activity "
+    spans2_1 = [(res2_active1.plain[s.start:s.end], s.style) for s in res2_active1.spans]
+    assert spans2_1 == [
+        ("1 Overview", "dim"),
+        (" │ ", "dim"),
+        ("2 ● Activity", "bold cyan"),
+    ]
+
+    # 3 tabs
+    tabs3 = [("overview", "Overview"), ("activity", "Activity 23"), ("subagents", "Subagents 3")]
+    res3 = tab_title(tabs3, "activity")
+    assert res3.plain == " 1 Overview │ 2 ● Activity 23 │ 3 Subagents 3 "
+    spans3 = [(res3.plain[s.start:s.end], s.style) for s in res3.spans]
+    assert spans3 == [
+        ("1 Overview", "dim"),
+        (" │ ", "dim"),
+        ("2 ● Activity 23", "bold cyan"),
+        (" │ ", "dim"),
+        ("3 Subagents 3", "dim"),
+    ]
+
+    # 3 tabs with active on first
+    res3_first = tab_title(tabs3, "overview")
+    assert res3_first.plain == " 1 ● Overview │ 2 Activity 23 │ 3 Subagents 3 "
+    spans3_first = [(res3_first.plain[s.start:s.end], s.style) for s in res3_first.spans]
+    assert spans3_first == [
+        ("1 ● Overview", "bold cyan"),
+        (" │ ", "dim"),
+        ("2 Activity 23", "dim"),
+        (" │ ", "dim"),
+        ("3 Subagents 3", "dim"),
+    ]
+
+    # No active tab match
+    res_none = tab_title(tabs2, "none")
+    assert res_none.plain == " 1 Overview │ 2 Activity "
+    spans_none = [(res_none.plain[s.start:s.end], s.style) for s in res_none.spans]
+    assert spans_none == [
+        ("1 Overview", "dim"),
+        (" │ ", "dim"),
+        ("2 Activity", "dim"),
+    ]
+
+
+def test_renderable_lines():
+    # 2-column rich.table.Table at width 30
+    table = Table(show_header=True)
+    table.add_column("Col A")
+    table.add_column("Col B")
+    table.add_row(Text("styled_a", style="bold red"), Text("styled_b", style="italic green"))
+
+    lines = renderable_lines(table, 30)
+    assert len(lines) > 0
+    for l in lines:
+        assert l.cell_len == 30
+        assert l.no_wrap is True
+
+    # Cell styles are preserved in the text
+    content_line = next(l for l in lines if "styled_a" in l.plain)
+    assert any("red" in str(s.style) and "bold" in str(s.style) for s in content_line.spans)
+    assert any("green" in str(s.style) and "italic" in str(s.style) for s in content_line.spans)
+
+    # Empty renderable or plain text
+    empty_lines = renderable_lines(Text(""), 20)
+    assert len(empty_lines) == 1
+    assert empty_lines[0].cell_len == 20
+    assert empty_lines[0].no_wrap is True
+
+    text_lines = renderable_lines(Text("short", style="cyan"), 15)
+    assert len(text_lines) == 1
+    assert text_lines[0].cell_len == 15
+    assert text_lines[0].no_wrap is True
+    assert any("cyan" in str(s.style) for s in text_lines[0].spans)
 
 
 
