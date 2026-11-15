@@ -2173,7 +2173,7 @@ def test_home_polish_empty_list_naive_clock_and_single_today_date():
     buf = io.StringIO()
     Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
-    assert "No app threads found" in output
+    assert "No chats found" in output
     today = next(line for line in output.splitlines() if "Today " in line and "Nov" in line)
     assert "Nov 04" in today and "–" not in today
 
@@ -2193,8 +2193,10 @@ def test_home_sections(width, height):
     Console(file=buf, width=width, height=height, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
     assert len(output.splitlines()) == height
-    for text in ("Limits", "Today", "This week", "This month", "T3 0", "Other 0"):
+    for text in ("Today", "This week", "This month", "Lifetime", "Chats 0"):
         assert text in output
+    if height >= 40:
+        assert "Limits" in output
     assert "Live" not in output
 
 
@@ -2386,9 +2388,7 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ tokens  M models  G split  Esc home  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  Tab usage  W/S move  E/Enter open  M other chats  $ cost  q quit"
-    assert _footer_line(NavigationState(chats_tab="external"), None, 100).plain == "1-4 provider  Tab usage  M T3 chats  $ cost  q quit"
-    assert _footer_line(NavigationState(chats_tab="external", home_focus="usage"), None, 100).plain == "1-4 provider  Tab chats  A/D period  E/Enter open  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  Tab usage  W/S move  E/Enter open  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
@@ -2493,6 +2493,7 @@ def test_chat_list_shows_lifetime_totals_in_active_measure():
 
 def test_chats_pointer_stays_but_highlight_only_when_focused():
     from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.tui import home_chats
 
     root = AppThreadRecord(
         thread_id="th-1", project_id=None, title="Only chat", default_provider="claudeAgent",
@@ -2502,8 +2503,8 @@ def test_chats_pointer_stays_but_highlight_only_when_focused():
     )
     nav = NavigationState()
     nav.selected_id = "th-1"
-    focused = _root_list_rows([root], nav, 5, 60, None, True)
-    unfocused = _root_list_rows([root], nav, 5, 60, None, False)
+    focused = _root_list_rows(home_chats([root]), nav, 5, 60, None, True)
+    unfocused = _root_list_rows(home_chats([root]), nav, 5, 60, None, False)
     assert "▶ Only chat" in focused[0].plain
     # The pointer stays (dim) so the selection is visible from the Usage section.
     assert "▶ Only chat" in unfocused[0].plain
@@ -2512,13 +2513,14 @@ def test_chats_pointer_stays_but_highlight_only_when_focused():
 
 def test_root_list_shows_syncing_for_missing_usage():
     from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.tui import home_chats
     root = AppThreadRecord(
         thread_id="root", project_id=None, title="Chat", default_provider="claudeAgent",
         provider_instance_id=None, model=None, thinking_level=None, active_provider_thread_id=None,
         parent_thread_id=None, root_thread_id=None, relationship_to_parent=None,
         created_at=None, updated_at=None,
     )
-    assert "syncing…" in _root_list_rows([root], NavigationState(), 5, 60, None, True)[0].plain
+    assert "syncing…" in _root_list_rows(home_chats([root]), NavigationState(), 5, 60, None, True)[0].plain
 
 
 def test_session_tabs_without_children_and_activity_escape():
@@ -2582,7 +2584,7 @@ def test_home_chat_navigation():
     assert nav.detail_id == "session:codex:abc"
 
 
-def test_home_renders_other_chats_summary(tmp_path):
+def test_home_lists_outside_chats_with_origin_and_lifetime(tmp_path):
     from datetime import datetime, timezone
     from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore
     from t3_telemetry.usage import build_store_usage_report
@@ -2603,35 +2605,30 @@ def test_home_renders_other_chats_summary(tmp_path):
     now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
     report = build_store_usage_report(store, now)
     store.close()
-    assert list(report.external_by_provider) == ["Claude", "Codex"]
-    assert report.external_by_provider["Claude"].tokens.total == 1_500_000
-    assert report.external_value() == 1_750_000
+    from t3_telemetry.usage import filter_period_stats
+    assert report.lifetime_stats.tokens.total == 10_750_000
+    assert filter_period_stats(report.lifetime_stats, "claude").tokens.total == 10_500_000
 
-    def render(nav, usage=report):
+    def render(nav, usage=report, width=80):
         buf = io.StringIO()
-        Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(
-            _browser_frame([], None, nav, 24, 80, usage=usage, now=now))
+        Console(file=buf, width=width, height=24, force_terminal=True, color_system=None).print(
+            _browser_frame([], None, nav, 24, width, usage=usage, now=now))
         return buf.getvalue()
 
     nav = NavigationState()
     out = render(nav)
-    assert "T3 0" in out and "Other 3" in out and "Other chats" not in out
-    nav.toggle_chats()
+    assert "Terminal refactor" in out and "CLI" in out
+    assert "10.8M" in next(line for line in out.splitlines() if "Lifetime" in line)
+    nav.home_provider = "claude"
     out = render(nav)
-    assert "3 chats · lifetime tokens" in out
-    lines = out.splitlines()
-    claude = next(l for l in lines if "Claude" in l and "1.50M" in l)
-    codex = next(l for l in lines if "Codex" in l and "250k" in l)
-    total = next(l for l in lines if "Total" in l and "1.75M" in l)
-    assert claude.index("1.50M") + 5 == codex.index("250k") + 4 == total.index("1.75M") + 5
-    assert "Terminal refactor" not in out  # totals only, no per-chat rows
-    nav.measure = "usd"
-    assert "lifetime est. $" in render(nav)
-    loading = render(nav, usage=None)
-    assert "Other …" in loading and "Loading chats…" in loading
+    assert "10.5M" in next(line for line in out.splitlines() if "Lifetime" in line)
+    assert "cx-1" not in out
+    assert "…" in next(line for line in render(nav, usage=None).splitlines() if "Lifetime" in line)
+    wide = render(nav, width=120)
+    assert all(label in wide for label in ("Today", "This week", "This month", "Lifetime"))
 
 
-def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
+def test_live_loop_opens_outside_chat_from_home(tmp_path: Path):
     from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, TurnRecord, utc_iso
     from datetime import datetime, timezone
 
@@ -2651,8 +2648,7 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
 
     args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "--t3-dir", str(tmp_path), "--interval", "0.01"])
     capture = CaptureLive()
-    # M shows the Other summary; then Usage › Today › the chat › its subagent.
-    adapter = ScriptedAdapter([None, "m", "TAB", "ENTER", "ENTER", "TAB", "TAB", "ENTER", "q"])
+    adapter = ScriptedAdapter([None, "ENTER", "TAB", "TAB", "ENTER", "q"])
     run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture)
 
     def render(frame):
@@ -2661,12 +2657,10 @@ def test_live_loop_m_shows_other_chats_and_period_opens_one(tmp_path: Path):
         return buf.getvalue()
 
     frames = [render(f) for f in capture.updates]
-    assert any("1 chats ·" in f and "4.6k" in f for f in frames)
-    opened = [f for f in frames if "Today › Terminal refactor" in f]
-    assert opened, "the outside chat's Overview screen opened from the period screen"
+    opened = [f for f in frames if "Terminal refactor" in f and "Subagents 1" in f]
+    assert opened
     assert "Subagents 1" in opened[0]
-    assert any("Explore code" in f for f in opened)
-    assert any("Today › Terminal refactor › Explore code" in f for f in frames)
+    assert any("Explore code" in f for f in frames)
 
 
 def test_session_three_tab_cycling_and_subagent_navigation():
@@ -2999,7 +2993,6 @@ def test_home_provider_tab_selects_outside_chat():
     from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter
 
     nav = NavigationState()
-    assert not hasattr(nav, "chats_tab")
 
     external = [
         ExternalChat(
