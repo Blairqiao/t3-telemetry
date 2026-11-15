@@ -184,13 +184,13 @@ t3-top --max-steps 15
 
 The bottom footer dynamically reflects the available keys for the current screen and focus:
 
-- **1-4**: Switch provider filter tab on Home (`1-4 provider`: All, Claude, Codex, Antigravity).
-- **Tab**: Switch between Usage and Chats on Home (`Tab chats` when Usage focused, `Tab usage` when Chats focused), toggle between the **Overview** and **Activity** tabs in a session (`Tab activity` / `Tab overview`), or switch between page and actions in activity details (`Tab actions` / `Tab page`).
+- **1-4**: Switch provider filter tab on Home (`1-4 provider`: All, Claude, Codex, Antigravity). In a session, **1-3** (or **1-2** without subagents) directly switches session tabs (`1-3 tab` / `1-2 tab`: Overview, Activity, and Subagents when present).
+- **Tab**: Switch between Usage and Chats on Home (`Tab chats` when Usage focused, `Tab usage` when Chats focused), cycle tabs in a session (`Tab activity` / `Tab subagents` / `Tab overview`), or switch between page and actions in activity details (`Tab actions` / `Tab page`). Shift-Tab cycles session tabs in reverse.
 - **A / D** (or **← / →**, **h / l**): When Usage is focused on Home, move selection across calendar periods (`A/D period`).
 - **W / S** (or **Up / Down**, **k / j**): Move selection in lists (`W/S move`), scroll details (`W/S scroll`), or select an action item (`W/S select`).
-- **E / Enter**: Open selected chat thread or period (`E/Enter open`), open top thread on period screens (`E/Enter open thread`), drill into child subagent on Overview (`E/Enter open subagent`), open activity details on Activity tab (`E/Enter details`), or expand full action text (`E/Enter full text`).
+- **E / Enter**: Open selected chat thread or period (`E/Enter open`), open top thread on period screens (`E/Enter open thread`), drill into a child subagent on Subagents (`E/Enter open subagent`), open activity details on Activity tab (`E/Enter details`), or expand full action text (`E/Enter full text`).
 - **$** or **c**: Toggle usage numbers between token counts and estimated USD cost (`$ tokens` / `$ cost`).
-- **I**: Toggle the Inspector side pane in the chats box on Home (`I inspector`), available when terminal inner width is at least 110 columns.
+- **I**: Toggle the Inspector side pane in the chats box on Home (`I inspector`) or the preview side pane on session list tabs (`I preview` on Activity and Subagents), available when terminal inner width is at least 110 columns.
 - **P**: Toggle prompt expansion in activity details (`P prompt`).
 - **M**: On Home, switch the Chats section between **T3** chats and the **Other** chats summary (`M other chats` / `M T3 chats`). Elsewhere, expand or collapse per-model rows in the Providers & models tables on the session Overview and period screens (`M models` / `M fewer models`). Collapsed, a provider with several models is one row of totals (`▸ Claude · 2 models`); expanded, the provider row is a label (`▾`) and each model gets its own row, as space allows.
 - **G**: Switch period chart between provider and scope splits (`G split`).
@@ -234,13 +234,13 @@ t3-top th-root-alpha --json
 
 Live watch mode provides an interactive terminal browser with full keyboard navigation across root application threads, session tabs, and subagent trees:
 
-- 1 through 4: Switch the provider filter tab on the home screen border (`1-4 provider`: All, Claude, Codex, Antigravity).
-- Up / Down, k / j, or W / S: Move selection in the home T3 chat list (`W/S move`), select top threads on a period screen (`W/S move`), move child subagent selection on the session Overview tab when subagents are present (`W/S move`), select activity entries on the session Activity tab (`W/S move`), scroll open activity details (`W/S scroll`), or select an action item when the actions list is focused (`W/S select`).
+- 1 through 4: Switch the provider filter tab on the home screen border (`1-4 provider`: All, Claude, Codex, Antigravity). In a session, keys 1 through 3 (or 1-2 without subagents) switch tabs (`1-3 tab`).
+- Up / Down, k / j, or W / S: Move selection in the home T3 chat list (`W/S move`), select top threads on a period screen (`W/S move`), select child subagents on the session Subagents tab (`W/S move`), select activity entries on the session Activity tab (`W/S move`), scroll open activity details (`W/S scroll`), or select an action item when the actions list is focused (`W/S select`).
 - Left / Right, h / l, or A / D: Move selection across usage periods (Today, This week, This month) when the Usage section is focused on Home (`A/D period`).
-- Tab: Switch between Usage and Chats sections on the home screen (`Tab chats` when Usage is focused, `Tab usage` when Chats is focused), toggle between the **Overview** and **Activity** tabs in a session (`Tab activity` from Overview, `Tab overview` from Activity), or switch focus between the page and actions list in activity details (`Tab actions` / `Tab page`).
-- E or Enter: Open the session screen for the selected app thread or period screen for a selected usage period (`E/Enter open`), open a top thread from a period screen (`E/Enter open thread`), drill down into a highlighted child subagent on the Overview tab (`E/Enter open subagent`), open details for the selected activity entry on the Activity tab (`E/Enter details`), drill into a linked child subagent in a launch activity detail (`E/Enter open subagent`), or open full text for a selected action item (`E/Enter full text`).
+- Tab: Switch between Usage and Chats sections on the home screen (`Tab chats` when Usage is focused, `Tab usage` when Chats is focused), cycle tabs in a session (Overview, Activity, Subagents), or switch focus between the page and actions list in activity details (`Tab actions` / `Tab page`). Shift-Tab cycles tabs in reverse.
+- E or Enter: Open the session screen for the selected app thread or period screen for a selected usage period (`E/Enter open`), open a top thread from a period screen (`E/Enter open thread`), drill down into a highlighted child subagent on the Subagents tab (`E/Enter open subagent`), open details for the selected activity entry on the Activity tab (`E/Enter details`), drill into a linked child subagent in a launch activity detail (`E/Enter open subagent`), or open full text for a selected action item (`E/Enter full text`).
 - $ or c: Toggle all usage numbers between token counts and estimated USD cost (`$ tokens` / `$ cost`).
-- I: Toggle the Inspector side pane in the chats box on Home (`I inspector`), available when terminal inner width is at least 110 columns.
+- I: Toggle the Inspector side pane in the chats box on Home (`I inspector`) or the preview side pane on session list tabs (`I preview`), available when terminal inner width is at least 110 columns.
 - M: On the home screen, switch Chats between T3 chats and the Other chats summary (`M other chats` / `M T3 chats`). On session and period screens, expand or collapse per-model rows in Providers & models tables (`M models` / `M fewer models`).
 - P: Toggle prompt expansion in activity details (`P prompt`).
 - G: Switch the period usage chart between provider and scope splits (`G split`).
@@ -266,21 +266,21 @@ The browser supports hierarchical navigation across primary view levels:
    - Providers & models table: Lists provider totals, with model sub-rows when expanded (`M`), with responsive token or cost columns and cache hit rate.
    - Top threads: Root threads ranked by in-period token usage, with descendant subagents rolled into the root app thread. Chats run outside T3 are ranked alongside and open the same way. Displays the root thread title, active provider families, and total tokens.
    - Navigation: Up / Down selects a thread; Enter opens the thread's detail screen with a breadcrumb starting with the period name (for example, `This week › Root Thread`). Pressing Escape returns to the period screen with the top thread selection preserved; pressing Escape again returns home with the period row still selected.
-3. Session screen (Overview and Activity tabs): Opening an app thread or subagent provides two full tabs switched with Tab:
-   - **Overview tab**: A consolidated view of thread telemetry:
-     - **Identity & breadcrumbs**: Thread title, root status, active model, driver, and lineage breadcrumb indicating depth (for example, `Root Thread > Child Subagent > Grandchild` or `This week › Root Thread › Child Subagent`).
-     - **Tab strip**: Shows `▌ Overview   Activity (<count>)` indicating the active tab and activity entry count.
-     - **Usage**: A grid of two scopes (`Whole chat · this agent` and `Chat + subagents`) with Tokens (or Est. $) and Time columns, followed by the token-mix breakdown bar and, one line below it, its color key.
-     - **Context**: Context window occupancy history graph with automatic token ceiling scale, limit, provenance (`Measured`, `Estimated`, or `Unknown`), and peak retention across drops.
-     - **Providers & models**: Hierarchical table breaking down token usage by provider family (Claude, Codex, Antigravity, Other) and individual model sub-rows (press `M` to expand), reporting Cache hit, Cache write, Uncached, Output, Total, and Hit % (toggle between tokens and estimated cost via `$`).
-     - **Subagents**: Present when the thread has child subagents, listing child status, model, and rollup token counts; navigate with `W / S` and press `E / Enter` to drill down into a child subagent.
-   - **Activity tab**: Full-height stream of provider turns and model inference steps showing the token mix bar, model (when multiple models run), cache hits, new input tokens, output tokens, total tokens or cost, and duration. Navigate entries with `W / S` and press `E / Enter` to open detailed step telemetry.
+3. Session screen (Overview, Activity, and Subagents tabs): Opening an app thread or subagent provides dedicated tabs switched with `1`–`3` or Tab:
+   - **Header strip**: Top line displays `t3-top`, lineage breadcrumb (`Today › Root Thread › Child Subagent`), thread status, lifetime token or estimated cost total, model pill, and date.
+   - **Border tabs**: Panel top border features inline tabs (`1 ● Overview │ 2 Activity <count> │ 3 Subagents <count>`), switched with `1`–`3` or Tab / Shift-Tab.
+   - **Overview tab**: A consolidated view of thread telemetry in aligned boxed panels:
+     - **Usage**: A boxed grid of two scopes (`Whole chat · this agent` and `Chat + subagents`) with Tokens (or Est. $) and Time columns, followed by the token-mix breakdown bar and compact legend. When inner width is at least 110 columns, horizontally stacks with an **About** box showing model, status, step count, estimated cost, and context usage.
+     - **Context**: Boxed panel with the context window occupancy history graph absorbing spare height, showing automatic token ceiling scale, limit, provenance (`Measured`, `Estimated`, or `Unknown`), and peak retention across drops.
+     - **Providers & models**: Boxed panel with hierarchical table breaking down token usage by provider family (Claude, Codex, Antigravity, Other) and individual model sub-rows (press `M` to expand), reporting Cache hit, Cache write, Uncached, Output, Total, and Hit % (toggle between tokens and estimated cost via `$`).
+   - **Activity tab**: Boxed stream of provider turns and model inference steps showing the token mix bar, model, cache hits, new input tokens, output tokens, total tokens or cost, and duration. Navigate entries with `W / S` and press `E / Enter` to open detailed step telemetry. When terminal inner width is at least 110 columns, pressing `I` toggles a side **Preview** pane showing status, duration, token usage, and tool names for the selected entry.
+   - **Subagents tab**: Present when the thread has child subagents, providing a dedicated boxed table listing child status, model pill, step count, thinking/response tokens, total tokens or cost, and duration. Navigate with `W / S` and press `E / Enter` to drill down into a child subagent. When terminal inner width is at least 110 columns, pressing `I` toggles a side inspector pane for the selected subagent.
 
 When drilling down into child or native subagents, pressing Escape ascends the stack one level at a time, returning from Activity detail to the Activity tab, and from subagents back to the parent session with previous cursor selections and scroll positions preserved.
 
 #### Header and thread selection
 
-The top header displays the 5-hour and weekly limits strip on every screen, keeping current provider rate limits visible while browsing chats, periods, and session activity.
+The top header displays the 5-hour and weekly limits strip on Home and period screens, keeping current provider rate limits visible while browsing chats and periods. On session screens, the header displays the session identity strip with breadcrumbs, status, and spend.
 
 Passing a thread query on the command line initially resolves and focuses that thread in the detail view.
 

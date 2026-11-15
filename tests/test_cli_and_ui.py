@@ -1393,7 +1393,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert len(lines_act) == 24
     out_act = chr(10).join(lines_act)
     assert "Activity" in out_act
-    assert "Subagents (1)" in out_act
+    assert "Subagents 1" in out_act
     assert "Worker Subagent" not in out_act
     # Default selection is the most recent entry
     assert any("tool_5" in line or "Model step #5" in line for line in lines_act)
@@ -2327,7 +2327,7 @@ def test_usage_graph_axis_labels_are_evenly_spaced_and_legend_has_no_glyph():
 
 def test_dedicated_subagents_table_and_tab_body():
     from t3_telemetry.ui import build_subagents_table
-    from t3_telemetry.cli import _subagents_tab_body, _tab_strip
+    from t3_telemetry.cli import _subagents_tab_body
 
     # 1. build_subagents_table column structure and rendering (wide >= 76)
     c1 = ThreadTelemetryNode(
@@ -2386,31 +2386,7 @@ def test_dedicated_subagents_table_and_tab_body():
     col_names_narrow = [col.header for col in table_narrow.columns]
     assert col_names_narrow == ["", "Model", "Steps", "Tokens", "Time"]
 
-    # 2. _tab_strip 3-tab rendering
-    s_ov = ScreenState("th", focus="overview")
-    s_act = ScreenState("th", focus="activity")
-    s_sub = ScreenState("th", focus="subagents")
-
-    t_ov = _tab_strip(s_ov, 10, 80, subagent_count=2)
-    assert "▌ Overview" in t_ov.plain
-    assert "Activity (10)" in t_ov.plain
-    assert "Subagents (2)" in t_ov.plain
-
-    t_act = _tab_strip(s_act, 10, 80, subagent_count=2)
-    assert "▌ Activity (10)" in t_act.plain
-    assert "Overview" in t_act.plain
-    assert "Subagents (2)" in t_act.plain
-
-    t_sub = _tab_strip(s_sub, 10, 80, subagent_count=2)
-    assert "▌ Subagents (2)" in t_sub.plain
-    assert "Overview" in t_sub.plain
-    assert "Activity (10)" in t_sub.plain
-
-    # When subagent_count == 0, returns 2 tabs
-    t_zero = _tab_strip(s_sub, 10, 80, subagent_count=0)
-    assert "Subagents" not in t_zero.plain
-
-    # 3. _subagents_tab_body rendering
+    # 2. _subagents_tab_body rendering
     parent = ThreadTelemetryNode(
         thread_id="p-sub-test",
         title="Parent Thread",
@@ -2432,18 +2408,18 @@ def test_dedicated_subagents_table_and_tab_body():
     for item in body:
         c_sub.print(item)
     out_sub = c_sub.export_text()
-    assert "Subagents · 1–2 of 2" in out_sub
+    assert "Subagents" in out_sub and "1–2 of 2" in out_sub
     assert "Subagent One" in out_sub
     assert "Subagent Two No Think" in out_sub
     assert "Thinking" in out_sub
     assert "Response" in out_sub
 
-    # 4. _browser_frame routing to _subagents_tab_body when focus == 'subagents'
+    # 3. _browser_frame routing to _subagents_tab_body when focus == 'subagents'
     frame = _browser_frame([parent], node=parent, nav=nav, height=24, width=100)
     c_frame = Console(width=100, record=True)
     c_frame.print(frame)
     frame_text = c_frame.export_text()
-    assert "Subagents · 1–2 of 2" in frame_text
+    assert "Subagents" in frame_text and "1–2 of 2" in frame_text
     assert "Subagent One" in frame_text
 
 
@@ -2732,7 +2708,7 @@ def test_browser_frame_home_header_and_provider_tabs():
     assert "Claude account" in p_lines[0]
     assert "45%" in p_lines[0]
 
-    # Session/detail frames still have limits_strip headers
+    # Session/detail frames have session_header and border tabs
     node = ThreadTelemetryNode(
         thread_id="c-1",
         title="chat 1",
@@ -2747,8 +2723,9 @@ def test_browser_frame_home_header_and_provider_tabs():
         _browser_frame([node], node, nav_session, height=30, width=120, usage=usage, now=now, limits=limits)
     )
     s_lines = buf_s.getvalue().splitlines()
-    assert "Claude account" in s_lines[0]
-    assert "45%" in s_lines[0]
+    assert "t3-top" in s_lines[0]
+    assert "chat 1" in s_lines[0]
+    assert "1 ● Overview │ 2 Activity" in s_lines[1]
 
 
 
