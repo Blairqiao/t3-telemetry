@@ -27,7 +27,7 @@ from t3_telemetry.aggregator import (
     snapshot_thread_status,
 )
 from datetime import datetime, timezone, timedelta
-from t3_telemetry.usage import filter_period_stats, PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, node_cost, read_store_usage_report, stats_for_node
+from t3_telemetry.usage import filter_period_stats, period_spark, PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, PERIODS, node_cost, read_store_usage_report, stats_for_node
 from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader
@@ -74,6 +74,7 @@ from t3_telemetry.ui import (
     build_sessions_table,
     format_duration,
     limit_lines,
+    boxed, hstack, usage_card_lines, usage_row_line,
     limits_strip,
     PROVIDER_GLYPHS,
     PROVIDER_STYLES,
@@ -1316,43 +1317,57 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     return line
 
 
+INSPECTOR_MIN_WIDTH = 110
+INSPECTOR_SHARE = 0.6
+CARDS_MIN_WIDTH = 72
+CHATS_MIN_LINES = 8
+
+
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
     nav.reconcile_roots(roots)
     roots = home_roots(roots, nav.home_provider)
     if limits is not None and nav.home_provider != "all":
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]
-    # The limits section only shows while the thread list keeps a few rows.
-    limit_rows = limit_lines(limits, now, inner_width) if limits is not None else []
-    if limit_rows and inner_height - (len(limit_rows) + 1) < 12:
-        limit_rows = []
-    result = []
-    if limit_rows:
-        result.append(section_rule("Limits", inner_width, note="5h · week"))
-        result.extend(limit_rows)
-    result.append(section_rule("Usage", inner_width, note="est. $" if nav.measure == "usd" else "tokens", focused=nav.home_focus == "usage"))
-    for key in ("today", "week", "month"):
-        selected = key == nav.selected_period
-        stats = filter_period_stats(usage.periods[key].stats, nav.home_provider) if usage else None
-        total = (format_measure(stats.cost.total if nav.measure == "usd" else stats.tokens.total, nav.measure)
-                 if stats is not None else "…")
-        line = Text()
-        line.append("▶ " if selected else "  ", style="bold cyan" if nav.home_focus == "usage" else "dim")
-        line.append(PERIOD_LABELS[key].ljust(11))
-        if usage:
-            window = usage.periods[key].window
-            last_day = window.end - timedelta(days=1)
-            date_range = f"{window.start:%b %d}" if key == "today" else f"{window.start:%b %d}–{last_day:%b %d}"
-            if line.cell_len + len(date_range) + len(total) + 2 <= inner_width:
-                line.append(date_range, style="dim")
-        line.append(" " * max(1, inner_width - line.cell_len - len(total)))
-        line.append_text(magnitude_text(total))
-        if selected and nav.home_focus == "usage":
-            line.stylize(SELECTED_ROW_STYLE)
-        result.append(_fit(line, inner_width))
-        if stats is not None and stats.thinking_tokens:
-            result.append(_fit(Text(f"    Thinking {format_tokens(stats.thinking_tokens)}", style="dim"), inner_width))
-    result.append(_chats_body(roots, nav, max(3, inner_height - len(result)), inner_width, snapshot, usage, syncing))
-    return result
+    focused = nav.home_focus == "usage"
+    unit_note = "est. $" if nav.measure == "usd" else "tokens"
+    periods = []
+    for key in PERIODS:
+        period = usage.periods[key] if usage is not None else None
+        stats = filter_period_stats(period.stats, nav.home_provider) if period else None
+        date_label = ""
+        if period:
+            start = period.window.start
+            last = period.window.end - timedelta(days=1)
+            date_label = f"{start:%b %d}" if key == "today" else f"{start:%b %d}–{last:%b %d}"
+        periods.append((key, period, stats, date_label))
+    if inner_width >= CARDS_MIN_WIDTH and inner_height >= 5 + CHATS_MIN_LINES:
+        cw = (inner_width - 2) // 3
+        widths = [cw, cw, inner_width - 2 - 2 * cw]
+        usage_lines = hstack([
+            usage_card_lines(stats, nav.measure, width, title=PERIOD_LABELS[key],
+                             date_label=date_label, spark=period_spark(period, nav.measure, now, nav.home_provider) if period else [],
+                             focused=focused, selected=key == nav.selected_period)
+            for (key, period, stats, date_label), width in zip(periods, widths)
+        ], widths, gap=1)
+    else:
+        use_box = inner_height >= 5 + CHATS_MIN_LINES
+        row_width = inner_width - 4 if use_box else inner_width
+        rows = [usage_row_line(PERIOD_LABELS[key], date_label, stats, nav.measure, row_width,
+                               pointed=key == nav.selected_period, focused=focused)
+                for key, _, stats, date_label in periods]
+        usage_lines = (boxed(rows, inner_width, title="Usage", note=unit_note, focused=focused)
+                       if use_box else [section_rule("Usage", inner_width, note=unit_note, focused=focused), *rows])
+    top = []
+    if limits is not None:
+        rows = limit_lines(limits, now, inner_width - 4)
+        if inner_height - len(usage_lines) - (len(rows) + 2) >= CHATS_MIN_LINES + 4:
+            top.extend(boxed(rows, inner_width, title="Limits", note="5h · week"))
+    top.extend(usage_lines)
+    chats_height = max(0, inner_height - len(top))
+    chats = _chats_body(roots, nav, chats_height, inner_width, snapshot, usage, syncing).split("\n")
+    result = top + list(chats[:chats_height])
+    result.extend(Text() for _ in range(max(0, inner_height - len(result))))
+    return [_fit(line, inner_width) for line in result[:inner_height]]
 
 
 SCOPE_PHRASE = {"today": "today's", "week": "this week's", "month": "this month's"}

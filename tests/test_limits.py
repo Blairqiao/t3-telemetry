@@ -187,7 +187,7 @@ def test_home_frame_shows_limits_section():
     console.print(_browser_frame([], None, NavigationState(), 30, 100, now=NOW, limits=rows))
     out = console.file.getvalue()
     assert "Limits" in out and "43%" in out
-    assert out.index("Limits") < out.index("Usage")
+    assert out.index("Limits") < out.index("Today")
 
 
 def test_home_frame_drops_limits_when_short():
