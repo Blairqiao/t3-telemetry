@@ -1,7 +1,10 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 import pytest
 from rich.text import Text
 
+from t3_telemetry.prices import CostBreakdown
+from t3_telemetry.usage import TokenBreakdown, UsageStats
 from t3_telemetry.ui import (
     BOX_DIM_STYLE,
     BOX_FOCUSED_STYLE,
@@ -9,15 +12,19 @@ from t3_telemetry.ui import (
     CHART_NEUTRAL,
     MODEL_DOT,
     PROVIDER_STYLES,
+    SELECTED_ROW_STYLE,
     SPARK_BLOCKS,
     UNIT_MILLIONS_STYLE,
     boxed,
     format_ago,
     hstack,
+    inspector_lines,
     magnitude_text,
     model_pill,
     short_model,
     sparkline,
+    usage_card_lines,
+    usage_row_line,
 )
 
 
@@ -360,4 +367,215 @@ def test_model_pill():
     assert "[" not in pill_unknown_family.plain and "]" not in pill_unknown_family.plain
     assert pill_unknown_family.plain == f"{MODEL_DOT} m"
     assert pill_unknown_family.style == CHART_NEUTRAL
+
+
+def test_usage_card_lines():
+    spark = [1.0, 2.0, 3.0, 4.0]
+
+    # 1. returns 5 lines of width
+    stats = SimpleNamespace(
+        cost=CostBreakdown(input=1.0, output=2.0),
+        tokens=TokenBreakdown(input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=500, output_tokens=1500),
+        thinking_tokens=300,
+    )
+    for w in [20, 40, 60]:
+        lines = usage_card_lines(stats, "tokens", w, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
+        assert len(lines) == 5
+        for l in lines:
+            assert l.cell_len == w
+            assert l.no_wrap is True
+
+    # 2. shows ▶ Today when selected
+    card_sel = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=True)
+    assert "▶ Today" in card_sel[0].plain
+    card_unsel = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
+    assert "▶ Today" not in card_unsel[0].plain
+    assert "Today" in card_unsel[0].plain
+
+    # 3. uses a bold cyan border only when selected and focused
+    card_sel_foc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=True, selected=True)
+    assert any(s.style == BOX_FOCUSED_STYLE for s in card_sel_foc[0].spans)
+
+    card_sel_unfoc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=True)
+    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_sel_unfoc[0].spans)
+    assert any(s.style == BOX_DIM_STYLE for s in card_sel_unfoc[0].spans)
+
+    card_unsel_foc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=True, selected=False)
+    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_unsel_foc[0].spans)
+
+    card_unsel_unfoc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
+    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_unsel_unfoc[0].spans)
+
+    # 4. think appears only with thinking tokens
+    card_think = usage_card_lines(stats, "tokens", 40, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
+    assert "think 300" in card_think[1].plain
+
+    stats_no_think = SimpleNamespace(
+        cost=CostBreakdown(input=1.0, output=2.0),
+        tokens=TokenBreakdown(input_tokens=1000, output_tokens=1000),
+        thinking_tokens=0,
+    )
+    card_no_think = usage_card_lines(stats_no_think, "tokens", 40, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
+    assert "think" not in card_no_think[1].plain
+
+    # 5. stats=None shows …
+    card_none = usage_card_lines(None, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
+    assert len(card_none) == 5
+    assert "…" in card_none[1].plain
+    assert "░" in card_none[2].plain
+
+
+def test_usage_row_line():
+    stats = SimpleNamespace(
+        cost=CostBreakdown(input=1.0, output=2.0),
+        tokens=TokenBreakdown(input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=500, output_tokens=1500),
+    )
+
+    # 1. exactly width cells at 60 and 100 columns
+    row_60 = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=False)
+    assert row_60.cell_len == 60
+    assert row_60.no_wrap is True
+
+    row_100 = usage_row_line("Today", "Nov 14", stats, "tokens", 100, pointed=False, focused=False)
+    assert row_100.cell_len == 100
+    assert row_100.no_wrap is True
+
+    # 2. includes bar glyphs at 100
+    assert any(g in row_100.plain for g in ["█", "▓", "▒", "░"])
+
+    # 3. omits the bar when narrow
+    row_narrow = usage_row_line("Today", "Nov 14", stats, "tokens", 20, pointed=False, focused=False)
+    assert row_narrow.cell_len == 20
+    assert not any(g in row_narrow.plain for g in ["█", "▓", "▒"])
+
+    # 4. pointed and focused styling
+    row_pf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=True)
+    assert row_pf.plain.startswith("▶ ")
+    assert any(s.style == SELECTED_ROW_STYLE for s in row_pf.spans)
+
+    row_p_unf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=False)
+    assert row_p_unf.plain.startswith("▶ ")
+    assert not any(s.style == SELECTED_ROW_STYLE for s in row_p_unf.spans)
+
+    row_unp_f = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=True)
+    assert row_unp_f.plain.startswith("  ")
+    assert not any(s.style == SELECTED_ROW_STYLE for s in row_unp_f.spans)
+
+    # 5. stats=None
+    row_none = usage_row_line("Today", "Nov 14", None, "tokens", 60, pointed=False, focused=False)
+    assert row_none.cell_len == 60
+    assert "…" in row_none.plain
+
+
+def test_inspector_lines():
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    usage = SimpleNamespace(
+        thread_id="t-12345678",
+        title="Test thread",
+        status="running",
+        providers=["Claude"],
+        tokens=SimpleNamespace(
+            input_tokens=1000,
+            cache_read_tokens=2000,
+            cache_creation_tokens=500,
+            output_tokens=800,
+            total=4300,
+        ),
+        cost=SimpleNamespace(
+            input=0.003,
+            cache_read=0.001,
+            cache_write=0.002,
+            output=0.015,
+            total=0.021,
+            unpriced_tokens=0,
+        ),
+        thinking_tokens=300,
+        steps=1204,
+        first_ts=datetime(2026, 11, 1, tzinfo=timezone.utc),
+        last_ts=datetime(2026, 11, 14, 11, 55, tzinfo=timezone.utc),
+        recent_days=[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],
+    )
+
+    # 1. returns exactly height lines of width with duck-typed SimpleNamespace
+    lines = inspector_lines(
+        title="My Thread",
+        status="running",
+        model="claude-opus-5-5",
+        family="Claude",
+        reasoning="high",
+        created_at="2026-11-14T10:00:00Z",
+        usage=usage,
+        measure="tokens",
+        width=60,
+        height=18,
+        now=now,
+    )
+    assert len(lines) == 18
+    for l in lines:
+        assert l.cell_len == 60
+        assert l.no_wrap is True
+
+    # 2. Text includes Inspector, opus-5.5, Cache hit, Total, Steps 1,204-style formatting, and Last 14 days
+    full_text = "\n".join(l.plain for l in lines)
+    assert "Inspector" in full_text
+    assert "opus-5.5" in full_text
+    assert "Cache hit" in full_text
+    assert "Total" in full_text
+    assert "1,204" in full_text
+    assert "Steps" in full_text
+    assert "Last 14 days" in full_text
+
+    # 3. height=6 clips without error
+    lines_clipped = inspector_lines(
+        title="My Thread",
+        status="running",
+        model="claude-opus-5-5",
+        family="Claude",
+        reasoning=None,
+        created_at="2026-11-14T10:00:00Z",
+        usage=usage,
+        measure="tokens",
+        width=50,
+        height=6,
+        now=now,
+    )
+    assert len(lines_clipped) == 6
+    for l in lines_clipped:
+        assert l.cell_len == 50
+
+    # 4. usage=None shows No usage recorded
+    lines_none = inspector_lines(
+        title="My Thread",
+        status="running",
+        model="claude-opus-5-5",
+        family="Claude",
+        reasoning=None,
+        created_at="2026-11-14T10:00:00Z",
+        usage=None,
+        measure="tokens",
+        width=50,
+        height=10,
+        now=now,
+    )
+    assert len(lines_none) == 10
+    full_none = "\n".join(l.plain for l in lines_none)
+    assert "No usage recorded" in full_none
+
+    # 5. measure="usd"
+    lines_usd = inspector_lines(
+        title="My Thread",
+        status="running",
+        model="claude-opus-5-5",
+        family="Claude",
+        reasoning=None,
+        created_at="2026-11-14T10:00:00Z",
+        usage=usage,
+        measure="usd",
+        width=60,
+        height=18,
+        now=now,
+    )
+    assert len(lines_usd) == 18
+    full_usd = "\n".join(l.plain for l in lines_usd)
+    assert "$0.02" in full_usd or "$0.021" in full_usd
 
