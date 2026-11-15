@@ -382,7 +382,7 @@ def test_usage_card_lines():
     )
     for w in [20, 40, 60]:
         lines = usage_card_lines(stats, "tokens", w, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-        assert len(lines) == 5
+        assert len(lines) == 6
         for l in lines:
             assert l.cell_len == w
             assert l.no_wrap is True
@@ -422,7 +422,7 @@ def test_usage_card_lines():
 
     # 5. stats=None shows …
     card_none = usage_card_lines(None, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert len(card_none) == 5
+    assert len(card_none) == 6
     assert "…" in card_none[1].plain
     assert "░" in card_none[2].plain
 

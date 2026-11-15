@@ -1088,7 +1088,7 @@ def _pack_legend(items: list[str], width: int) -> list[Text]:
     lines: list[Text] = []
     legend = Text(style="bold")
     for item in items:
-        if legend.plain and len(legend.plain) + 3 + len(item) > width:
+        if legend.plain and len(legend.plain) + 4 + len(item) > width:
             lines.append(legend)
             legend = Text(style="bold")
         legend.append(("  · " if legend.plain else "") + item)
@@ -1780,7 +1780,7 @@ def usage_card_lines(
     focused: bool,
     selected: bool,
 ) -> list[Text]:
-    """Usage card for period summaries (5 lines, boxed)."""
+    """Usage card for period summaries (6 lines, boxed)."""
     iw = max(0, width - 4)
 
     title_str = f"▶ {title}" if selected else title
@@ -1820,13 +1820,14 @@ def usage_card_lines(
 
     line3 = sparkline(spark, iw)
 
+    # A blank row between the mix bar and the sparkline keeps the two bars from touching.
     return boxed(
-        [line1, line2, line3],
+        [line1, line2, Text(""), line3],
         width=width,
         title=box_title,
         note=date_label,
         focused=selected and focused,
-        height=5,
+        height=6,
     )
 
 
