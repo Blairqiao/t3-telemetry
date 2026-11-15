@@ -1,6 +1,7 @@
-# PRICES_CHECKED: 2026-11-10
+# PRICES_CHECKED: 2026-11-13
 # Sources: https://github.com/rsaryev/tokendoctor/blob/main/lib/prices.mjs (lib/prices.mjs; Claude checked
 # 2026-11-10 against https://platform.claude.com/docs/en/about-claude/pricing),
+# https://ai.google.dev/gemini-api/docs/pricing (Gemini checked 2026-11-13),
 # https://aistudio.google.com/docs/pricing, https://openai.com/index/gpt-6-1-sol/,
 # https://aitokenprice.com/pricing/gpt-6 (third-party, verify).
 from dataclasses import dataclass
@@ -9,7 +10,7 @@ import re
 
 # Display order everywhere (bars, legends, tables): the prompt kinds, then output.
 KINDS: tuple[str, ...] = ("cache_read", "cache_write", "input", "output")
-PRICES_CHECKED: str = "2026-11-10"
+PRICES_CHECKED: str = "2026-11-13"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +54,17 @@ _TABLE: dict[str, list[tuple[date | None, Rate]]] = {
     "gpt-6.1-sol": [(None, Rate(2, 10, 0.1, 2.5))],
     "gpt-6.1-terra": [(None, Rate(1, 5, 0.05, 1.25))],  # third-party, verify
     "gpt-6-luna": [(None, Rate(0.1, 0.5, 0.01, 0.125))],  # third-party, verify
-    "gemini-3.8-flash": [(None, Rate(0.75, 3.75, 0.075, 0.9375)), (date(2027, 1, 1), Rate(1.5, 7.5, 0.15, 1.875))],
+    "gemini-4-carbon": [(None, Rate(2, 10, 0.1, 2.5)), (date(2026, 12, 1), Rate(4, 20, 0.2, 5))],
     "gemini-4-argon": [(None, Rate(2, 10, 0.1, 2.5)), (date(2026, 12, 1), Rate(4, 20, 0.2, 5))],
+    "gemini-4-hydrogen": [(None, Rate(1.5, 7.5, 0.075, 1.875))],
+    "gemini-3.8-flash": [(None, Rate(0.75, 3.75, 0.075, 0.9375)), (date(2027, 1, 1), Rate(1.5, 7.5, 0.15, 1.875))],
+    "gemini-3.6-flash": [(None, Rate(0.75, 3.75, 0.075, 0.9375)), (date(2027, 1, 1), Rate(1.5, 7.5, 0.15, 1.875))],
+    "gemini-3.5-flash-lite": [(None, Rate(0.3, 2.5, 0.03, 0.375))],
+    "gemini-3.1-pro-preview": [(None, Rate(2, 12, 0.2, 2.5))],
+    "gemini-3.1-flash-lite": [(None, Rate(0.25, 1.5, 0.025, 0.3125))],
+    "gemini-3-flash-preview": [(None, Rate(0.5, 3, 0.05, 0.625))],
+    "gemini-2.5-pro": [(None, Rate(1.25, 10, 0.125, 1.5625))],
+    "gemini-2.5-flash": [(None, Rate(0.3, 2.5, 0.03, 0.375))],
 }
 _LONG: dict[str, tuple[int, Rate]] = {
     "claude-haiku-5-5": (100_000, Rate(0.5, 2.5, 0.05, 0.625)),
@@ -62,6 +72,8 @@ _LONG: dict[str, tuple[int, Rate]] = {
     "gpt-6.1-sol": (272_000, Rate(4, 15, 0.2, 5)),
     "gpt-6.1-terra": (272_000, Rate(2, 7.5, 0.05, 1.25)),  # third-party, verify
     "gpt-6-luna": (272_000, Rate(0.2, 0.75, 0.01, 0.125)),  # third-party, verify
+    "gemini-3.1-pro-preview": (200_000, Rate(4, 18, 0.4, 5)),
+    "gemini-2.5-pro": (200_000, Rate(2.5, 15, 0.25, 3.125)),
 }
 
 _MODEL_ALIASES: dict[str, str] = {
@@ -73,10 +85,18 @@ _MODEL_ALIASES: dict[str, str] = {
     "haiku": "claude-haiku-5-5",
     "claude-fable": "claude-fable-5-2",
     "fable": "claude-fable-5-2",
+    "gemini-carbon": "gemini-4-carbon",
+    "carbon": "gemini-4-carbon",
     "gemini-argon": "gemini-4-argon",
     "argon": "gemini-4-argon",
+    "gemini-hydrogen": "gemini-4-hydrogen",
+    "hydrogen": "gemini-4-hydrogen",
     "gemini-flash": "gemini-3.8-flash",
     "flash": "gemini-3.8-flash",
+    "gemini-flash-lite": "gemini-3.5-flash-lite",
+    "flash-lite": "gemini-3.5-flash-lite",
+    "gemini-pro": "gemini-3.1-pro-preview",
+    "pro": "gemini-3.1-pro-preview",
     "gpt-sol": "gpt-6.1-sol",
     "sol": "gpt-6.1-sol",
     "gpt-terra": "gpt-6.1-terra",
@@ -120,7 +140,7 @@ def model_key(model: str | None) -> str | None:
             if alias in ("sonnet", "opus", "haiku", "fable"):
                 candidate = f"claude-{alias}{suffix}"
                 break
-            if alias in ("argon", "flash"):
+            if alias in ("argon", "flash", "carbon", "hydrogen", "flash-lite", "pro"):
                 candidate = f"gemini-{alias}{suffix}"
                 break
             if alias in ("sol", "terra", "astra", "luna"):

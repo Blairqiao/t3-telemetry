@@ -14,9 +14,9 @@ RESET_DT = datetime.fromisoformat(RESET.replace("Z", "+00:00"))
 
 
 def summary(remaining=1):
-    return {"groups": [{"displayName": "Claude and GPT models", "buckets": [
-        {"bucketId": "3p-weekly", "window": "weekly", "resetTime": RESET, "remainingFraction": 1},
-        {"bucketId": "3p-5h", "window": "5h", "resetTime": RESET, "remainingFraction": remaining},
+    return {"groups": [{"displayName": "Gemini Models", "buckets": [
+        {"bucketId": "gemini-weekly", "window": "weekly", "resetTime": RESET, "remainingFraction": 1},
+        {"bucketId": "gemini-5h", "window": "5h", "resetTime": RESET, "remainingFraction": remaining},
     ]}]}
 
 
@@ -37,11 +37,11 @@ def test_parse_quota_summary():
     del data["groups"][0]["buckets"][1]["remainingFraction"]
     assert parse_quota_summary(data, NOW).used == 1.0
     data = summary(.8)
-    data["groups"].append({"buckets": [{"bucketId": "other-5h", "resetTime": RESET, "remainingFraction": .3}]})
+    data["groups"][0]["buckets"].append({"bucketId": "gemini-alt-5h", "resetTime": RESET, "remainingFraction": .3})
     assert parse_quota_summary(data, NOW).used == pytest.approx(.7)
     data["groups"][0]["buckets"][0]["remainingFraction"] = .4
     assert parse_quota_summary(data, NOW).weekly_used == pytest.approx(.6)
-    assert parse_quota_summary({"groups": [{"buckets": [{"window": "weekly", "resetTime": RESET}]}]}, NOW) is None
+    assert parse_quota_summary({"groups": [{"buckets": [{"window": "weekly", "resetTime": RESET}]}]}, NOW) == Observation(0.0, NOW, NOW, 1.0, RESET_DT)
 
 
 def test_parse_agy_snake_case():
@@ -55,6 +55,16 @@ def test_weekly_only_group_is_a_sub_limit():
     data["groups"].append({"name": "Gemini 4 Argon", "buckets": [
         {"id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": RESET}]})
     assert parse_quota_summary(data, NOW).weekly_used == pytest.approx(.22)
+
+
+def test_third_party_group_is_excluded():
+    data = agy_usage(gemini=.6, third_party=0)["command"]["data"]
+    data["groups"][1]["buckets"].append({
+        "id": "3p-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": RESET
+    })
+    obs = parse_quota_summary(data, NOW)
+    assert obs.used == pytest.approx(.4)
+    assert obs.weekly_used == pytest.approx(.22)
 
 
 def settings(t3, *instances):
@@ -102,7 +112,7 @@ def test_home_defaults_only_for_a_single_account(tmp_path):
     ((2, "boom", ""), "agy failed (exit 2)"),
     ((0, "not json", ""), "unexpected agy output"),
     ((0, json.dumps({"status": "SUCCESS", "command": "usage"}), ""), "unexpected agy output"),
-    ((0, json.dumps({"command": {"data": {"groups": []}}}), ""), "no 5h window reported"),
+    ((0, json.dumps({"command": {"data": {"groups": []}}}), ""), "no quota window reported"),
     (subprocess.TimeoutExpired("agy", 30), "agy timed out"),
     (FileNotFoundError(), "agy not installed"),
     (PermissionError(), "agy failed to start"),
@@ -192,3 +202,23 @@ def test_poller_start_stop(tmp_path):
     poller.stop()
     assert time.monotonic() - start < 1
     assert not poller._thread.is_alive()
+
+
+@pytest.mark.parametrize("camel_case", [False, True])
+@pytest.mark.parametrize("third_party", [False, True])
+def test_exhausted_weekly_with_disabled_five_hour(tmp_path, camel_case, third_party):
+    data = agy_usage()["command"]["data"]
+    gemini = data["groups"][0]["buckets"]
+    gemini[0]["remaining_fraction"] = 0
+    # Even a disabled bucket with a reset must not contribute a reading.
+    gemini[1].update(disabled=True, remaining_fraction=0)
+    if not third_party:
+        data["groups"] = data["groups"][:1]
+    if camel_case:
+        keys = {"id": "bucketId", "reset_time": "resetTime", "remaining_fraction": "remainingFraction"}
+        for group in data["groups"]:
+            group["buckets"] = [{keys.get(k, k): v for k, v in b.items()} for b in group["buckets"]]
+    run, _ = recording_runner((0, json.dumps({"command": {"data": data}}), ""))
+    client = AgyQuotaClient(tmp_path, run, homes={"main": Path.home()}, binary="/bin/agy")
+    obs = client.fetch("main", NOW)
+    assert obs == Observation(0.0, NOW, NOW, 1.0, RESET_DT)

@@ -244,7 +244,7 @@ class NavigationState:
             i = self.ids.index(self.selected_id) if (self.selected_id and self.selected_id in self.ids) else 0
             self.selected_id = self.ids[max(0, min(len(self.ids) - 1, i + delta))]
 
-    def tab(self) -> None:
+    def tab(self, reverse: bool = False) -> None:
         if self.stack:
             screen = self.stack[-1]
             if screen.detail_activity_id:
@@ -252,14 +252,24 @@ class NavigationState:
                     self.toggle_prompt()
                 return
             if screen.child_ids:
-                if screen.focus == "overview":
-                    screen.focus = "activity"
-                elif screen.focus == "activity":
-                    screen.focus = "subagents"
-                    if screen.child_ids and screen.selected_child_id not in screen.child_ids:
-                        screen.selected_child_id = screen.child_ids[0]
+                if reverse:
+                    if screen.focus == "overview":
+                        screen.focus = "subagents"
+                        if screen.child_ids and screen.selected_child_id not in screen.child_ids:
+                            screen.selected_child_id = screen.child_ids[0]
+                    elif screen.focus == "subagents":
+                        screen.focus = "activity"
+                    else:
+                        screen.focus = "overview"
                 else:
-                    screen.focus = "overview"
+                    if screen.focus == "overview":
+                        screen.focus = "activity"
+                    elif screen.focus == "activity":
+                        screen.focus = "subagents"
+                        if screen.child_ids and screen.selected_child_id not in screen.child_ids:
+                            screen.selected_child_id = screen.child_ids[0]
+                    else:
+                        screen.focus = "overview"
             else:
                 if screen.focus == "activity":
                     screen.focus = "overview"
@@ -400,8 +410,10 @@ class TelemetryBrowser:
             self.navigation.move(-1)
         elif key in ("DOWN", "j", "s", "S"):
             self.navigation.move(1)
-        elif key in ("TAB", "SHIFT_TAB", "	"):
+        elif key in ("TAB", "\t"):
             self.navigation.tab()
+        elif key in ("SHIFT_TAB", "shift_tab"):
+            self.navigation.tab(reverse=True)
         elif key in ("ENTER", "e", "E", chr(13), chr(10)):
             self.navigation.enter()
         elif key in ("p", "P"):
