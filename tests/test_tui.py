@@ -2903,3 +2903,102 @@ def test_tab_reverse_direction_on_overview_activity_subagents():
     assert nav.current_screen.focus == "activity"
     browser.handle_key("SHIFT_TAB")
     assert nav.current_screen.focus == "overview"
+
+
+def test_navigation_state_inspector_toggle():
+    nav = NavigationState()
+    assert nav.inspector is True
+    nav.toggle_inspector()
+    assert nav.inspector is False
+    nav.toggle_inspector()
+    assert nav.inspector is True
+
+
+def test_home_usage_period_navigation_and_clamping():
+    nav = NavigationState(home_focus="usage")
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    assert nav.selected_period == "today"
+
+    # Clamping at left end: today
+    for key in ("LEFT", "a", "A", "h"):
+        browser.handle_key(key)
+        assert nav.selected_period == "today"
+
+    # Moving right: today -> week -> month
+    browser.handle_key("RIGHT")
+    assert nav.selected_period == "week"
+    browser.handle_key("d")
+    assert nav.selected_period == "month"
+
+    # Clamping at right end: month
+    for key in ("RIGHT", "d", "D", "l"):
+        browser.handle_key(key)
+        assert nav.selected_period == "month"
+
+    # Moving left: month -> week -> today
+    browser.handle_key("LEFT")
+    assert nav.selected_period == "week"
+    browser.handle_key("a")
+    assert nav.selected_period == "today"
+    browser.handle_key("A")
+    assert nav.selected_period == "today"
+    browser.handle_key("h")
+    assert nav.selected_period == "today"
+
+
+def test_home_inspector_toggle_keys():
+    nav = NavigationState(home_focus="usage")
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    assert nav.inspector is True
+    browser.handle_key("i")
+    assert nav.inspector is False
+    browser.handle_key("I")
+    assert nav.inspector is True
+
+    # Also toggles when chats are focused on Home
+    nav.home_focus = "threads"
+    browser.handle_key("i")
+    assert nav.inspector is False
+    browser.handle_key("I")
+    assert nav.inspector is True
+
+
+def test_home_chats_focus_period_keys_are_noop():
+    nav = NavigationState(home_focus="threads")
+    nav.ids = ["chat1", "chat2", "chat3"]
+    nav.selected_id = "chat2"
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    for key in ("LEFT", "a", "A", "h", "RIGHT", "d", "D", "l"):
+        browser.handle_key(key)
+        assert nav.selected_period == "today"
+        assert nav.selected_id == "chat2"
+
+
+def test_non_home_screens_period_and_inspector_keys_are_noop():
+    from t3_telemetry.tui import ScreenState
+
+    # 1. In a session (stack not empty)
+    nav_session = NavigationState()
+    nav_session.stack = [ScreenState(node_id="session:s1")]
+    browser_session = TelemetryBrowser(TerminalAdapter(), nav_session)
+
+    assert nav_session.inspector is True
+    for key in ("a", "A", "d", "D", "h", "l", "i", "I", "LEFT", "RIGHT"):
+        handled = browser_session.handle_key(key)
+        assert handled is True
+        assert nav_session.inspector is True
+        assert nav_session.selected_period == "today"
+
+    # 2. In a period screen (period is not None)
+    nav_period = NavigationState(period="week")
+    browser_period = TelemetryBrowser(TerminalAdapter(), nav_period)
+
+    assert nav_period.inspector is True
+    for key in ("a", "A", "d", "D", "h", "l", "i", "I", "LEFT", "RIGHT"):
+        handled = browser_period.handle_key(key)
+        assert handled is True
+        assert nav_period.inspector is True
+        assert nav_period.period == "week"
