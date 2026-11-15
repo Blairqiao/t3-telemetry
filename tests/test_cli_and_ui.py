@@ -2018,7 +2018,7 @@ def test_overview_budget_priorities_and_line_accounting():
     stats.add('unknown-model', None, 10, 0, 0, 0, False, family='Codex')
     for height in (24, 40, 80):
         budget = _overview_budget(height, stats, 2, 5, 5, 7, 4, True, expanded=True)
-        used = (2 + 3 + 3 + 1 + budget['headline'] + 2 * budget['legend']
+        used = (6 + 3 + 1 + budget['headline'] + 2 * budget['legend']
                 + budget['graph'] + 1 + budget['pm_rows'] + budget['sub_rows'])
         assert used + budget['spare'] == height
         assert budget['sub_rows'] == 0
@@ -2046,10 +2046,10 @@ def test_overview_budget_context_graph_height_limit():
 
     stats = UsageStats()
     stats.add('claude-opus-5-5', None, 100, 200, 20, 50, False, family='Claude')
-    # Default limit caps graph at graph_natural (7) even with ample spare height
+    # By default the graph absorbs all remaining space.
     b_80 = _overview_budget(80, stats, 2, 5, 5, 7, 0, has_samples=True)
-    assert b_80['graph'] == 7
-    assert b_80['spare'] > 0
+    assert b_80['graph'] > 7
+    assert b_80['spare'] == 0
 
     # Explicit graph_max allows controlled growth up to that limit
     b_custom = _overview_budget(80, stats, 2, 5, 5, 7, 0, has_samples=True, graph_max=10)

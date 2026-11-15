@@ -63,3 +63,25 @@ def test_session_keys_and_home_provider_keys():
     assert nav.home_provider == "antigravity"
     browser.handle_key("I")
     assert not nav.inspector
+
+
+def test_overview_geometry_and_graph_growth():
+    from t3_telemetry.session_screens import _overview_body
+
+    thread = node()
+    nav = NavigationState(stack=[ScreenState(thread.thread_id)])
+    for width in (80, 109, 110, 120):
+        graph_heights = []
+        for height in (20, 30, 40, 60):
+            lines = _overview_body(thread, nav, nav.stack[-1], [], height, width, width + 4)
+            assert len(lines) == height
+            assert all(line.cell_len == width for line in lines)
+            text = [line.plain for line in lines]
+            assert any("Usage" in line for line in text)
+            assert any("Context" in line for line in text)
+            assert any("Providers & models" in line for line in text)
+            assert any("About" in line for line in text) == (width >= 110)
+            graph_start = next(i for i, line in enumerate(text) if "Context" in line and line.startswith("╭"))
+            provider_start = next(i for i, line in enumerate(text) if "Providers & models" in line)
+            graph_heights.append(provider_start - graph_start)
+        assert all(a < b for a, b in zip(graph_heights, graph_heights[1:]))
