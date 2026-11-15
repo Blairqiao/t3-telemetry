@@ -1,5 +1,6 @@
 """Tests for activity detail screens and card layouts (Task 1)."""
 
+from rich.text import Text
 from t3_telemetry.activity import ActivityEntry, build_activity_entries
 from t3_telemetry.models import (
     ModelStep,
@@ -290,3 +291,134 @@ def test_activity_detail_long_tool_call_payload_and_unicode_wrap():
     # Second item with CJK Unicode fits inside width 80
     assert "仕様書_詳細設計.md" in lines[offset_1].plain
     assert lines[offset_1].cell_len == 80
+
+
+def test_activity_detail_body_geometry():
+    """_activity_detail_body returns exact inner_height rows of inner_width cells at 24/40 and 80/120."""
+    from t3_telemetry.detail_screens import _activity_detail_body
+    from t3_telemetry.tui import ScreenState
+
+    items = [
+        TurnItem(kind="run", text="pytest tests/unit", duration_seconds=1.5),
+        TurnItem(kind="edit", text="src/app.py", duration_seconds=0.8),
+    ]
+    entry, node = _make_node(timeline=items, prompt="Fix the test run")
+
+    for height in (24, 40):
+        for width in (80, 120):
+            screen = ScreenState(node_id=node.thread_id)
+            body = _activity_detail_body(node, screen, entry, inner_height=height, inner_width=width)
+
+            assert len(body) == height, f"Expected {height} rows, got {len(body)}"
+            assert all(isinstance(line, Text) for line in body)
+            assert all(line.cell_len == width for line in body), f"All rows must have cell_len == {width}"
+
+            # Box top and bottom borders
+            assert "Activity detail" in body[0].plain
+            assert "lines " in body[0].plain
+            assert body[0].plain.startswith("╭─")
+            assert body[-1].plain.startswith("╰")
+
+
+def test_action_detail_body_geometry():
+    """_action_detail_body returns exact inner_height rows of inner_width cells at 24/40 and 80/120."""
+    from t3_telemetry.detail_screens import _action_detail_body
+    from t3_telemetry.tui import ScreenState
+
+    lines = [Text(f"Action line {i}") for i in range(50)]
+
+    for height in (24, 40):
+        for width in (80, 120):
+            screen = ScreenState(node_id="th-1", detail_item=2, detail_item_count=5)
+            node = ThreadTelemetryNode(thread_id="th-1", title="T", driver="claude", provider_instance_id="p1", model="m")
+            body = _action_detail_body(node, screen, lines, inner_height=height, inner_width=width)
+
+            assert len(body) == height, f"Expected {height} rows, got {len(body)}"
+            assert all(isinstance(line, Text) for line in body)
+            assert all(line.cell_len == width for line in body), f"All rows must have cell_len == {width}"
+
+            # Box title contains exact i of n format and note contains line range
+            assert "Action detail · 3 of 5" in body[0].plain
+            assert "lines " in body[0].plain
+            assert body[0].plain.startswith("╭─")
+            assert body[-1].plain.startswith("╰")
+
+
+def test_activity_detail_scroll_clamping_and_item_follows_scroll():
+    """Scroll clamping and detail_item follows scroll to view center, preserving selection across prompt expansion."""
+    from t3_telemetry.detail_screens import _activity_detail_body
+    from t3_telemetry.tui import ScreenState
+
+    items = [
+        TurnItem(kind="run", text=f"step {i}", duration_seconds=1.0)
+        for i in range(6)
+    ]
+    entry, node = _make_node(timeline=items, prompt="Multi-line\nprompt\nfor\nscrolling")
+    screen = ScreenState(node_id=node.thread_id)
+
+    # 1. Clamp scroll past max
+    screen.detail_scroll = 9999
+    _activity_detail_body(node, screen, entry, inner_height=24, inner_width=80)
+    assert screen.detail_scroll == screen.max_detail_scroll
+    assert screen.detail_scroll > 0
+
+    # 2. Clamp negative scroll
+    screen.detail_scroll = -10
+    _activity_detail_body(node, screen, entry, inner_height=24, inner_width=80)
+    assert screen.detail_scroll == 0
+    assert screen.detail_item == 0
+
+    # 3. detail_item follows scroll: stepping through scroll covers all items to the last
+    seen_items = set()
+    for s in range(screen.max_detail_scroll + 1):
+        screen.detail_scroll = s
+        _activity_detail_body(node, screen, entry, inner_height=24, inner_width=80)
+        seen_items.add(screen.detail_item)
+    assert seen_items == {0, 1, 2, 3, 4, 5}
+    assert screen.detail_item == 5  # at max scroll, the last item is selected
+
+    # 4. Selection across prompt expansion
+    # Select item 3
+    screen.detail_item = 3
+    screen.detail_scroll = screen.action_positions[3] - 10
+    _activity_detail_body(node, screen, entry, inner_height=24, inner_width=80)
+    saved_item = screen.detail_item
+
+    # Expand prompt: max_detail_scroll grows, item selection preserved or clamped cleanly
+    screen.detail_prompt_expanded = True
+    prev_max = screen.max_detail_scroll
+    _activity_detail_body(node, screen, entry, inner_height=24, inner_width=80)
+    assert screen.max_detail_scroll >= prev_max
+    assert 0 <= screen.detail_item < len(items)
+
+    # Collapse prompt: detail_scroll clamped if needed
+    screen.detail_prompt_expanded = False
+    screen.detail_scroll = screen.max_detail_scroll + 20  # simulate overscroll
+    _activity_detail_body(node, screen, entry, inner_height=24, inner_width=80)
+    assert screen.detail_scroll == screen.max_detail_scroll
+
+
+def test_action_detail_note_line_range():
+    """Action detail note reflects exact top–bottom lines of total, updating with scroll."""
+    from t3_telemetry.detail_screens import _action_detail_body
+    from t3_telemetry.tui import ScreenState
+
+    node = ThreadTelemetryNode(thread_id="th-1", title="T", driver="claude", provider_instance_id="p1", model="m")
+    lines = [Text(f"Line content {i}") for i in range(40)]
+
+    # 1. At scroll 0 with inner_height 24 (view_height = 22)
+    screen = ScreenState(node_id="th-1", detail_item=0, detail_item_count=1)
+    body = _action_detail_body(node, screen, lines, inner_height=24, inner_width=80)
+    assert "lines 1–22 of 40" in body[0].plain
+    assert screen.max_action_scroll == 40 - 22  # 18
+
+    # 2. At scroll 5
+    screen.action_scroll = 5
+    body = _action_detail_body(node, screen, lines, inner_height=24, inner_width=80)
+    assert "lines 6–27 of 40" in body[0].plain
+
+    # 3. Overscroll clamps to max_action_scroll (18)
+    screen.action_scroll = 100
+    body = _action_detail_body(node, screen, lines, inner_height=24, inner_width=80)
+    assert screen.action_scroll == 18
+    assert "lines 19–40 of 40" in body[0].plain
