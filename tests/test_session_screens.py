@@ -85,3 +85,50 @@ def test_overview_geometry_and_graph_growth():
             provider_start = next(i for i, line in enumerate(text) if "Providers & models" in line)
             graph_heights.append(provider_start - graph_start)
         assert all(a < b for a, b in zip(graph_heights, graph_heights[1:]))
+
+
+def test_list_tabs_geometry_selection_and_preview():
+    from t3_telemetry.session_screens import _activity_tab_body, _subagents_tab_body
+
+    children = [node("First child"), node("Second child")]
+    thread = node("Parent", children)
+    thread.steps = [ModelStep(step_index=1), ModelStep(step_index=2)]
+    thread.combined_steps = thread.steps
+    entries = build_activity_entries(thread)
+    screen = ScreenState(thread.thread_id, selected_activity_id=entries[0].entry_id,
+                         selected_child_id=children[0].thread_id)
+    nav = NavigationState(stack=[screen])
+    for width in (80, 109, 110, 120):
+        for inspector in (False, True):
+            nav.inspector = inspector
+            for render in (lambda: _activity_tab_body(thread, nav, screen, entries, 20, width),
+                           lambda: _subagents_tab_body(thread, nav, screen, 20, width)):
+                lines = render()
+                assert len(lines) == 20
+                assert all(line.cell_len == width for line in lines)
+            text = '\n'.join(line.plain for line in _activity_tab_body(thread, nav, screen, entries, 20, width))
+            assert ('Preview' in text) == (inspector and width >= 110)
+            text = '\n'.join(line.plain for line in _subagents_tab_body(thread, nav, screen, 20, width))
+            assert ('Inspector' in text) == (inspector and width >= 110)
+
+    nav.inspector = True
+    for child in children:
+        screen.selected_child_id = child.thread_id
+        lines = _subagents_tab_body(thread, nav, screen, 20, 120)
+        assert child.title in '\n'.join(line.plain[73:] for line in lines)
+    for entry in entries:
+        screen.selected_activity_id = entry.entry_id
+        lines = _activity_tab_body(thread, nav, screen, entries, 20, 120)
+        assert entry.title in '\n'.join(line.plain[73:] for line in lines)
+
+
+def test_list_tabs_empty_states():
+    from t3_telemetry.session_screens import _activity_tab_body, _subagents_tab_body
+
+    thread = node()
+    screen = ScreenState(thread.thread_id)
+    nav = NavigationState(stack=[screen])
+    activity = _activity_tab_body(thread, nav, screen, [], 12, 80)
+    subagents = _subagents_tab_body(thread, nav, screen, 12, 80)
+    assert 'No recorded activity for this agent.' in '\n'.join(line.plain for line in activity)
+    assert 'No subagents.' in '\n'.join(line.plain for line in subagents)
