@@ -2085,7 +2085,7 @@ def test_period_live_flow_and_frame_size(monkeypatch):
     frames = [render(frame) for frame in capture.updates]
     assert any("This week" in f and "Providers & models" in f and "Top threads" in f for f in frames)
     assert any("This week ›" in f for f in frames)
-    assert "Top threads" in frames[-2] and "App Threads" in frames[-1]
+    assert "Top threads" in frames[-2] and "1 ● All" in frames[-1]
     for width, height in [(60, 24), (120, 40)]:
         nav = NavigationState(period="month")
         frame = cli._browser_frame([], None, nav, height, width, usage=report, now=now)

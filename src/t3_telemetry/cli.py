@@ -1213,6 +1213,109 @@ def _root_list_body(roots: list[AppThreadRecord], nav: NavigationState, inner_he
     return body
 
 
+def _provider_tabs_title(nav: NavigationState) -> Text:
+    title = Text()
+    title.append(" ")
+    for i, provider in enumerate(HOME_PROVIDERS, 1):
+        if i > 1:
+            title.append(" │ ", style="dim")
+        is_active = provider == nav.home_provider
+        name = provider.capitalize()
+        if is_active:
+            title.append(f"{i} ● {name}", style="bold cyan")
+        else:
+            title.append(f"{i} {name}", style="dim")
+    title.append(" ")
+    return title
+
+
+def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing: bool = False) -> Text:
+    if width <= 0:
+        return Text("", no_wrap=True)
+
+    t3_top = Text("t3-top", style="bold cyan")
+
+    today_seg = Text()
+    today_seg.append("today ", style="dim")
+    if usage is not None and hasattr(usage, "periods") and "today" in usage.periods:
+        today_period = usage.periods["today"]
+        if today_period is not None and hasattr(today_period, "stats") and today_period.stats is not None:
+            stats = filter_period_stats(today_period.stats, nav.home_provider)
+            val = stats.cost.total if nav.measure == "usd" else stats.tokens.total
+            total_str = format_measure(val, nav.measure)
+        else:
+            total_str = "…"
+    else:
+        total_str = "…"
+    today_seg.append_text(magnitude_text(total_str))
+
+    this_hour_seg = Text()
+    this_hour_seg.append("this hour ", style="dim")
+    if usage is not None and hasattr(usage, "hour_value"):
+        hour_val = usage.hour_value(now, nav.measure, nav.home_provider)
+    else:
+        hour_val = 0
+    this_hour_seg.append(format_measure(hour_val, nav.measure))
+
+    running_count = 0
+    visible = home_roots(roots, nav.home_provider) if roots else []
+    for root in visible:
+        tid = getattr(root, "thread_id", None)
+        pt = snapshot.get_provider_thread(tid) if (snapshot and tid) else None
+        status = pt.status if pt else getattr(root, "status", "idle")
+        if (status or "").lower() == "running":
+            running_count += 1
+
+    if running_count > 0:
+        running_seg = Text(f"● {running_count} running", style="bold bright_green")
+    else:
+        running_seg = Text("idle", style="dim")
+
+    syncing_seg = Text("syncing…", style="dim") if syncing else None
+
+    suffix = f"{now:%a} {now.day} {now:%b}"
+    suffix_len = Text(suffix).cell_len
+
+    candidates = []
+    if syncing:
+        candidates.append([t3_top, today_seg, this_hour_seg, running_seg, syncing_seg])
+    candidates.append([t3_top, today_seg, this_hour_seg, running_seg])
+    candidates.append([t3_top, today_seg, this_hour_seg])
+    candidates.append([t3_top, today_seg])
+
+    def _assemble(parts: list[Text]) -> Text:
+        t = Text()
+        for i, p in enumerate(parts):
+            if i > 0:
+                t.append("  ·  ", style="dim")
+            t.append_text(p)
+        return t
+
+    chosen_line = None
+    for cand in candidates:
+        cand_line = _assemble(cand)
+        if cand_line.cell_len + 2 + suffix_len <= width:
+            chosen_line = cand_line
+            break
+
+    if chosen_line is None:
+        chosen_line = _assemble(candidates[-1])
+
+    line = chosen_line
+    line.no_wrap = True
+
+    if suffix_len > 0 and line.cell_len + 2 + suffix_len <= width:
+        pad = width - line.cell_len - suffix_len
+        line.append(" " * pad)
+        line.append(suffix, style="dim")
+    elif line.cell_len > width:
+        line.truncate(width, overflow="ellipsis")
+    elif line.cell_len < width:
+        line.append(" " * (width - line.cell_len))
+
+    return line
+
+
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
     nav.reconcile_roots(roots)
     roots = home_roots(roots, nav.home_provider)
@@ -1222,14 +1325,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     limit_rows = limit_lines(limits, now, inner_width) if limits is not None else []
     if limit_rows and inner_height - (len(limit_rows) + 1) < 12:
         limit_rows = []
-    strip = Text()
-    for i, provider in enumerate(HOME_PROVIDERS, 1):
-        if i > 1:
-            strip.append(" · ", style="dim")
-        is_active = provider == nav.home_provider
-        strip.append(f"{i}: ", style="cyan" if is_active else "dim")
-        strip.append(provider.capitalize(), style="bold cyan" if is_active else "dim")
-    result = [_fit(strip, inner_width)]
+    result = []
     if limit_rows:
         result.append(section_rule("Limits", inner_width, note="5h · week"))
         result.extend(limit_rows)
@@ -1368,6 +1464,7 @@ def _browser_frame(
     """
     inner_height = max(1, height - 4)
     inner_width = max(10, width - 4)
+    today = now or datetime.now().astimezone()
 
     if nav.detail_id and node:
         screen = nav.current_screen or ScreenState(node_id=node.thread_id)
@@ -1393,19 +1490,22 @@ def _browser_frame(
             body = _overview_body(node, nav, screen, entries, inner_height, inner_width, width)
         title = Text(_breadcrumb(nav, max(10, width - 8)), style="bold cyan")
         body_panel = Panel(Group(*body), title=title, box=box.ROUNDED, expand=True)
+        # "%-d" (no zero padding) is not portable, so the day goes in separately.
+        header = limits_strip(limits, today, width, suffix=f"{today:%a} {today.day} {today:%b}")
     elif nav.period:
-        body_panel = Panel(Group(*_period_body(usage, nav, inner_height, inner_width, now or datetime.now().astimezone())), title=Text(PERIOD_LABELS[nav.period], style="bold cyan"), box=box.ROUNDED, expand=True)
+        body_panel = Panel(Group(*_period_body(usage, nav, inner_height, inner_width, today)), title=Text(PERIOD_LABELS[nav.period], style="bold cyan"), box=box.ROUNDED, expand=True)
+        # "%-d" (no zero padding) is not portable, so the day goes in separately.
+        header = limits_strip(limits, today, width, suffix=f"{today:%a} {today.day} {today:%b}")
     else:
         body_panel = Panel(
-            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, now or datetime.now().astimezone(), syncing, limits)),
-            title=Text("App Threads", style="bold cyan"),
+            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits)),
+            title=_provider_tabs_title(nav),
+            title_align="left",
             box=box.ROUNDED,
             expand=True,
         )
+        header = _home_header(roots, usage, nav, snapshot, today, width, syncing)
 
-    today = now or datetime.now().astimezone()
-    # "%-d" (no zero padding) is not portable, so the day goes in separately.
-    header = limits_strip(limits, today, width, suffix=f"{today:%a} {today.day} {today:%b}")
     return _assemble_frame(header, body_panel, _footer_line(nav, node, width))
 
 
