@@ -342,7 +342,7 @@ def run_live_loop(
             nav.notice,
             nav.home_focus, nav.selected_period, nav.period, nav.selected_top_id, nav.top_scroll,
             nav.chats_tab, nav.home_provider,
-            nav.measure, nav.graph_split, nav.models_expanded,
+            nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
         )
         return (
             roots_sig,
@@ -1098,6 +1098,14 @@ def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry,
     ]
 
 
+def _root_status(snapshot, root) -> str:
+    """A root chat's status: T3 marks a working thread "active"; snapshot_thread_status maps that to "running"."""
+    tid = getattr(root, "thread_id", None)
+    if snapshot is not None and tid:
+        return snapshot_thread_status(snapshot, tid)
+    return getattr(root, "status", "idle") or "idle"
+
+
 def _chats_tabs_title(nav, t3_count, other_count):
     title = Text()
     for i, (key, label) in enumerate((("threads", f"T3 {t3_count}"), ("external", f"Other {other_count if other_count is not None else '…'}"))):
@@ -1132,8 +1140,7 @@ def _chats_body(roots, nav, height, width, snapshot, usage=None, syncing=False, 
         right = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=height)
     else:
         rid = getattr(root, "thread_id", None)
-        pt = snapshot.get_provider_thread(rid) if snapshot else None
-        right = inspector_lines(title=getattr(root, "title", None) or rid, status=pt.status if pt else getattr(root, "status", "idle"), model=getattr(root, "model", None), family=family_label(provider_key(getattr(root, "default_provider", None), getattr(root, "provider_instance_id", None))), reasoning=getattr(root, "thinking_level", None), created_at=getattr(root, "created_at", None), usage=usage.all_time.get(rid) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc))
+        right = inspector_lines(title=getattr(root, "title", None) or rid, status=_root_status(snapshot, root), model=getattr(root, "model", None), family=family_label(provider_key(getattr(root, "default_provider", None), getattr(root, "provider_instance_id", None))), reasoning=getattr(root, "thinking_level", None), created_at=getattr(root, "created_at", None), usage=usage.all_time.get(rid) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc))
     return hstack([left, right[:height]], [list_w, iw], gap=1)[:height]
 
 
@@ -1197,8 +1204,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
-        pt = snapshot.get_provider_thread(root.thread_id) if snapshot else None
-        status = pt.status if pt else getattr(root, "status", "idle")
+        status = _root_status(snapshot, root)
 
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
@@ -1264,10 +1270,7 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     running_count = 0
     visible = home_roots(roots, nav.home_provider) if roots else []
     for root in visible:
-        tid = getattr(root, "thread_id", None)
-        pt = snapshot.get_provider_thread(tid) if (snapshot and tid) else None
-        status = pt.status if pt else getattr(root, "status", "idle")
-        if (status or "").lower() == "running":
+        if _root_status(snapshot, root) == "running":
             running_count += 1
 
     if running_count > 0:

@@ -228,11 +228,13 @@ def test_sparkline():
     assert res_none_group.plain[0] == " "  # both were None
     assert res_none_group.plain[1] == "█"  # group sum 10 is max
 
-    # 2. Padding 3 -> 10
-    res_padded = sparkline([1, 2, 3], 10)
-    assert res_padded.cell_len == 10
-    assert res_padded.plain.startswith(" " * 7)
-    assert res_padded.plain.endswith("█")
+    # 2. A short series stretches across the width instead of leaving a blank run
+    res_stretched = sparkline([1, 2, 3], 10)
+    assert res_stretched.cell_len == 10
+    assert " " not in res_stretched.plain
+    assert res_stretched.plain.endswith("█")
+    assert res_stretched.plain[0] == res_stretched.plain[3]  # value 1 covers cells 0-3
+    assert sparkline([], 4).plain == "    "
 
     # 3. None cells blank
     res_none = sparkline([None, 5], 2)
@@ -579,3 +581,17 @@ def test_inspector_lines():
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
 
+
+
+def test_usage_row_line_bars_start_in_the_same_column():
+    from t3_telemetry.usage import UsageStats
+    from t3_telemetry.ui import usage_row_line
+    from datetime import datetime, timezone
+
+    stats = UsageStats()
+    stats.add("claude-sonnet-4", datetime(2026, 11, 4, tzinfo=timezone.utc), 100, 900, 0, 20, False, family="Claude")
+    today = usage_row_line("Today", "Nov 15", stats, "tokens", 70, pointed=True, focused=True)
+    week = usage_row_line("This week", "Nov 09–Nov 15", stats, "tokens", 70, pointed=False, focused=True)
+    first_bar = lambda line: min(i for i, ch in enumerate(line.plain) if ch in "█▓▒░")
+    assert first_bar(today) == first_bar(week)
+    assert today.cell_len == week.cell_len == 70
