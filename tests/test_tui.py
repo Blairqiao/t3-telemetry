@@ -1156,6 +1156,20 @@ def _detail_text(step, node=None, **kwargs):
     return entry, "\n".join(line.plain for line in build_activity_detail_lines(entry, node, **kwargs))
 
 
+def _span_is_dim(line, needle):
+    """True when the text `needle` in a (possibly boxed) line renders dim."""
+    start = line.plain.index(needle)
+    end = start + len(needle)
+    if line.style == "dim":
+        return True
+    return any(str(span.style) == "dim" and span.start <= start and span.end >= end for span in line.spans)
+
+
+def _box_flat(text):
+    """Box contents joined into one string, with borders stripped, so wrapped text reads contiguously."""
+    return " ".join(line.strip(" │") for line in text.splitlines())
+
+
 def test_recorded_command_gives_title_and_inspectable_details():
     from t3_telemetry.models import ModelStep, ToolCallDetail
 
@@ -1242,7 +1256,7 @@ def test_prompt_section_collapsed_and_expanded_ten_lines():
     assert "  line 10" not in text_collapsed
 
     hint_line = next(l for l in lines_collapsed if "more lines" in l.plain)
-    assert hint_line.style == "dim"
+    assert _span_is_dim(hint_line, "… 7 more lines · P to expand")
 
     # Expanded rendering (prompt_expanded=True)
     lines_expanded = build_activity_detail_lines(entry, node, prompt_expanded=True)
@@ -1302,7 +1316,7 @@ def test_prompt_section_truncation_collapsed_and_expanded():
     assert "  … (truncated)" in text_short_col
     assert "more lines · P to expand" not in text_short_col
     trunc_line = next(l for l in lines_short_col if "(truncated)" in l.plain)
-    assert trunc_line.style == "dim"
+    assert _span_is_dim(trunc_line, "… (truncated)")
 
     # Expanded with truncated=True and 10 lines
     long_lines = [f"line {i}" for i in range(1, 11)]
@@ -1321,7 +1335,7 @@ def test_prompt_section_truncation_collapsed_and_expanded():
     assert "  … (truncated)" in text_long_exp
     assert "more lines · P to expand" not in text_long_exp
     trunc_line_exp = next(l for l in lines_long_exp if "(truncated)" in l.plain)
-    assert trunc_line_exp.style == "dim"
+    assert _span_is_dim(trunc_line_exp, "… (truncated)")
 
 
 def test_prompt_section_picks_first_user_role():
@@ -1356,7 +1370,7 @@ def test_provider_turn_prompt_title_and_usage_labels():
     zero = ModelStep(step_index=2, activity_kind="provider_turn", provider_turn_id="pz")
     entry, text = _detail_text(zero)
     assert entry.total_tokens == 0
-    assert next(line for line in text.splitlines() if line.strip().startswith("Total")).split() == ["Total", "0"]
+    assert next(line for line in text.splitlines() if line.strip(" │").startswith("Total")).strip(" │").split() == ["Total", "0"]
     fb = ModelStep(step_index=3, activity_kind="provider_turn", provider_turn_id="pf", input_tokens=9,
                    usage_provenance="cumulative_fallback")
     entry, text = _detail_text(fb)
@@ -1738,7 +1752,7 @@ def test_detail_view_claude_turn_with_mixed_timeline():
     entry, text = _detail_text(step)
 
     assert "─ Execution Story" in text
-    assert "2 commands · 1 edit · 1 tool · 1 search · 1 subagent · 1 thinking · 1 error · 1 compaction" in text
+    assert "2 commands · 1 edit · 1 tool · 1 search · 1 subagent · 1 thinking · 1 error · 1 compaction" in _box_flat(text)
     assert "[Run] uv run pytest" in text
     assert "1.5s" in text
     assert "[Edit] src/ui.py" in text
