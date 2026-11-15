@@ -1346,7 +1346,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
             last = period.window.end - timedelta(days=1)
             date_label = f"{start:%b %d}" if key == "today" else f"{start:%b %d}–{last:%b %d}"
         periods.append((key, period, stats, date_label))
-    if inner_width >= CARDS_MIN_WIDTH and inner_height >= 5 + CHATS_MIN_LINES:
+    if inner_width >= CARDS_MIN_WIDTH and inner_height >= 6 + CHATS_MIN_LINES:
         cw = (inner_width - 2) // 3
         widths = [cw, cw, inner_width - 2 - 2 * cw]
         usage_lines = hstack([
