@@ -60,16 +60,16 @@ def test_format_tokens():
 
 
 def test_magnitude_text_styles_by_unit():
-    from t3_telemetry.ui import TOKEN_MILLIONS_STYLE, magnitude_text, token_text
+    from t3_telemetry.ui import TOKEN_MILLIONS_STYLE, UNIT_MILLIONS_STYLE, magnitude_text, token_text
 
     billions = token_text(1_250_000_000)
     assert billions.plain == "1.25B"
-    assert [(span.start, span.end, span.style) for span in billions.spans] == [(0, 5, "bold")]
+    assert [(span.start, span.end, span.style) for span in billions.spans] == [(0, 4, "bold"), (4, 5, UNIT_MILLIONS_STYLE)]
     millions = token_text(3_120_000)
     assert millions.plain == "3.12M"
     assert TOKEN_MILLIONS_STYLE == "bold"
-    assert [(span.start, span.end, span.style) for span in millions.spans] == [(0, 5, "bold")]
-    assert token_text(146_300).plain == "146k" and not token_text(146_300).spans
+    assert [(span.start, span.end, span.style) for span in millions.spans] == [(0, 4, "bold"), (4, 5, UNIT_MILLIONS_STYLE)]
+    assert token_text(146_300).plain == "146k" and [(span.start, span.end, span.style) for span in token_text(146_300).spans] == [(3, 4, "dim")]
     small = token_text(850)
     assert small.plain == "850" and small.spans[0].style == "dim"
     approx = magnitude_text("2.50M~")
