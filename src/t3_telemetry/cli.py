@@ -83,6 +83,32 @@ from t3_telemetry.ui import (
     magnitude_text, model_pill, inspector_lines,
     get_status_style,
 )
+from t3_telemetry.screen_common import (
+    _agent_total,
+    _breadcrumb,
+    _fit,
+    _usage_label,
+)
+from t3_telemetry.session_screens import (
+    _activity_tab_body,
+    _child_table,
+    _identity_line,
+    _overview_body,
+    _overview_budget,
+    _subagents_tab_body,
+    _tab_strip,
+    session_frame,
+)
+from t3_telemetry.detail_screens import (
+    _action_detail_body,
+    _activity_detail_body,
+)
+from t3_telemetry.period_screen import (
+    SCOPE_PHRASE,
+    _period_body,
+    period_frame,
+)
+
 
 
 LIMITS_REFRESH_SECONDS = 15.0
@@ -614,19 +640,6 @@ def run_live_loop(
     return 0
 
 
-def _usage_label(row, measure: str) -> str:
-    """A thread's total in the active measure; spend with no list price reads 'unpriced', not $0."""
-    if measure == "usd" and row.cost.total <= 0 and row.cost.unpriced_tokens:
-        return "unpriced"
-    return format_measure(row.value(measure), measure)
-
-
-def _fit(text: Text, width: int) -> Text:
-    text.no_wrap = True
-    text.truncate(max(1, width), overflow="ellipsis")
-    return text
-
-
 def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: int) -> Text:
     """The only place key help appears; the keys match the current focus."""
     screen = nav.current_screen
@@ -682,420 +695,6 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         if foot.cell_len + len(note) <= width:
             foot.append(note, style="dim")
     return _fit(foot, width)
-
-
-def _breadcrumb(nav: NavigationState, width: int) -> str:
-    """Path above the selected overview, trimmed from the left so the current agent stays visible."""
-    names = [s.title or s.node_id[:8] for s in nav.stack]
-    if len(names) <= 1 and not nav.period:
-        return "Overview"
-    crumb = (PERIOD_LABELS[nav.period] + " › " if nav.period and names else "") + " › ".join(names)
-    if len(crumb) > width:
-        crumb = "… " + crumb[-(width - 2):]
-    return crumb
-
-
-def _agent_total(node: ThreadTelemetryNode, measure: str) -> str:
-    """Spend of this agent plus every subagent below it, in the active measure."""
-    if measure == "usd":
-        cost = node_cost(node)
-        return "unpriced" if cost.total <= 0 and cost.unpriced_tokens else format_measure(cost.total, measure)
-    return format_measure(node.rollup_metrics.total_tokens, measure)
-
-
-def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens") -> Text:
-    """Selected agent: title in status color, then textual status, total spend, driver and model."""
-    style = get_status_style(node.status)
-    tail = Text()
-    tail.append("  ")
-    tail.append(node.status.upper(), style=style or "bold")
-    ident = node.native_id if node.thread_id.startswith(SESSION_PREFIX) and node.native_id else node.thread_id
-    title = Text(f"{node.title} ({ident[:8]})", style=style or "bold")
-    total = _agent_total(node, measure)
-    unit = (" est." if total.startswith("$") else "") if measure == "usd" else " tokens"
-    total_text = f"  ·  Total {total}{unit}"
-    meta = [node.driver, node.model or "unknown"] if width >= 76 + len(total_text) else [node.model or "unknown"]
-    if getattr(node, "thinking_level", None) and width >= 76:
-        meta.append(f"reasoning: {node.thinking_level}")
-    meta_text = "".join(f"  ·  {m}" for m in meta)
-    # The total is shown only when the title still fits whole (or keeps 24 cells).
-    show_total = width - tail.cell_len - len(meta_text) - len(total_text) >= min(title.cell_len, 24)
-    if show_total:
-        tail.append("  ·  ", style="dim")
-        tail.append("Total ", style="dim")
-        tail.append(total, style="bold")
-        tail.append(unit, style="dim")
-    for m in meta:
-        tail.append("  ·  ", style="dim")
-        if m.startswith("reasoning: "):
-            tail.append("reasoning: ", style="dim")
-            tail.append(m.removeprefix("reasoning: "), style="bold cyan")
-        elif m == node.driver:
-            tail.append(m, style="dim")
-        else:
-            tail.append(m, style="bold")
-    _fit(title, max(12, width - tail.cell_len))
-    title.append_text(tail)
-    return _fit(title, width)
-
-
-def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, show_header: bool, focused: bool, width: int, range_label: str, measure: str = "tokens") -> Table:
-    # The section rule above carries the name, range and focus; the header names columns only.
-    table = Table(box=None, expand=True, padding=(0, 1), show_header=show_header, pad_edge=False, show_edge=False, header_style="dim")
-    table.add_column("", ratio=2, no_wrap=True, overflow="ellipsis")
-    table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
-    table.add_column("Steps", justify="right", no_wrap=True)
-    table.add_column("Cost" if measure == "usd" else "Tokens", justify="right", no_wrap=True)
-    table.add_column("Time", justify="right", no_wrap=True)
-    for child in window:
-        is_sel = child.thread_id == screen.selected_child_id
-        highlighted = is_sel and focused
-        # On the highlight background the row style supplies bright text.
-        title = Text()
-        title.append("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
-        title.append(child.title, style="" if highlighted else (get_status_style(child.status) or "bold"))
-        m = child.rollup_metrics
-        table.add_row(
-            title,
-            child.model or "unknown",
-            str(m.step_count),
-            magnitude_text(_agent_total(child, measure)),
-            format_duration(m.duration_seconds),
-            style=SELECTED_ROW_STYLE if highlighted else "",
-        )
-    return table
-
-
-def _tab_strip(screen: ScreenState, activity_count: int, width: int, subagent_count: int = 0) -> Text:
-    """Tab strip for an agent screen: Overview, Activity (N), and optionally Subagents (N)."""
-    strip = Text()
-    if subagent_count <= 0:
-        if screen.focus == "activity":
-            strip.append(" Overview", style="dim")
-            strip.append("  ")
-            strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
-        else:
-            strip.append("▌ Overview", style="bold cyan")
-            strip.append("   ")
-            strip.append(f"Activity ({activity_count}) ", style="dim")
-        return _fit(strip, width)
-
-    if screen.focus == "activity":
-        strip.append(" Overview", style="dim")
-        strip.append("  ")
-        strip.append(f"▌ Activity ({activity_count}) ", style="bold cyan")
-        strip.append("  ")
-        strip.append(f"Subagents ({subagent_count}) ", style="dim")
-    elif screen.focus == "subagents":
-        strip.append(" Overview", style="dim")
-        strip.append("   ")
-        strip.append(f"Activity ({activity_count})", style="dim")
-        strip.append("  ")
-        strip.append(f"▌ Subagents ({subagent_count}) ", style="bold cyan")
-    else:
-        strip.append("▌ Overview", style="bold cyan")
-        strip.append("   ")
-        strip.append(f"Activity ({activity_count})", style="dim")
-        strip.append("   ")
-        strip.append(f"Subagents ({subagent_count}) ", style="dim")
-    return _fit(strip, width)
-
-
-def _activity_tab_body(
-    node: ThreadTelemetryNode,
-    nav: NavigationState,
-    screen: ScreenState,
-    entries: list,
-    inner_height: int,
-    inner_width: int,
-) -> list:
-    """Full-height activity tab for an agent screen."""
-    identity = _identity_line(node, inner_width, nav.measure)
-    tab_strip = _tab_strip(screen, len(entries), inner_width, subagent_count=len(node.subagents))
-    lines = max(0, inner_height - 3)
-
-    entry_ids = [e.entry_id for e in entries]
-    act_total = len(entries)
-    act_sel = entry_ids.index(screen.selected_activity_id) if screen.selected_activity_id in entry_ids else max(0, act_total - 1)
-
-    if not entries:
-        note = "0 of 0"
-        table = build_activity_table(
-            [],
-            interactive=True,
-            focused=True,
-            range_label=note,
-            measure=nav.measure,
-            detailed=True,
-            width=inner_width,
-        )
-        return [
-            identity,
-            tab_strip,
-            section_rule("Activity", inner_width, note=note, focused=True),
-            Viewport(table, height=lines, width=inner_width),
-        ]
-
-    header_lines, rows = table_geometry(lines)
-    start = window_start(act_total, act_sel, screen.activity_offset, rows)
-    screen.activity_offset = start
-    window = entries[start : start + rows]
-    note = activity_range_label(start, len(window), act_total)
-    table = build_activity_table(
-        window,
-        selected_id=entry_ids[act_sel],
-        focused=True,
-        interactive=True,
-        show_header=header_lines > 0,
-        range_label=note,
-        measure=nav.measure,
-        model=node.model,
-        syncing=node.store_state == "syncing",
-        detailed=True,
-        width=inner_width,
-    )
-    return [
-        identity,
-        tab_strip,
-        section_rule("Activity", inner_width, note=note, focused=True),
-        Viewport(table, height=lines, width=inner_width),
-    ]
-
-
-def _subagents_tab_body(
-    node: ThreadTelemetryNode,
-    nav: NavigationState,
-    screen: ScreenState,
-    inner_height: int,
-    inner_width: int,
-    entries: list | None = None,
-) -> list:
-    """Full-height subagents tab for an agent screen."""
-    identity = _identity_line(node, inner_width, nav.measure)
-    children = list(node.subagents)
-    act_count = len(entries) if entries is not None else len(build_activity_entries(node, 20))
-    tab_strip = _tab_strip(screen, act_count, inner_width, subagent_count=len(children))
-    lines = max(0, inner_height - 3)
-
-    child_ids = [c.thread_id for c in children]
-    sub_total = len(children)
-    child_sel = child_ids.index(screen.selected_child_id) if screen.selected_child_id in child_ids else 0
-
-    if not children:
-        note = "0 of 0"
-        table = build_subagents_table(
-            [],
-            selected_id=None,
-            focused=True,
-            width=inner_width,
-            measure=nav.measure,
-            show_header=True,
-        )
-        return [
-            identity,
-            tab_strip,
-            section_rule("Subagents", inner_width, note=note, focused=True),
-            Viewport(table, height=lines, width=inner_width),
-        ]
-
-    header_lines, rows = table_geometry(lines)
-    start = window_start(sub_total, child_sel, screen.child_scroll, rows)
-    screen.child_scroll = start
-    window = children[start : start + rows]
-    note = activity_range_label(start, len(window), sub_total)
-    table = build_subagents_table(
-        window,
-        selected_id=screen.selected_child_id,
-        focused=True,
-        width=inner_width,
-        measure=nav.measure,
-        show_header=header_lines > 0,
-    )
-    return [
-        identity,
-        tab_strip,
-        section_rule("Subagents", inner_width, note=note, focused=True),
-        Viewport(table, height=lines, width=inner_width),
-    ]
-
-
-def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int,
-                     graph_full: int, graph_natural: int, children: int = 0,
-                     has_samples: bool = False, syncing: bool = False, expanded: bool = False,
-                     graph_max: int | None = None) -> dict:
-    """Allocate overview lines in display priority order."""
-    providers = sum(1 for tokens in stats.provider_tokens.values() if tokens.total > 0)
-    pm_rows = 0 if syncing else provider_model_row_count(stats, max_rows=max(1, providers))
-    # Syncing replaces the table with a single status line.
-    # identity + strip, scope grid (header + 2 rows), 3 section rules (Usage, Context, Providers & models), kind bar
-    fixed = 2 + 3 + 3 + (0 if syncing else 1)
-    fixed += 1 if syncing else 1 + pm_rows
-    sub_rows = 0
-    graph = graph_min
-    spare = inner_height - fixed - graph
-    if spare < 0:
-        graph = max(1, graph + spare)
-        spare = max(0, inner_height - fixed - graph)
-    headline = False
-    legend = False
-    if not syncing and spare >= 1:
-        headline = True
-        spare -= 1
-    if not syncing and spare >= legend_lines:
-        legend = True
-        spare -= legend_lines
-    if not syncing:
-        full_rows = provider_model_row_count(stats, max_rows=10**6, expanded=expanded)
-        # A model group may need multiple rows before any additional rows appear.
-        for limit in range(pm_rows + 1, full_rows + 1):
-            count = provider_model_row_count(stats, max_rows=limit, expanded=expanded)
-            if count - pm_rows <= spare:
-                spare -= count - pm_rows
-                pm_rows = count
-    limit = graph_max if graph_max is not None else graph_natural
-    def grow_graph(amount):
-        nonlocal graph, spare
-        allowed = max(0, limit - graph)
-        added = min(max(0, amount), spare, allowed)
-        graph += added
-        spare -= added
-    grow_graph(graph_full - graph)
-    grow_graph(graph_natural - graph)
-    if has_samples:
-        grow_graph(limit - graph)
-    return dict(graph=graph, pm_rows=pm_rows, sub_rows=0,
-                headline=headline, legend=legend, spare=spare)
-
-
-def _overview_body(
-    node: ThreadTelemetryNode,
-    nav: NavigationState,
-    screen: ScreenState,
-    entries: list,
-    inner_height: int,
-    inner_width: int,
-    width: int,
-) -> list:
-    identity = _identity_line(node, inner_width, nav.measure)
-    scope_lines = [_fit(line, inner_width) for line in build_scopes_summary(node, width=inner_width, measure=nav.measure)]
-    children = list(node.subagents)
-    stats = stats_for_node(node)
-    syncing = node.store_state == "syncing"
-    plot_rows = 3 if inner_height <= 20 else (5 if inner_height <= 26 else (7 if inner_height <= 32 else (9 if inner_height <= 44 else 11)))
-    graph_min = context_graph_min_height(node, inner_width, 3)
-    graph_full = max(graph_min, len(context_graph_lines(node, inner_width, 3)))
-    graph_natural = max(graph_full, len(context_graph_lines(node, inner_width, plot_rows)))
-    legend_count = len(breakdown_lines(stats, nav.measure, inner_width, scope="this chat's", headline_on=False, legend="compact")) - 1
-    alloc = _overview_budget(inner_height, stats, legend_count, graph_min, graph_full,
-                             graph_natural, len(children), bool(node.context_samples), syncing,
-                             expanded=nav.models_expanded, graph_max=graph_natural)
-    block = [] if syncing else breakdown_lines(stats, nav.measure, inner_width, scope="this chat's",
-                                                headline_on=alloc["headline"],
-                                                legend="compact" if alloc["legend"] else "none")
-    body: list = [identity, _tab_strip(screen, len(entries), inner_width, subagent_count=len(children)),
-                  section_rule("Usage", inner_width), *scope_lines, *block,
-                  section_rule("Context", inner_width),
-                  render_context_graph(node, width=inner_width, as_panel=False, height=alloc["graph"], min_plot_rows=3),
-                  section_rule("Providers & models", inner_width, note="est. $" if nav.measure == "usd" else "tokens")]
-    if syncing:
-        body.append(Text("syncing…", style="dim"))
-    else:
-        table = build_provider_model_table(stats, nav.measure, inner_width, max_rows=alloc["pm_rows"], show_header=True,
-                                           expanded=nav.models_expanded)
-        body.append(Viewport(table, height=1 + alloc["pm_rows"], width=inner_width))
-    return body
-
-
-def _action_detail_body(node: ThreadTelemetryNode, screen: ScreenState, lines: list, inner_height: int, inner_width: int, unit: str = "tokens") -> list:
-    """Scrollable full text of one 'What it did' item."""
-    measuring = Console(width=inner_width, force_terminal=True, color_system=None)
-    opts = measuring.options.update(width=inner_width, height=None)
-    group = Group(*lines)
-    total_lines = len(list(Segment.split_lines(measuring.render(group, opts))))
-    view_height = max(1, inner_height - 2)
-    screen.max_action_scroll = max(0, total_lines - view_height)
-    screen.action_scroll = max(0, min(screen.action_scroll, screen.max_action_scroll))
-    top = screen.action_scroll + 1
-    bottom = min(total_lines, screen.action_scroll + view_height)
-    note = f"{screen.detail_item + 1} of {screen.detail_item_count} · lines {top}–{bottom} of {total_lines}"
-    return [
-        _identity_line(node, inner_width, unit),
-        section_rule("Action detail", inner_width, note=note, focused=True),
-        Viewport(group, height=view_height, scroll=screen.action_scroll, width=inner_width),
-    ]
-
-
-def _activity_detail_body(node: ThreadTelemetryNode, screen: ScreenState, entry, inner_height: int, inner_width: int, unit: str = "tokens") -> list:
-    """Scrollable full detail for one activity; shows everything the one-line row elides."""
-    measuring = Console(width=inner_width, force_terminal=True, color_system=None)
-    opts = measuring.options.update(width=inner_width, height=None)
-
-    view_height = max(1, inner_height - 2)
-    screen.view_height = view_height
-
-    actions = ActionsView(
-        selected=screen.detail_item,
-        scroll=0,
-        rows=100_000,
-        focused=True,
-    )
-    detail_lines = build_activity_detail_lines(
-        entry, node, width=inner_width, prompt_expanded=screen.detail_prompt_expanded, actions_view=actions
-    )
-    screen.detail_item_count = actions.count
-
-    line_heights = [len(list(Segment.split_lines(measuring.render(line, opts)))) for line in detail_lines]
-    prefix = [0]
-    for h in line_heights:
-        prefix.append(prefix[-1] + h)
-    total_lines = prefix[-1]
-    screen.action_positions = [prefix[offset] for offset in actions.item_line_offsets]
-
-    if screen.action_positions:
-        last_pos = screen.action_positions[-1]
-        target_scroll = max(0, int(math.ceil(last_pos - min(screen.action_positions[0], view_height / 2))))
-        needed_total = target_scroll + view_height
-        extra_lines = max(0, needed_total - total_lines)
-    else:
-        extra_lines = 0
-
-    total_lines += extra_lines
-
-    screen.max_detail_scroll = max(0, total_lines - view_height)
-    screen.detail_scroll = max(0, min(screen.detail_scroll, screen.max_detail_scroll))
-
-    if screen.action_positions:
-        center = screen.detail_scroll + min(screen.action_positions[0], view_height / 2)
-        selected_item = min(
-            range(len(screen.action_positions)),
-            key=lambda i: (abs(screen.action_positions[i] - center), i),
-        )
-    else:
-        selected_item = 0
-
-    if selected_item != screen.detail_item:
-        screen.detail_item = selected_item
-        actions.selected = selected_item
-        detail_lines = build_activity_detail_lines(
-            entry, node, width=inner_width, prompt_expanded=screen.detail_prompt_expanded, actions_view=actions
-        )
-
-    if extra_lines > 0:
-        detail_lines.extend([Text("")] * extra_lines)
-
-    screen.detail_item_scroll = 0
-    detail_group = Group(*detail_lines)
-    top = screen.detail_scroll + 1
-    bottom = min(total_lines, screen.detail_scroll + view_height)
-    head = section_rule(
-        "Activity detail", inner_width, note=f"lines {top}–{bottom} of {total_lines}",
-        focused=True,
-    )
-    return [
-        _identity_line(node, inner_width, unit),
-        head,
-        Viewport(detail_group, height=view_height, scroll=screen.detail_scroll, width=inner_width),
-    ]
 
 
 def _root_status(snapshot, root) -> str:
@@ -1376,98 +975,6 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     return [_fit(line, inner_width) for line in result[:inner_height]]
 
 
-SCOPE_PHRASE = {"today": "today's", "week": "this week's", "month": "this month's"}
-
-
-def _period_body(usage, nav, inner_height, inner_width, now) -> list:
-    if usage is None:
-        return [Text("Loading usage…", style="italic")]
-    p = usage.periods[nav.period]
-    start = p.window.start
-    end = p.window.end - timedelta(days=1)
-    date = lambda d: f"{d:%a} {d.day} {d:%b}"
-    label = (date(start) if nav.period == "today" else f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}")
-    header = Text()
-    header.append(label, style="bold")
-    header.append("  ·  ", style="dim")
-    header.append("Total ", style="dim")
-    header.append(format_measure(p.total_value(nav.measure), nav.measure), style="bold")
-    if nav.measure == "usd":
-        header.append(" est.", style="dim")
-    block = []
-    variants = (
-        dict(headline_on=True, legend="detailed", kpis_on=True),
-        dict(headline_on=True, legend="compact", kpis_on=True),
-        dict(headline_on=True, legend="compact", kpis_on=False),
-        dict(headline_on=False, legend="compact", kpis_on=False),
-        dict(headline_on=False, legend="none", kpis_on=False),
-    )
-    min_pm_rows = provider_model_row_count(p.stats, len(p.by_provider)) or 1
-    thinking_lines = int(p.stats.thinking_tokens > 0)
-    rest_min = 12 + min_pm_rows + thinking_lines
-    for variant in variants:
-        lines = breakdown_lines(p.stats, nav.measure, inner_width, scope=SCOPE_PHRASE[nav.period], **variant)
-        if 1 + len(lines) + rest_min <= inner_height:
-            block = [section_rule("Breakdown", inner_width, note="tokens" if nav.measure == "tokens" else "est. $"), *lines]
-            break
-    inner_height_rest = inner_height - len(block)
-    plot_rows = 4 if inner_height_rest <= 24 else (6 if inner_height_rest <= 34 else 8)
-    graph = usage_graph_lines(p, inner_width, plot_rows, now, split=nav.graph_split, measure=nav.measure)
-    if 1 + 1 + len(graph) + 1 + 1 + thinking_lines + min_pm_rows + 4 > inner_height_rest:
-        plot_rows = 3
-        graph = usage_graph_lines(p, inner_width, plot_rows, now, split=nav.graph_split, measure=nav.measure)
-    show_header = 1 + 1 + len(graph) + 1 + 1 + thinking_lines + min_pm_rows + 4 <= inner_height_rest
-    fixed_lines = 1 + 1 + 1 + int(show_header) + thinking_lines + 1
-    expanded = nav.models_expanded
-    pm_rows = max(min_pm_rows, min(provider_model_row_count(p.stats, 10**6, expanded), inner_height_rest - len(graph) - fixed_lines - 3))
-    pm_rows = provider_model_row_count(p.stats, pm_rows, expanded)  # rows actually drawn; a collapsed group can leave the cap unused
-    table = build_provider_model_table(p.stats, nav.measure, inner_width, max_rows=pm_rows, show_header=show_header, expanded=expanded)
-    thinking_line = None
-    if p.stats.thinking_tokens > 0:
-        entries = [f"Thinking {format_tokens(p.stats.thinking_tokens)} (included in output)"]
-        for prov in PROVIDER_ORDER:
-            n = p.stats.provider_thinking.get(prov, 0)
-            if n > 0:
-                entries.append(f"{prov} {format_tokens(n)}")
-        for prov, n in p.stats.provider_thinking.items():
-            if prov not in PROVIDER_ORDER and n > 0:
-                entries.append(f"{prov} {format_tokens(n)}")
-        thinking_line = _fit(Text(" · ".join(entries), style="dim"), inner_width)
-    threads = p.top(nav.measure)
-    rows = max(1, inner_height_rest - (len(graph) + fixed_lines + pm_rows))
-    ids = [t.thread_id for t in threads]
-    selected = ids.index(nav.selected_top_id) if nav.selected_top_id in ids else 0
-    start_idx = window_start(len(threads), selected, nav.top_scroll, rows)
-    nav.top_scroll = start_idx
-    window = threads[start_idx:start_idx + rows]
-    result = [header, *block, section_rule("Usage over time", inner_width), *graph, section_rule("Providers & models", inner_width), table]
-    if thinking_line is not None:
-        result.append(thinking_line)
-    result.append(section_rule("Top threads", inner_width, note=activity_range_label(start_idx, len(window), len(threads)), focused=True))
-    # Fixed provider and token columns so titles all end at the same place.
-    provider_labels = ["+".join(t.providers) for t in window]
-    token_labels = [_usage_label(t, nav.measure) for t in window]
-    token_w = max((len(x) for x in token_labels), default=0)
-    provider_w = min(max((len(x) for x in provider_labels), default=0), max(0, (inner_width - 2) // 3))
-    title_w = max(1, inner_width - 2 - (2 + provider_w) - (2 + token_w))
-    for thread, providers, tokens in zip(window, provider_labels, token_labels):
-        is_selected = thread.thread_id == nav.selected_top_id
-        line = Text("▶ " if is_selected else "  ", style="bold cyan")
-        title = _fit(Text(thread.title, style="" if is_selected else get_status_style(thread.status)), title_w)
-        line.append_text(title)
-        line.append(" " * (title_w - title.cell_len))
-        line.append_text(_fit(Text("  " + providers, style="" if is_selected else "dim"), 2 + provider_w) if provider_w else Text())
-        line.append(" " * max(0, inner_width - token_w - line.cell_len))
-        line.append(" " * (token_w - len(tokens)))
-        line.append_text(magnitude_text(tokens))
-        if is_selected:
-            line.stylize(SELECTED_ROW_STYLE)
-        result.append(_fit(line, inner_width))
-    if not threads:
-        result.append(Text("No usage recorded", style="italic"))
-    return result
-
-
 def _browser_frame(
     roots: list[AppThreadRecord],
     node: ThreadTelemetryNode | None,
@@ -1488,35 +995,13 @@ def _browser_frame(
     today = now or datetime.now().astimezone()
 
     if nav.detail_id and node:
-        screen = nav.current_screen or ScreenState(node_id=node.thread_id)
-        entries = build_activity_entries(node, max_steps)
-        if nav.current_screen is screen:
-            nav.sync_activities([e.entry_id for e in entries], launch_targets(entries))
-        detail_entry = next((e for e in entries if e.entry_id == screen.detail_activity_id), None) if screen.detail_activity_id else None
-        action_lines = None
-        if detail_entry is not None and screen.action_open:
-            action_lines = build_action_detail_lines(detail_entry.detail, screen.detail_item, inner_width)
-            if action_lines is None:
-                screen.close_action()
-                nav.notice = "Action is no longer available"
-        if action_lines is not None:
-            body = _action_detail_body(node, screen, action_lines, inner_height, inner_width, nav.measure)
-        elif detail_entry is not None:
-            body = _activity_detail_body(node, screen, detail_entry, inner_height, inner_width, nav.measure)
-        elif screen.focus == "activity":
-            body = _activity_tab_body(node, nav, screen, entries, inner_height, inner_width)
-        elif screen.focus == "subagents":
-            body = _subagents_tab_body(node, nav, screen, inner_height, inner_width, entries=entries)
-        else:
-            body = _overview_body(node, nav, screen, entries, inner_height, inner_width, width)
-        title = Text(_breadcrumb(nav, max(10, width - 8)), style="bold cyan")
-        body_panel = Panel(Group(*body), title=title, box=box.ROUNDED, expand=True)
-        # "%-d" (no zero padding) is not portable, so the day goes in separately.
-        header = limits_strip(limits, today, width, suffix=f"{today:%a} {today.day} {today:%b}")
+        header, body_panel = session_frame(
+            node, nav, height, width, max_steps, limits=limits, now=today
+        )
     elif nav.period:
-        body_panel = Panel(Group(*_period_body(usage, nav, inner_height, inner_width, today)), title=Text(PERIOD_LABELS[nav.period], style="bold cyan"), box=box.ROUNDED, expand=True)
-        # "%-d" (no zero padding) is not portable, so the day goes in separately.
-        header = limits_strip(limits, today, width, suffix=f"{today:%a} {today.day} {today:%b}")
+        header, body_panel = period_frame(
+            usage, nav, height, width, limits=limits, now=today
+        )
     else:
         body_panel = Panel(
             Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits)),
