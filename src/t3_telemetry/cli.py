@@ -96,7 +96,6 @@ from t3_telemetry.session_screens import (
     _overview_body,
     _overview_budget,
     _subagents_tab_body,
-    _tab_strip,
     session_frame,
 )
 from t3_telemetry.detail_screens import (
@@ -654,13 +653,18 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         elif screen.detail_activity_id:
             keys = f"W/S scroll  Tab prompt  {money}  Esc back  q quit"
         elif screen.focus == "overview":
+            tabs = "1-3 tab" if node.subagents else "1-2 tab"
             models = "M fewer models" if nav.models_expanded else "M models"
-            keys = f"Tab activity  {money}  {models}  Esc back  q quit"
+            keys = f"{tabs}  Tab activity  {money}  {models}  Esc back  q quit"
         elif screen.focus == "subagents":
-            keys = f"Tab overview  W/S move  E/Enter open subagent  {money}  Esc back  q quit"
+            tabs = "1-3 tab" if node.subagents else "1-2 tab"
+            preview = "  I preview" if max(10, width - 4) >= 110 else ""
+            keys = f"{tabs}  Tab overview  W/S move  E/Enter open subagent{preview}  {money}  Esc back  q quit"
         else:
+            tabs = "1-3 tab" if node.subagents else "1-2 tab"
             next_tab = "subagents" if node.subagents else "overview"
-            keys = f"Tab {next_tab}  W/S move  E/Enter details  {money}  Esc back  q quit"
+            preview = "  I preview" if max(10, width - 4) >= 110 else ""
+            keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
     elif nav.period and not nav.stack:
         models = "M fewer models" if nav.models_expanded else "M models"
         keys = f"W/S move  E/Enter open thread  {money}  {models}  G split  Esc home  q quit"
