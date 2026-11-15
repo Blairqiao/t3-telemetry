@@ -2400,9 +2400,9 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ tokens  M models  G split  Esc home  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  Tab section  W/S move  E/Enter open  M other chats  $ cost  q quit"
-    assert _footer_line(NavigationState(chats_tab="external"), None, 100).plain == "1-4 provider  Tab section  M T3 chats  $ cost  q quit"
-    assert _footer_line(NavigationState(chats_tab="external", home_focus="usage"), None, 100).plain == "1-4 provider  Tab section  W/S move  E/Enter open  M T3 chats  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  Tab usage  W/S move  E/Enter open  M other chats  $ cost  q quit"
+    assert _footer_line(NavigationState(chats_tab="external"), None, 100).plain == "1-4 provider  Tab usage  M T3 chats  $ cost  q quit"
+    assert _footer_line(NavigationState(chats_tab="external", home_focus="usage"), None, 100).plain == "1-4 provider  Tab chats  A/D period  E/Enter open  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")

@@ -480,6 +480,28 @@ def test_cli_once_query_by_id_prefix(synthetic_t3_dir: Path, capsys: pytest.Capt
     assert "claude-opus-5-5" in captured
 
 
+def test_home_footer_keys():
+    from t3_telemetry.cli import _footer_line
+
+    # 1. Usage focused at width 140
+    nav_usage = NavigationState(home_focus="usage")
+    assert _footer_line(nav_usage, None, 140).plain == "1-4 provider  Tab chats  A/D period  E/Enter open  $ cost  q quit"
+
+    # 2. Chats focused, T3 at width 140 (shows inspector) and width 90 (omits inspector)
+    nav_t3 = NavigationState(home_focus="threads", chats_tab="threads")
+    foot_140 = _footer_line(nav_t3, None, 140).plain
+    assert foot_140 == "1-4 provider  Tab usage  W/S move  E/Enter open  M other chats  I inspector  $ cost  q quit"
+
+    foot_90 = _footer_line(nav_t3, None, 90).plain
+    assert "I inspector" not in foot_90
+    assert foot_90 == "1-4 provider  Tab usage  W/S move  E/Enter open  M other chats  $ cost  q quit"
+
+    # 3. Chats focused, Other at width 140
+    nav_other = NavigationState(home_focus="threads", chats_tab="external")
+    assert _footer_line(nav_other, None, 140).plain == "1-4 provider  Tab usage  M T3 chats  $ cost  q quit"
+
+
+
 def test_cli_once_query_by_title_substring(synthetic_t3_dir: Path, capsys: pytest.CaptureFixture):
     code = main(["architecture", "--once", "--t3-dir", str(synthetic_t3_dir)])
     assert code == 0
