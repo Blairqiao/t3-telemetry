@@ -1768,6 +1768,299 @@ def format_ago(ts: datetime | None, now: datetime) -> str:
     return f"{ts.astimezone(now.tzinfo):%b %d}"
 
 
+def usage_card_lines(
+    stats: UsageStats | None,
+    measure: str,
+    width: int,
+    *,
+    title: str,
+    date_label: str,
+    spark: Sequence[float | None],
+    focused: bool,
+    selected: bool,
+) -> list[Text]:
+    """Usage card for period summaries (5 lines, boxed)."""
+    iw = max(0, width - 4)
+
+    title_str = f"▶ {title}" if selected else title
+    if selected and focused:
+        title_style = "bold cyan"
+    elif selected:
+        title_style = "bold"
+    else:
+        title_style = "dim"
+    box_title = Text(title_str, style=title_style)
+
+    if stats is not None:
+        cost_obj = getattr(stats, "cost", None)
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+        tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+        val = cost_total if measure == "usd" else tokens_total
+        total_str = format_measure(val, measure)
+        line1 = magnitude_text(total_str)
+        thinking = getattr(stats, "thinking_tokens", 0) or 0
+        if thinking > 0:
+            think_str = f"think {format_tokens(thinking)}"
+            if line1.cell_len + 1 + len(think_str) <= iw:
+                pad = iw - line1.cell_len - len(think_str)
+                line1.append(" " * pad)
+                line1.append(think_str, style="dim")
+    else:
+        line1 = magnitude_text("…")
+
+    if stats is not None:
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_obj = getattr(stats, "cost", None)
+        values = _kind_values_of(tokens_obj, cost_obj, measure)
+        line2 = kind_bar_line(values, iw)
+    else:
+        line2 = Text("░" * iw, style="dim")
+
+    line3 = sparkline(spark, iw)
+
+    return boxed(
+        [line1, line2, line3],
+        width=width,
+        title=box_title,
+        note=date_label,
+        focused=selected and focused,
+        height=5,
+    )
+
+
+def usage_row_line(
+    label: str,
+    date_label: str,
+    stats: UsageStats | None,
+    measure: str,
+    width: int,
+    *,
+    pointed: bool,
+    focused: bool,
+) -> Text:
+    """Compact usage row for narrow layouts."""
+    line = Text()
+    pointer_style = "bold cyan" if focused else "dim"
+    line.append("▶ " if pointed else "  ", style=pointer_style)
+    line.append(label.ljust(11))
+
+    if stats is not None:
+        cost_obj = getattr(stats, "cost", None)
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+        tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+        val = cost_total if measure == "usd" else tokens_total
+        total_str = format_measure(val, measure)
+    else:
+        total_str = "…"
+    total_text = magnitude_text(total_str)
+
+    if date_label and (line.cell_len + len(date_label) + total_text.cell_len + 2 <= width):
+        line.append(date_label, style="dim")
+
+    left_len = line.cell_len
+    gap = width - left_len - total_text.cell_len
+
+    if gap >= 6:
+        bar_w = gap - 2
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_obj = getattr(stats, "cost", None)
+        values = _kind_values_of(tokens_obj, cost_obj, measure) if stats is not None else {}
+        bar = kind_bar_line(values, bar_w)
+        line.append(" ")
+        line.append_text(bar)
+        line.append(" ")
+    else:
+        line.append(" " * max(0, gap))
+
+    line.append_text(total_text)
+
+    if line.cell_len > width:
+        line.truncate(width, overflow="ellipsis")
+    elif line.cell_len < width:
+        line.append(" " * (width - line.cell_len))
+    line.no_wrap = True
+
+    if pointed and focused:
+        line.stylize(SELECTED_ROW_STYLE)
+
+    return line
+
+
+def inspector_lines(
+    *,
+    title: str,
+    status: str | None,
+    model: str | None,
+    family: str | None,
+    reasoning: str | None,
+    created_at: str | None,
+    usage: Any | None,
+    measure: str,
+    width: int,
+    height: int,
+    now: datetime,
+) -> list[Text]:
+    """Thread usage inspector card (boxed to height lines)."""
+    iw = max(0, width - 4)
+    content: list[Text] = []
+
+    # 1. title, bold, truncated
+    line1 = Text(title, style="bold")
+    line1.no_wrap = True
+    line1.truncate(iw, overflow="ellipsis")
+    content.append(line1)
+
+    # 2. model_pill(model, family) + dim " · {family}" + (dim " · reasoning {reasoning}" when given)
+    line2 = model_pill(model, family)
+    if family:
+        line2.append(f" · {family}", style="dim")
+    if reasoning:
+        line2.append(f" · reasoning {reasoning}", style="dim")
+    line2.no_wrap = True
+    content.append(line2)
+
+    # 3. Status word styled with get_status_style(status) + dim " · created {created}"
+    #    (from created_at ISO: datetime.fromisoformat(created_at.replace("Z","+00:00")) formatted %b %d;
+    #     skipped when missing or unparseable) + dim " · active {format_ago(usage.last_ts, now)}" when usage has last_ts.
+    line3 = Text()
+    if status:
+        line3.append(status, style=get_status_style(status))
+    if created_at:
+        try:
+            dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+            created_str = dt.strftime("%b %d")
+            sep = " · " if line3.plain else ""
+            line3.append(f"{sep}created {created_str}", style="dim")
+        except (ValueError, TypeError):
+            pass
+    last_ts = getattr(usage, "last_ts", None) if usage is not None else None
+    if last_ts is not None:
+        ago_str = format_ago(last_ts, now)
+        sep = " · " if line3.plain else ""
+        line3.append(f"{sep}active {ago_str}", style="dim")
+    line3.no_wrap = True
+    content.append(line3)
+
+    # 4. A blank line
+    content.append(Text(""))
+
+    # 5. When usage is None: one italic dim "No usage recorded" line, then stop.
+    if usage is None:
+        content.append(Text("No usage recorded", style="italic dim"))
+        return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
+
+    # Otherwise, four kind rows in order cache_read, cache_write, input, output.
+    bw = max(4, iw - 12 - 10)
+    tokens_obj = getattr(usage, "tokens", None)
+    tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+    if tokens_obj and not hasattr(tokens_obj, "total"):
+        tokens_total = (
+            getattr(tokens_obj, "input_tokens", 0)
+            + getattr(tokens_obj, "cache_read_tokens", 0)
+            + getattr(tokens_obj, "cache_creation_tokens", 0)
+            + getattr(tokens_obj, "output_tokens", 0)
+        )
+
+    cost_obj = getattr(usage, "cost", None)
+    cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+    if cost_obj and not hasattr(cost_obj, "total"):
+        cost_total = (
+            getattr(cost_obj, "input", 0.0)
+            + getattr(cost_obj, "cache_read", 0.0)
+            + getattr(cost_obj, "cache_write", 0.0)
+            + getattr(cost_obj, "output", 0.0)
+        )
+
+    kind_tokens_map = {
+        "cache_read": getattr(tokens_obj, "cache_read_tokens", 0) if tokens_obj else 0,
+        "cache_write": getattr(tokens_obj, "cache_creation_tokens", 0) if tokens_obj else 0,
+        "input": getattr(tokens_obj, "input_tokens", 0) if tokens_obj else 0,
+        "output": getattr(tokens_obj, "output_tokens", 0) if tokens_obj else 0,
+    }
+
+    kinds_order = ("cache_read", "cache_write", "input", "output")
+    for k in kinds_order:
+        k_tok = kind_tokens_map[k]
+        share = k_tok / tokens_total if tokens_total > 0 else 0.0
+        filled = min(bw, max(0, round(share * bw)))
+
+        if measure == "usd":
+            k_cost = getattr(cost_obj, k, 0.0) if cost_obj else 0.0
+            val_text = Text(format_usd(k_cost))
+        else:
+            val_text = magnitude_text(format_tokens(k_tok))
+
+        row = Text()
+        row.append(KIND_LABELS[k].ljust(12))
+        row.append(KIND_GLYPHS[k] * filled, style=KIND_STYLES[k])
+        row.append("░" * (bw - filled), style="dim")
+        pad = max(1, iw - 12 - bw - val_text.cell_len)
+        row.append(" " * pad)
+        row.append_text(val_text)
+        row.no_wrap = True
+        content.append(row)
+
+    # 6. When usage.thinking_tokens > 0: a dim "  of which thinking" row with its value.
+    thinking = getattr(usage, "thinking_tokens", 0) or 0
+    if thinking > 0:
+        th_val = format_tokens(thinking)
+        th_row = Text()
+        th_row.append("  of which thinking", style="dim")
+        pad = max(1, iw - 19 - len(th_val))
+        th_row.append(" " * pad)
+        th_row.append(th_val, style="dim")
+        th_row.no_wrap = True
+        content.append(th_row)
+
+    # 7. A Total row (bold label) with tokens. Then an Est. cost row with format_usd(usage.cost.total)
+    #    (show "unpriced" when the total is 0 and usage.cost.unpriced_tokens). Then Steps with f"{usage.steps:,}".
+    tot_row = Text()
+    tot_row.append("Total", style="bold")
+    tot_val = magnitude_text(format_tokens(tokens_total))
+    pad = max(1, iw - 5 - tot_val.cell_len)
+    tot_row.append(" " * pad)
+    tot_row.append_text(tot_val)
+    tot_row.no_wrap = True
+    content.append(tot_row)
+
+    unpriced_tokens = getattr(cost_obj, "unpriced_tokens", 0) if cost_obj else 0
+    if cost_total == 0 and unpriced_tokens:
+        cost_str = "unpriced"
+    else:
+        cost_str = format_usd(cost_total)
+    cost_row = Text()
+    cost_row.append("Est. cost")
+    pad = max(1, iw - 9 - len(cost_str))
+    cost_row.append(" " * pad)
+    cost_row.append(cost_str)
+    cost_row.no_wrap = True
+    content.append(cost_row)
+
+    steps = getattr(usage, "steps", 0) or 0
+    steps_str = f"{steps:,}"
+    steps_row = Text()
+    steps_row.append("Steps")
+    pad = max(1, iw - 5 - len(steps_str))
+    steps_row.append(" " * pad)
+    steps_row.append(steps_str)
+    steps_row.no_wrap = True
+    content.append(steps_row)
+
+    # 8. A blank line, then "Last 14 days " dim + sparkline(usage.recent_days, iw - 13) when usage.recent_days is non-empty.
+    recent_days = getattr(usage, "recent_days", None)
+    if recent_days:
+        content.append(Text(""))
+        spark_row = Text()
+        spark_row.append("Last 14 days ", style="dim")
+        spark_row.append_text(sparkline(recent_days, max(0, iw - 13)))
+        spark_row.no_wrap = True
+        content.append(spark_row)
+
+    return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
+
+
 ORDERED_TIMELINE_KINDS = [
     ("run", "command", "commands"),
     ("edit", "edit", "edits"),
