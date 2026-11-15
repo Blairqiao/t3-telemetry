@@ -14,7 +14,7 @@ from t3_telemetry.activity import build_activity_entries, launch_targets
 from t3_telemetry.detail_screens import _action_detail_body, _activity_detail_body
 from t3_telemetry.limits import LimitRow
 from t3_telemetry.models import ThreadTelemetryNode
-from t3_telemetry.screen_common import _agent_total, _breadcrumb, _fit
+from t3_telemetry.screen_common import _agent_total, _fit
 from t3_telemetry.thread_view import SESSION_PREFIX
 from t3_telemetry.tui import (
     NavigationState,
@@ -36,13 +36,14 @@ from t3_telemetry.ui import (
     context_graph_min_height,
     format_duration,
     get_status_style,
-    limits_strip,
     magnitude_text,
     provider_model_row_count,
     render_context_graph,
     section_rule,
+    session_header,
+    tab_title,
 )
-from t3_telemetry.usage import stats_for_node
+from t3_telemetry.usage import PERIOD_LABELS, stats_for_node
 
 
 def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens") -> Text:
@@ -384,8 +385,13 @@ def session_frame(
         body = _subagents_tab_body(node, nav, screen, inner_height, inner_width, entries=entries)
     else:
         body = _overview_body(node, nav, screen, entries, inner_height, inner_width, width)
-    title = Text(_breadcrumb(nav, max(10, width - 8)), style="bold cyan")
-    body_panel = Panel(Group(*body), title=title, box=box.ROUNDED, expand=True)
-    # "%-d" (no zero padding) is not portable, so the day goes in separately.
-    header = limits_strip(limits, today, width, suffix=f"{today:%a} {today.day} {today:%b}")
+    tabs = [("overview", "Overview"), ("activity", f"Activity {len(entries)}")]
+    if node.subagents:
+        tabs.append(("subagents", f"Subagents {len(node.subagents)}"))
+    active = "activity" if screen.detail_activity_id else screen.focus
+    body_panel = Panel(Group(*body), title=tab_title(tabs, active), title_align="left", box=box.ROUNDED, expand=True)
+    crumbs = [s.title or s.node_id[:8] for s in nav.stack]
+    if nav.period:
+        crumbs.insert(0, PERIOD_LABELS[nav.period])
+    header = session_header(node, crumbs, nav.measure, width, today)
     return header, body_panel
