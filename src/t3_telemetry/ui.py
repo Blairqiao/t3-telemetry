@@ -1723,8 +1723,9 @@ def sparkline(
                 items.append(sum(non_none))
         pad = 0
     else:
-        items = list(values)
-        pad = width - n
+        # Stretch a short series across the full width, so a 7-day week fills its card.
+        items = [values[floor(i * n / width)] for i in range(width)] if n else []
+        pad = width - len(items)
 
     non_none_items = [x for x in items if x is not None]
     vmax = max(non_none_items) if non_none_items else 0
@@ -1829,6 +1830,9 @@ def usage_card_lines(
     )
 
 
+DATE_LABEL_WIDTH = 13  # "Nov 09–Nov 15"
+
+
 def usage_row_line(
     label: str,
     date_label: str,
@@ -1857,7 +1861,11 @@ def usage_row_line(
     total_text = magnitude_text(total_str)
 
     if date_label and (line.cell_len + len(date_label) + total_text.cell_len + 2 <= width):
-        line.append(date_label, style="dim")
+        # Pad to the widest label ("Nov 09–Nov 15") so every row's bar starts in the same column.
+        padded = date_label.ljust(DATE_LABEL_WIDTH)
+        if line.cell_len + len(padded) + total_text.cell_len + 2 > width:
+            padded = date_label
+        line.append(padded, style="dim")
 
     left_len = line.cell_len
     gap = width - left_len - total_text.cell_len

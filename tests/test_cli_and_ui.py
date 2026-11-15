@@ -2791,3 +2791,28 @@ def test_home_chats_inspector_and_inline_tabs():
     assert "Inspector" not in render(160)
     nav.toggle_chats()
     assert "Inspector" not in render(160)
+
+
+def test_home_header_and_inspector_count_t3_active_threads_as_running():
+    """A working T3 thread has provider status "active" and a running turn; Home must show it as running."""
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _chats_body, _home_header
+    from t3_telemetry.tui import NavigationState
+
+    now = datetime(2026, 11, 4, 15, 30, tzinfo=timezone.utc)
+    roots = [SimpleNamespace(thread_id="c1", title="Busy chat", default_provider="claudeAgent", model="claude-opus-5-5",
+                             active_provider_thread_id="p1", provider_instance_id=None, thinking_level=None, created_at=None),
+             SimpleNamespace(thread_id="c2", title="Quiet chat", default_provider="claudeAgent", model="claude-opus-5-5",
+                             active_provider_thread_id="p2", provider_instance_id=None, thinking_level=None, created_at=None)]
+    pts = {"p1": SimpleNamespace(provider_thread_id="p1", status="active"),
+           "p2": SimpleNamespace(provider_thread_id="p2", status="idle")}
+    snapshot = SimpleNamespace(
+        threads={r.thread_id: r for r in roots}, provider_threads=pts, subagents_by_parent={},
+        provider_turns_by_thread={"c1": [SimpleNamespace(provider_thread_id="p1", status="running")]},
+        get_provider_thread=lambda tid: pts["p1" if tid == "c1" else "p2"])
+    nav = NavigationState(selected_id="c1")
+    assert "1 running" in _home_header(roots, None, nav, snapshot, now, 120).plain
+    lines = _chats_body(roots, nav, 12, 140, snapshot, usage=None, now=now)
+    inspector = "\n".join(line.plain for line in lines)
+    assert "running" in inspector and "active ·" not in inspector
