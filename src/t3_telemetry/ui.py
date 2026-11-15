@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from math import ceil, floor
+import re
 import textwrap
 from typing import Any
 
@@ -74,21 +75,86 @@ def format_tokens(value: int | float | None) -> str:
     return f"{value / 1_000_000_000:.1f}B"
 
 
+# Chart colors: categorical hues validated on a dark terminal surface (lightness band,
+# chroma floor, colorblind separation). Glyph textures stay as a second cue.
+# Bright, saturated hues for dark terminals. Each sits on an xterm-256 cube point,
+# so terminals or multiplexers that fall back to 256 colors show the same color
+# instead of a muddier nearest match.
+CHART_BLUE = "#5fafff"
+CHART_ORANGE = "#ff875f"
+CHART_AQUA = "#5fd7af"
+CHART_YELLOW = "#ffd75f"
+CHART_MAGENTA = "#ff5faf"
+CHART_VIOLET = "#af87ff"
+CHART_NEUTRAL = "#a8a8a8"
+
+PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
+
 # Millions and billions are bold so they stand out when scanning a column.
 TOKEN_MILLIONS_STYLE = "bold"
+UNIT_MILLIONS_STYLE = f"bold {CHART_YELLOW}"
+
+MODEL_DOT = "●"
+
+
+def short_model(model: str | None) -> str:
+    """Compact model label for pills, tables, and headers."""
+    if not model:
+        return "unknown"
+    s = model.strip()
+    if not s or s.startswith("<"):
+        return "unknown"
+
+    # Rule 2: Lowercase and strip, replace whitespace/underscores with -, drop trailing -\d{8} date
+    s = s.lower()
+    s = re.sub(r"[\s_]+", "-", s)
+    s = re.sub(r"-\d{8}$", "", s)
+
+    # Rule 3: Strip one leading vendor prefix from ("claude-", "gemini-", "gpt-")
+    for prefix in ("claude-", "gemini-", "gpt-"):
+        if s.startswith(prefix):
+            s = s[len(prefix):]
+            break
+
+    # Rule 4: If the rest matches ^(\d+(?:[.-]\d+)?)-([a-z][a-z0-9-]*)$ (version first), swap it to name-version
+    m4 = re.match(r"^(\d+(?:[.-]\d+)?)-([a-z][a-z0-9-]*)$", s)
+    if m4:
+        s = f"{m4.group(2)}-{m4.group(1)}"
+
+    # Rule 5: If it matches ^([a-z][a-z-]*?)-(\d+)-(\d+)$ (name then two numeric parts), rewrite it to name-N.M
+    m5 = re.match(r"^([a-z][a-z-]*?)-(\d+)-(\d+)$", s)
+    if m5:
+        s = f"{m5.group(1)}-{m5.group(2)}.{m5.group(3)}"
+
+    # Rule 6: Normalize any - between two digits inside the version to .
+    s = re.sub(r"(?<=\d)-(?=\d)", ".", s)
+
+    return s
+
+
+def model_pill(model: str | None, family: str | None = None) -> Text:
+    """Formatted model badge with provider dot and short model name."""
+    style = PROVIDER_STYLES.get(family, CHART_NEUTRAL)
+    return Text(f"{MODEL_DOT} {short_model(model)}", style=style)
 
 
 def magnitude_text(label: str) -> Text:
     """Style a formatted token label by its unit, for table and list cells.
 
-    Millions and billions are bold, thousands stay plain, and counts
-    under 1,000 are dim. Anything else ($ amounts, "syncing…", "—") is
-    returned unstyled. A trailing "~" (approximate) is kept.
+    Millions and billions carry bold digits with a colored unit letter
+    (UNIT_MILLIONS_STYLE), thousands have plain digits with a dim unit
+    letter, and counts under 1,000 are dim throughout. Anything else
+    ($ amounts, "syncing…", "—", "unpriced") is returned unstyled.
+    A trailing "~" (approximate) is kept unstyled.
     """
     core, mark = (label[:-1], "~") if label.endswith("~") else (label, "")
     text = Text()
     if core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
-        text.append(core, style=TOKEN_MILLIONS_STYLE)
+        text.append(core[:-1], style="bold")
+        text.append(core[-1], style=UNIT_MILLIONS_STYLE)
+    elif core.endswith("k") and core[:-1].replace(".", "", 1).isdigit():
+        text.append(core[:-1])
+        text.append(core[-1], style="dim")
     elif core.isdigit():
         text.append(core, style="dim")
     else:
@@ -369,20 +435,6 @@ def format_axis_tokens(value: float) -> str:
     return f"{value:g}"
 
 
-# Chart colors: categorical hues validated on a dark terminal surface (lightness band,
-# chroma floor, colorblind separation). Glyph textures stay as a second cue.
-# Bright, saturated hues for dark terminals. Each sits on an xterm-256 cube point,
-# so terminals or multiplexers that fall back to 256 colors show the same color
-# instead of a muddier nearest match.
-CHART_BLUE = "#5fafff"
-CHART_ORANGE = "#ff875f"
-CHART_AQUA = "#5fd7af"
-CHART_YELLOW = "#ffd75f"
-CHART_MAGENTA = "#ff5faf"
-CHART_VIOLET = "#af87ff"
-CHART_NEUTRAL = "#a8a8a8"
-
-PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
 
 KIND_LABELS = {"cache_read": "Cache hit", "cache_write": "Cache write", "input": "Uncached", "output": "Output"}
 KIND_STYLES = {"cache_read": CHART_BLUE, "cache_write": CHART_ORANGE, "output": CHART_AQUA, "input": CHART_YELLOW}
