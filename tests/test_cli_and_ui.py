@@ -98,10 +98,14 @@ def test_format_duration():
     assert format_duration(0.0) == "0.0s"
     assert format_duration(-1.0) == "0.0s"
     assert format_duration(5.23) == "5.2s"
+    assert format_duration(59.9) == "59.9s"
     assert format_duration(59.94) == "59.9s"
     assert format_duration(60.0) == "1m00s"
     assert format_duration(75.5) == "1m15s"
-    assert format_duration(3665.0) == "61m05s"
+    assert format_duration(3599) == "59m59s"
+    assert format_duration(3600) == "1h00m"
+    assert format_duration(3665.0) == "1h01m"
+    assert format_duration(85302) == "23h41m"
 
 
 def test_render_context_bar():

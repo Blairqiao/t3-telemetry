@@ -11,7 +11,7 @@ import textwrap
 from typing import Any
 
 from rich import box
-from rich.console import Group
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -30,7 +30,7 @@ from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSumm
 from t3_telemetry.prices import KINDS, CostBreakdown
 from t3_telemetry.providers import family_label, provider_key
 from t3_telemetry.tui import window_start
-from t3_telemetry.usage import PROVIDER_ORDER, SCOPE_ORDER, ModelUsage, PeriodUsage, TokenBreakdown, UsageStats, cache_hit_pct, node_cost, step_usd, turn_cost
+from t3_telemetry.usage import PROVIDER_ORDER, SCOPE_ORDER, ModelUsage, PeriodUsage, TokenBreakdown, UsageStats, cache_hit_pct, node_cost, stats_for_node, step_usd, turn_cost
 
 
 # Focused selection: bright text on a solid background; the ▶ marker carries it without color.
@@ -181,6 +181,10 @@ def format_duration(seconds: float | None) -> str:
         return "0.0s"
     if seconds < 60:
         return f"{seconds:.1f}s"
+    if seconds >= 3600:
+        h = int(seconds // 3600)
+        m = int((seconds % 3600) // 60)
+        return f"{h}h{m:02d}m"
     m = int(seconds // 60)
     s = int(seconds % 60)
     return f"{m}m{s:02d}s"
@@ -1701,6 +1705,46 @@ def hstack(
     return result
 
 
+def tab_title(tabs: Sequence[tuple[str, str]], active: str) -> Text:
+    """Border tabs. tabs = [(key, label)]; renders ' 1 ● Overview │ 2 Activity 23 │ 3 Subagents 3 '.
+
+    Digit = 1-based position. Active: '{n} ● {label}' bold cyan; others '{n} {label}' dim; ' │ ' dim separators;
+    one leading and one trailing space. Same look as cli._provider_tabs_title.
+    """
+    if not tabs:
+        return Text("")
+    title = Text()
+    title.append(" ")
+    for i, (key, label) in enumerate(tabs, 1):
+        if i > 1:
+            title.append(" │ ", style="dim")
+        is_active = key == active
+        if is_active:
+            title.append(f"{i} ● {label}", style="bold cyan")
+        else:
+            title.append(f"{i} {label}", style="dim")
+    title.append(" ")
+    return title
+
+
+def renderable_lines(renderable: Any, width: int) -> list[Text]:
+    """Render any Rich renderable at `width` into styled Text lines, each padded/truncated to exactly width, no_wrap=True."""
+    console = Console(width=width, force_terminal=True, color_system="truecolor", record=False)
+    lines = console.render_lines(renderable, console.options.update(width=width, height=None), pad=True)
+    out: list[Text] = []
+    for line in lines:
+        t = Text(no_wrap=True)
+        for seg in line:
+            t.append(seg.text, style=seg.style)
+        if t.cell_len < width:
+            t.pad_right(width - t.cell_len)
+        elif t.cell_len > width:
+            t.truncate(width)
+        t.no_wrap = True
+        out.append(t)
+    return out
+
+
 def sparkline(
     values: Sequence[float | int | None],
     width: int,
@@ -1897,6 +1941,166 @@ def usage_row_line(
     return line
 
 
+def kind_rows(tokens: TokenBreakdown | None, cost: CostBreakdown | None, measure: str, width: int, thinking_tokens: int = 0) -> list[Text]:
+    """Render token kinds and total in exactly width cells."""
+    iw = max(0, width)
+    content: list[Text] = []
+    bw = max(4, iw - 12 - 10)
+    tokens_obj = tokens
+    tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+    if tokens_obj and not hasattr(tokens_obj, "total"):
+        tokens_total = (
+            getattr(tokens_obj, "input_tokens", 0)
+            + getattr(tokens_obj, "cache_read_tokens", 0)
+            + getattr(tokens_obj, "cache_creation_tokens", 0)
+            + getattr(tokens_obj, "output_tokens", 0)
+        )
+
+    cost_obj = cost
+    kind_tokens_map = {
+        "cache_read": getattr(tokens_obj, "cache_read_tokens", 0) if tokens_obj else 0,
+        "cache_write": getattr(tokens_obj, "cache_creation_tokens", 0) if tokens_obj else 0,
+        "input": getattr(tokens_obj, "input_tokens", 0) if tokens_obj else 0,
+        "output": getattr(tokens_obj, "output_tokens", 0) if tokens_obj else 0,
+    }
+
+    kinds_order = ("cache_read", "cache_write", "input", "output")
+    for k in kinds_order:
+        k_tok = kind_tokens_map[k]
+        share = k_tok / tokens_total if tokens_total > 0 else 0.0
+        filled = min(bw, max(0, round(share * bw)))
+
+        if measure == "usd":
+            k_cost = getattr(cost_obj, k, 0.0) if cost_obj else 0.0
+            val_text = Text(format_usd(k_cost))
+        else:
+            val_text = magnitude_text(format_tokens(k_tok))
+
+        row = Text()
+        row.append(KIND_LABELS[k].ljust(12))
+        row.append(KIND_GLYPHS[k] * filled, style=KIND_STYLES[k])
+        row.append("░" * (bw - filled), style="dim")
+        pad = max(1, iw - 12 - bw - val_text.cell_len)
+        row.append(" " * pad)
+        row.append_text(val_text)
+        row.no_wrap = True
+        content.append(row)
+
+    # Optional thinking is already included in output tokens.
+    thinking = thinking_tokens or 0
+    if thinking > 0:
+        th_val = format_tokens(thinking)
+        th_row = Text()
+        th_row.append("  of which thinking", style="dim")
+        pad = max(1, iw - 19 - len(th_val))
+        th_row.append(" " * pad)
+        th_row.append(th_val, style="dim")
+        th_row.no_wrap = True
+        content.append(th_row)
+
+    # Total remains a token count in both measures.
+    tot_row = Text()
+    tot_row.append("Total", style="bold")
+    tot_val = magnitude_text(format_tokens(tokens_total))
+    pad = max(1, iw - 5 - tot_val.cell_len)
+    tot_row.append(" " * pad)
+    tot_row.append_text(tot_val)
+    tot_row.no_wrap = True
+    content.append(tot_row)
+
+    for row in content:
+        row.truncate(iw, overflow="ellipsis")
+        row.pad_right(max(0, iw - row.cell_len))
+    return content
+
+
+def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: str, width: int, now: datetime) -> Text:
+    """Render the session identity strip with its date at the right edge."""
+    width = max(0, width)
+    date = Text(f"{now.strftime('%a')} {now.day} {now.strftime('%b')}", style="dim")
+    crumb = Text(" › ".join(crumbs))
+    status = Text(node.status or "", style=get_status_style(node.status))
+    total = Text("Total ")
+    total.append_text(magnitude_text(format_measure(node_cost(node).total if measure == "usd" else node.rollup_metrics.total_tokens, measure)))
+    pill = model_pill(node.model, family_label(provider_key(node.driver)))
+    prefix = Text("t3-top", style="bold cyan")
+    optional = [status, total, pill]
+    def size() -> int:
+        parts = [prefix] + ([crumb] if crumb.plain else []) + [part for part in optional if part.plain] + [date]
+        return sum(part.cell_len for part in parts) + max(0, len(parts) - 1) * 3
+    while size() > width and optional:
+        optional.pop()
+    if size() > width and crumb.plain:
+        available = max(0, width - (size() - crumb.cell_len))
+        if available < 2:
+            crumb = Text("")
+        else:
+            from rich.cells import cell_len
+            tail = crumb.plain
+            while tail and cell_len("… " + tail) > available:
+                tail = tail[1:]
+            crumb = Text("… " + tail)
+    parts = [prefix] + ([crumb] if crumb.plain else []) + [part for part in optional if part.plain]
+    result = Text(no_wrap=True)
+    for part in parts:
+        if result.plain:
+            result.append(" · ", style="dim")
+        result.append_text(part)
+    if result.cell_len + date.cell_len + 1 <= width:
+        result.append(" " * (width - result.cell_len - date.cell_len))
+        result.append_text(date)
+    result.truncate(width, overflow="crop")
+    result.pad_right(max(0, width - result.cell_len))
+    return result
+
+
+def activity_preview_lines(entry: ActivityEntry | None, measure: str, width: int, height: int) -> list[Text]:
+    """Render the selected activity's usage and tool calls."""
+    iw = max(0, width - 4)
+    if entry is None:
+        return boxed([Text("Nothing selected", style="dim italic")], width, title="Preview", height=height)
+    title = Text(entry.title, style="bold", no_wrap=True)
+    title.truncate(iw, overflow="ellipsis")
+    info = Text(entry.kind + " · ")
+    info.append(entry.status, style=get_status_style(entry.status))
+    info.append(" · " + format_duration(entry.duration_seconds), style="dim")
+    content = [title, info, Text("")]
+    step = entry.detail
+    if step is None:
+        content.append(Text("No token usage", style="dim"))
+    else:
+        tokens = TokenBreakdown(step.input_tokens, step.cache_read_tokens, step.cache_creation_tokens, step.output_tokens)
+        content.extend(kind_rows(tokens, step_usd(step.model, step), measure, iw, step.thinking_tokens))
+    content.append(Text(""))
+    tools = step.tool_calls if step else []
+    remaining = max(0, height - 2 - len(content))
+    shown = min(len(tools), remaining)
+    if len(tools) > remaining and remaining:
+        shown = remaining - 1
+    content.extend(Text("• " + name) for name in tools[:shown])
+    if len(tools) > shown and remaining:
+        content.append(Text(f"+{len(tools) - shown} more", style="dim"))
+    return boxed(content, width, title="Preview", height=height)
+
+
+def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, width: int, height: int) -> list[Text]:
+    """Render rollup usage for a selected subagent."""
+    if child is None:
+        return boxed([Text("Nothing selected", style="dim italic")], width, title="Inspector", note="rollup", height=height)
+    iw = max(0, width - 4)
+    title = Text(child.title, style="bold", no_wrap=True)
+    title.truncate(iw, overflow="ellipsis")
+    model = model_pill(child.model, family_label(provider_key(child.driver)))
+    if child.thinking_level:
+        model.append(f" · reasoning {child.thinking_level}", style="dim")
+    info = Text(child.status or "", style=get_status_style(child.status))
+    info.append(f" · steps {child.rollup_metrics.step_count} · {format_duration(child.rollup_metrics.duration_seconds)}", style="dim")
+    stats = stats_for_node(child)
+    content = [title, model, info, Text("")]
+    content.extend(kind_rows(stats.tokens, stats.cost, measure, iw, stats.thinking_tokens))
+    return boxed(content, width, title="Inspector", note="rollup", height=height)
+
+
 def inspector_lines(
     *,
     title: str,
@@ -1960,79 +2164,12 @@ def inspector_lines(
         content.append(Text("No usage recorded", style="italic dim"))
         return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
 
-    # Otherwise, four kind rows in order cache_read, cache_write, input, output.
-    bw = max(4, iw - 12 - 10)
     tokens_obj = getattr(usage, "tokens", None)
-    tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
-    if tokens_obj and not hasattr(tokens_obj, "total"):
-        tokens_total = (
-            getattr(tokens_obj, "input_tokens", 0)
-            + getattr(tokens_obj, "cache_read_tokens", 0)
-            + getattr(tokens_obj, "cache_creation_tokens", 0)
-            + getattr(tokens_obj, "output_tokens", 0)
-        )
-
     cost_obj = getattr(usage, "cost", None)
     cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
     if cost_obj and not hasattr(cost_obj, "total"):
-        cost_total = (
-            getattr(cost_obj, "input", 0.0)
-            + getattr(cost_obj, "cache_read", 0.0)
-            + getattr(cost_obj, "cache_write", 0.0)
-            + getattr(cost_obj, "output", 0.0)
-        )
-
-    kind_tokens_map = {
-        "cache_read": getattr(tokens_obj, "cache_read_tokens", 0) if tokens_obj else 0,
-        "cache_write": getattr(tokens_obj, "cache_creation_tokens", 0) if tokens_obj else 0,
-        "input": getattr(tokens_obj, "input_tokens", 0) if tokens_obj else 0,
-        "output": getattr(tokens_obj, "output_tokens", 0) if tokens_obj else 0,
-    }
-
-    kinds_order = ("cache_read", "cache_write", "input", "output")
-    for k in kinds_order:
-        k_tok = kind_tokens_map[k]
-        share = k_tok / tokens_total if tokens_total > 0 else 0.0
-        filled = min(bw, max(0, round(share * bw)))
-
-        if measure == "usd":
-            k_cost = getattr(cost_obj, k, 0.0) if cost_obj else 0.0
-            val_text = Text(format_usd(k_cost))
-        else:
-            val_text = magnitude_text(format_tokens(k_tok))
-
-        row = Text()
-        row.append(KIND_LABELS[k].ljust(12))
-        row.append(KIND_GLYPHS[k] * filled, style=KIND_STYLES[k])
-        row.append("░" * (bw - filled), style="dim")
-        pad = max(1, iw - 12 - bw - val_text.cell_len)
-        row.append(" " * pad)
-        row.append_text(val_text)
-        row.no_wrap = True
-        content.append(row)
-
-    # 6. When usage.thinking_tokens > 0: a dim "  of which thinking" row with its value.
-    thinking = getattr(usage, "thinking_tokens", 0) or 0
-    if thinking > 0:
-        th_val = format_tokens(thinking)
-        th_row = Text()
-        th_row.append("  of which thinking", style="dim")
-        pad = max(1, iw - 19 - len(th_val))
-        th_row.append(" " * pad)
-        th_row.append(th_val, style="dim")
-        th_row.no_wrap = True
-        content.append(th_row)
-
-    # 7. A Total row (bold label) with tokens. Then an Est. cost row with format_usd(usage.cost.total)
-    #    (show "unpriced" when the total is 0 and usage.cost.unpriced_tokens). Then Steps with f"{usage.steps:,}".
-    tot_row = Text()
-    tot_row.append("Total", style="bold")
-    tot_val = magnitude_text(format_tokens(tokens_total))
-    pad = max(1, iw - 5 - tot_val.cell_len)
-    tot_row.append(" " * pad)
-    tot_row.append_text(tot_val)
-    tot_row.no_wrap = True
-    content.append(tot_row)
+        cost_total = sum(getattr(cost_obj, k, 0.0) for k in ("input", "cache_read", "cache_write", "output"))
+    content.extend(kind_rows(tokens_obj, cost_obj, measure, iw, getattr(usage, "thinking_tokens", 0)))
 
     unpriced_tokens = getattr(cost_obj, "unpriced_tokens", 0) if cost_obj else 0
     if cost_total == 0 and unpriced_tokens:

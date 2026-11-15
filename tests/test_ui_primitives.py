@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import pytest
+from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.prices import CostBreakdown
@@ -21,8 +22,10 @@ from t3_telemetry.ui import (
     inspector_lines,
     magnitude_text,
     model_pill,
+    renderable_lines,
     short_model,
     sparkline,
+    tab_title,
     usage_card_lines,
     usage_row_line,
 )
@@ -582,6 +585,98 @@ def test_inspector_lines():
     assert "$0.02" in full_usd or "$0.021" in full_usd
 
 
+def test_tab_title():
+    # Empty tabs
+    assert tab_title([], "overview").plain == ""
+    assert len(tab_title([], "overview").spans) == 0
+
+    # 2 tabs
+    tabs2 = [("overview", "Overview"), ("activity", "Activity")]
+    res2_active0 = tab_title(tabs2, "overview")
+    assert res2_active0.plain == " 1 ● Overview │ 2 Activity "
+    spans2_0 = [(res2_active0.plain[s.start:s.end], s.style) for s in res2_active0.spans]
+    assert spans2_0 == [
+        ("1 ● Overview", "bold cyan"),
+        (" │ ", "dim"),
+        ("2 Activity", "dim"),
+    ]
+
+    res2_active1 = tab_title(tabs2, "activity")
+    assert res2_active1.plain == " 1 Overview │ 2 ● Activity "
+    spans2_1 = [(res2_active1.plain[s.start:s.end], s.style) for s in res2_active1.spans]
+    assert spans2_1 == [
+        ("1 Overview", "dim"),
+        (" │ ", "dim"),
+        ("2 ● Activity", "bold cyan"),
+    ]
+
+    # 3 tabs
+    tabs3 = [("overview", "Overview"), ("activity", "Activity 23"), ("subagents", "Subagents 3")]
+    res3 = tab_title(tabs3, "activity")
+    assert res3.plain == " 1 Overview │ 2 ● Activity 23 │ 3 Subagents 3 "
+    spans3 = [(res3.plain[s.start:s.end], s.style) for s in res3.spans]
+    assert spans3 == [
+        ("1 Overview", "dim"),
+        (" │ ", "dim"),
+        ("2 ● Activity 23", "bold cyan"),
+        (" │ ", "dim"),
+        ("3 Subagents 3", "dim"),
+    ]
+
+    # 3 tabs with active on first
+    res3_first = tab_title(tabs3, "overview")
+    assert res3_first.plain == " 1 ● Overview │ 2 Activity 23 │ 3 Subagents 3 "
+    spans3_first = [(res3_first.plain[s.start:s.end], s.style) for s in res3_first.spans]
+    assert spans3_first == [
+        ("1 ● Overview", "bold cyan"),
+        (" │ ", "dim"),
+        ("2 Activity 23", "dim"),
+        (" │ ", "dim"),
+        ("3 Subagents 3", "dim"),
+    ]
+
+    # No active tab match
+    res_none = tab_title(tabs2, "none")
+    assert res_none.plain == " 1 Overview │ 2 Activity "
+    spans_none = [(res_none.plain[s.start:s.end], s.style) for s in res_none.spans]
+    assert spans_none == [
+        ("1 Overview", "dim"),
+        (" │ ", "dim"),
+        ("2 Activity", "dim"),
+    ]
+
+
+def test_renderable_lines():
+    # 2-column rich.table.Table at width 30
+    table = Table(show_header=True)
+    table.add_column("Col A")
+    table.add_column("Col B")
+    table.add_row(Text("styled_a", style="bold red"), Text("styled_b", style="italic green"))
+
+    lines = renderable_lines(table, 30)
+    assert len(lines) > 0
+    for l in lines:
+        assert l.cell_len == 30
+        assert l.no_wrap is True
+
+    # Cell styles are preserved in the text
+    content_line = next(l for l in lines if "styled_a" in l.plain)
+    assert any("red" in str(s.style) and "bold" in str(s.style) for s in content_line.spans)
+    assert any("green" in str(s.style) and "italic" in str(s.style) for s in content_line.spans)
+
+    # Empty renderable or plain text
+    empty_lines = renderable_lines(Text(""), 20)
+    assert len(empty_lines) == 1
+    assert empty_lines[0].cell_len == 20
+    assert empty_lines[0].no_wrap is True
+
+    text_lines = renderable_lines(Text("short", style="cyan"), 15)
+    assert len(text_lines) == 1
+    assert text_lines[0].cell_len == 15
+    assert text_lines[0].no_wrap is True
+    assert any("cyan" in str(s.style) for s in text_lines[0].spans)
+
+
 
 def test_usage_row_line_bars_start_in_the_same_column():
     from t3_telemetry.usage import UsageStats
@@ -595,3 +690,80 @@ def test_usage_row_line_bars_start_in_the_same_column():
     first_bar = lambda line: min(i for i, ch in enumerate(line.plain) if ch in "█▓▒░")
     assert first_bar(today) == first_bar(week)
     assert today.cell_len == week.cell_len == 70
+
+
+def _session_node():
+    from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary
+    descendant = ThreadTelemetryNode("nested", "Nested", "claude", None, "claude-sonnet-4",
+        steps=[ModelStep(2, input_tokens=2000, output_tokens=200, thinking_tokens=20)])
+    return ThreadTelemetryNode("id", "Child", "claude", None, "claude-sonnet-4", status="running",
+        thinking_level="high", steps=[ModelStep(1, input_tokens=1000, output_tokens=100, thinking_tokens=10)],
+        subagents=[descendant], rollup_metrics=TokenMetricsSummary(step_count=2, duration_seconds=65,
+        input_tokens=3000, output_tokens=300))
+
+
+def test_kind_rows_geometry_values_and_narrow_ellipsis():
+    from t3_telemetry.prices import CostBreakdown
+    from t3_telemetry.ui import kind_rows
+    from t3_telemetry.usage import TokenBreakdown
+    tokens = TokenBreakdown(100, 200, 30, 40)
+    cost = CostBreakdown(input=1, cache_read=2, cache_write=3, output=4)
+    rows = kind_rows(tokens, cost, "tokens", 36)
+    assert len(rows) == 5 and all(row.cell_len == 36 for row in rows)
+    assert rows[0].plain.endswith("200") and rows[-1].plain.endswith("370")
+    rows = kind_rows(tokens, cost, "usd", 36, 12)
+    assert len(rows) == 6 and "thinking" in rows[4].plain and rows[-1].plain.endswith("370")
+    assert "$2" in rows[0].plain and "$4" in rows[3].plain
+    narrow = kind_rows(tokens, cost, "tokens", 12, 12)
+    assert all(row.cell_len == 12 for row in narrow)
+    assert narrow[0].plain.endswith("…") and narrow[4].plain.endswith("…")
+
+
+def test_session_header_segments_and_unicode_truncation():
+    from datetime import datetime
+    from t3_telemetry.ui import session_header
+    node = _session_node()
+    now = datetime(2026, 11, 15)
+    for width in (40, 60, 120):
+        header = session_header(node, ["Parent", "Child"], "tokens", width, now)
+        assert header.cell_len == width and header.plain.endswith("Sun 15 Nov")
+    wide = session_header(node, ["Parent", "Child"], "tokens", 120, now)
+    assert all(x in wide.plain for x in ("running", "Total 3.3k", "sonnet-4"))
+    assert any(span.style == "bold cyan" for span in wide.spans)
+    assert any(span.style == "bold bright_green" for span in wide.spans)
+    short = session_header(node, ["Parent", "Child"], "tokens", 40, now).plain
+    assert "Parent" in short and "Total" not in short and "sonnet" not in short
+    long = session_header(node, ["長い親の名前", "子供の名前"], "tokens", 35, now)
+    assert long.cell_len == 35 and "… " in long.plain and "子供の名前" in long.plain
+    usd = session_header(node, ["Child"], "usd", 120, now)
+    assert "Total $" in usd.plain
+
+
+def test_activity_preview_content_and_truncated_tools():
+    from t3_telemetry.activity import ActivityEntry
+    from t3_telemetry.models import ModelStep
+    from t3_telemetry.ui import activity_preview_lines
+    empty = activity_preview_lines(None, "tokens", 36, 8)
+    assert len(empty) == 8 and all(line.cell_len == 36 for line in empty)
+    assert "Nothing selected" in empty[1].plain
+    entry = ActivityEntry("id", "Action", "model", "completed", 0, 1, "inference step")
+    assert any("No token usage" in line.plain for line in activity_preview_lines(entry, "tokens", 36, 12))
+    step = ModelStep(1, input_tokens=100, output_tokens=40, thinking_tokens=12,
+                     tool_calls=[f"tool{i}" for i in range(12)])
+    entry = ActivityEntry("id", "Action", "model", "completed", 140, 1, "inference step", detail=step)
+    preview = activity_preview_lines(entry, "tokens", 36, 15)
+    assert len(preview) == 15 and all(line.cell_len == 36 for line in preview)
+    assert any("thinking" in line.plain and "12" in line.plain for line in preview)
+    assert any("Total" in line.plain and "140" in line.plain for line in preview)
+    assert "+10 more" in preview[-2].plain
+
+
+def test_subagent_inspector_uses_descendant_rollup():
+    from t3_telemetry.ui import subagent_inspector_lines
+    inspector = subagent_inspector_lines(_session_node(), "tokens", 36, 14)
+    assert len(inspector) == 14 and all(line.cell_len == 36 for line in inspector)
+    assert "Child" in inspector[1].plain and "steps 2" in inspector[3].plain
+    assert any("Total" in line.plain and "3.3k" in line.plain for line in inspector)
+    assert any("thinking" in line.plain and "30" in line.plain for line in inspector)
+    usd = subagent_inspector_lines(_session_node(), "usd", 36, 14)
+    assert any("$" in line.plain and "$0.00" not in line.plain for line in usd)
