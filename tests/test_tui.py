@@ -2205,7 +2205,7 @@ def test_home_sections(width, height):
     Console(file=buf, width=width, height=height, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
     assert len(output.splitlines()) == height
-    for text in ("Limits", "Usage", "Today", "This week", "This month", "T3 (0)", "Other (0)", "T3 chats"):
+    for text in ("Limits", "Today", "This week", "This month", "T3 (0)", "Other (0)", "T3 chats"):
         assert text in output
     assert "Live" not in output
 

@@ -2552,7 +2552,7 @@ def test_home_chats_filtered_by_provider_and_dynamic_height():
     stats = UsageStats()
     stats.add("claude-sonnet-4", now, 100, 0, 0, 20, False, family="Claude", thinking=10)
     stats.add("gpt-5", now, 500, 0, 0, 40, False, family="Codex")
-    usage = SimpleNamespace(periods={key: SimpleNamespace(stats=stats, window=period_window(key, now))
+    usage = SimpleNamespace(periods={key: SimpleNamespace(stats=stats, window=period_window(key, now), buckets=[], cost_buckets=[])
                                      for key in ("today", "week", "month")},
                             all_time={}, external=[])
     limits = [LimitRow("c", "claude", "Claude account"), LimitRow("x", "codex", "Codex account")]
@@ -2564,11 +2564,11 @@ def test_home_chats_filtered_by_provider_and_dynamic_height():
     small, _ = render(20)
     large, sections = render(40)
     assert "Claude account" in large and "Codex account" not in large
-    assert "Thinking 10" in large and "120" in large
+    assert "think 10" in large and "120" in large
     assert "codex-chat" not in large
     assert large.count("claude-chat") > small.count("claude-chat")
     assert nav.selected_id.startswith("claude-")
-    assert len(sections) - 1 + len(sections[-1].plain.splitlines()) <= 40
+    assert len(sections) == 40
     nav.home_provider = "antigravity"
     empty, _ = render(20)
     assert "No app threads" in empty
@@ -2668,7 +2668,7 @@ def test_browser_frame_home_header_and_provider_tabs():
     stats = UsageStats()
     stats.add("claude-sonnet-4", now, 100, 0, 0, 20, False, family="Claude")
     usage = SimpleNamespace(
-        periods={key: SimpleNamespace(stats=stats, window=period_window(key, now))
+        periods={key: SimpleNamespace(stats=stats, window=period_window(key, now), buckets=[], cost_buckets=[])
                  for key in ("today", "week", "month")},
         all_time={},
         external=[],
@@ -2724,3 +2724,21 @@ def test_browser_frame_home_header_and_provider_tabs():
     assert "Claude account" in s_lines[0]
     assert "45%" in s_lines[0]
 
+
+
+@pytest.mark.parametrize("height,width", [(40, 100), (40, 160), (24, 70), (14, 60)])
+def test_home_size_budget(height, width):
+    from datetime import datetime, timezone
+    from t3_telemetry.cli import _home_body
+    from t3_telemetry.limits import LimitRow
+
+    lines = _home_body([], None, NavigationState(), None, height, width,
+                       datetime(2026, 11, 4, tzinfo=timezone.utc),
+                       limits=[LimitRow("c", "claude", "Claude account") for _ in range(12)])
+    assert len(lines) == height
+    assert all(line.cell_len <= width and "\n" not in line.plain for line in lines)
+    text = "\n".join(line.plain for line in lines)
+    assert "Today" in text and "This week" in text
+    assert "╭" in text
+    if height == 24:
+        assert "Limits" not in text
