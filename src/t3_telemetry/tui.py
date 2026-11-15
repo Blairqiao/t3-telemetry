@@ -84,6 +84,7 @@ class NavigationState:
     measure: str = "tokens"
     graph_split: str = "provider"
     models_expanded: bool = False  # provider/model tables show per-model rows
+    inspector: bool = True
 
     @property
     def detail_id(self) -> str | None:
@@ -343,6 +344,9 @@ class NavigationState:
     def toggle_models(self) -> None:
         self.models_expanded = not self.models_expanded
 
+    def toggle_inspector(self) -> None:
+        self.inspector = not self.inspector
+
     def toggle_graph_split(self) -> None:
         if self.period and not self.stack:
             self.graph_split = "scope" if self.graph_split == "provider" else "provider"
@@ -400,12 +404,20 @@ class TelemetryBrowser:
     def handle_key(self, key: str) -> bool:
         if self.navigation.notice:
             self.navigation.notice = None
-        if key in HOME_PROVIDER_KEYS and not self.navigation.stack and not self.navigation.period:
-            nav = self.navigation
+        nav = self.navigation
+        if key in HOME_PROVIDER_KEYS and not nav.stack and not nav.period:
             nav.home_provider = HOME_PROVIDER_KEYS[key]
             nav.list_scroll = 0
             nav.selected_id = None
             nav.reconcile(nav.provider_ids.get("all", nav.ids))
+        elif not nav.stack and not nav.period and key in ("LEFT", "a", "A", "h"):
+            if nav.home_focus == "usage":
+                nav.move(-1)
+        elif not nav.stack and not nav.period and key in ("RIGHT", "d", "D", "l"):
+            if nav.home_focus == "usage":
+                nav.move(1)
+        elif not nav.stack and not nav.period and key in ("i", "I"):
+            nav.toggle_inspector()
         elif key in ("UP", "k", "w", "W"):
             self.navigation.move(-1)
         elif key in ("DOWN", "j", "s", "S"):
