@@ -37,11 +37,11 @@ from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_t
 
 from t3_telemetry.context_history import ContextHistoryStore, make_agent_key
 from t3_telemetry.models import AppThreadRecord, ContextSample, ThreadTelemetryNode
-from t3_telemetry.providers import provider_key, family_label
+from t3_telemetry.providers import family_label
 from t3_telemetry import paths
 from t3_telemetry.prices import PRICES_CHECKED
 from t3_telemetry.tui import (
-    HOME_PROVIDERS, home_roots,
+    HOME_PROVIDERS, home_chats, home_roots,
     NavigationState,
     ScreenState,
     TelemetryBrowser,
@@ -77,8 +77,6 @@ from t3_telemetry.ui import (
     limit_lines,
     boxed, hstack, usage_card_lines, usage_row_line,
     limits_strip,
-    PROVIDER_GLYPHS,
-    PROVIDER_STYLES,
     format_tokens,
     magnitude_text, model_pill, inspector_lines,
     get_status_style,
@@ -366,12 +364,13 @@ def run_live_loop(
             nav.list_scroll,
             nav.notice,
             nav.home_focus, nav.selected_period, nav.period, nav.selected_top_id, nav.top_scroll,
-            nav.chats_tab, nav.home_provider,
+            nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
         )
         return (
             roots_sig,
             usage.generated_at if usage else None,
+            len(usage.external) if usage is not None else None,
             nav_sig,
             node_sig,
             size,
@@ -422,7 +421,7 @@ def run_live_loop(
                         roots.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
                         cached_roots = roots
 
-                        browser.navigation.reconcile_roots(roots)
+                        browser.navigation.reconcile_roots(roots, usage.external if usage is not None else ())
 
                         if args.thread_query and not query_resolved:
                             chosen_id = resolve_thread_id_in_snapshot(snapshot, args.thread_query)
@@ -671,11 +670,9 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
     else:
         if nav.home_focus == "usage":
             keys = f"1-4 provider  Tab chats  A/D period  E/Enter open  {money}  q quit"
-        elif nav.chats_tab == "external":
-            keys = f"1-4 provider  Tab usage  M T3 chats  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"1-4 provider  Tab usage  W/S move  E/Enter open  M other chats{inspector}  {money}  q quit"
+            keys = f"1-4 provider  Tab usage  W/S move  E/Enter open{inspector}  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -701,83 +698,33 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
     return _fit(foot, width)
 
 
-def _root_status(snapshot, root) -> str:
-    """A root chat's status: T3 marks a working thread "active"; snapshot_thread_status maps that to "running"."""
-    tid = getattr(root, "thread_id", None)
-    if snapshot is not None and tid:
-        return snapshot_thread_status(snapshot, tid)
-    return getattr(root, "status", "idle") or "idle"
+def _chat_status(snapshot, chat) -> str:
+    if chat.origin == "T3" and snapshot is not None:
+        return snapshot_thread_status(snapshot, chat.thread_id)
+    return "idle"
 
 
-def _chats_tabs_title(nav, t3_count, other_count):
-    title = Text()
-    for i, (key, label) in enumerate((("threads", f"T3 {t3_count}"), ("external", f"Other {other_count if other_count is not None else '…'}"))):
-        if i:
-            title.append(" ─ ", style="dim")
-        active = nav.chats_tab == key
-        title.append(f"{'●' if active else '○'} {label}", style="bold cyan" if active else "dim")
-    return title
-
-
-def _chats_body(roots, nav, height, width, snapshot, usage=None, syncing=False, now=None):
+def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, now=None):
     if height <= 0:
         return []
     focused = nav.home_focus == "threads"
-    external = usage.external if usage is not None else None
-    split = nav.chats_tab == "threads" and nav.inspector and width >= INSPECTOR_MIN_WIDTH
+    split = nav.inspector and width >= INSPECTOR_MIN_WIDTH
     list_w = round(width * INSPECTOR_SHARE) if split else width
     visible = max(0, height - 2)
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
-    if nav.chats_tab == "external":
-        note = f"{len(external) if external is not None else 0} chats · {unit}"
-        rows = _external_summary_rows(usage, nav, list_w - 4)
-    else:
-        rows = _root_list_rows(roots, nav, visible, list_w - 4, snapshot, focused, usage, syncing)
-        note = activity_range_label(nav.list_scroll, min(visible, max(0, len(roots) - nav.list_scroll)), len(roots)) + " · " + unit
-    left = boxed(rows, list_w, title=_chats_tabs_title(nav, len(roots), len(external) if external is not None else None), note=note, focused=focused, height=height)[:height]
+    rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing)
+    note = activity_range_label(nav.list_scroll, min(visible, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
+    title = Text(f"Chats {len(chats)}" if usage is not None else "Chats", style="bold cyan" if focused else "dim")
+    left = boxed(rows, list_w, title=title, note=note, focused=focused, height=height)[:height]
     if not split:
         return left
     iw = width - list_w - 1
-    root = next((r for r in roots if getattr(r, "thread_id", None) == nav.selected_id), None)
-    if root is None:
+    chat = next((c for c in chats if c.thread_id == nav.selected_id), None)
+    if chat is None:
         right = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=height)
     else:
-        rid = getattr(root, "thread_id", None)
-        right = inspector_lines(title=getattr(root, "title", None) or rid, status=_root_status(snapshot, root), model=getattr(root, "model", None), family=family_label(provider_key(getattr(root, "default_provider", None), getattr(root, "provider_instance_id", None))), reasoning=getattr(root, "thinking_level", None), created_at=getattr(root, "created_at", None), usage=usage.all_time.get(rid) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc))
+        right = inspector_lines(title=chat.title, status=_chat_status(snapshot, chat), model=chat.model, family=family_label(chat.provider), reasoning=chat.reasoning, created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc))
     return hstack([left, right[:height]], [list_w, iw], gap=1)[:height]
-
-
-def _total_label(total, measure: str) -> str:
-    """A total in the active measure; spend with no list price reads 'unpriced', not $0."""
-    if measure == "usd" and total.cost.total <= 0 and total.cost.unpriced_tokens:
-        return "unpriced"
-    return format_measure(total.value(measure), measure)
-
-
-def _external_summary_rows(usage, nav: NavigationState, inner_width: int) -> list[Text]:
-    """Chats run outside T3 (CLI, SDK), as one lifetime total per provider and a grand total."""
-    body = []
-    if usage is None:
-        body.append(Text("Loading chats…", style="italic"))
-        return body
-    if not usage.external_by_provider:
-        body.append(Text("No chats outside T3 found.", style="italic"))
-        return body
-    rows = [(Text(f"{PROVIDER_GLYPHS.get(family, '░')} ", style=PROVIDER_STYLES.get(family, "")), family, _total_label(total, nav.measure))
-            for family, total in usage.external_by_provider.items()]
-    grand = format_measure(usage.external_value(nav.measure), nav.measure)
-    if nav.measure == "usd" and usage.external_value("usd") <= 0 and any(
-            t.cost.unpriced_tokens for t in usage.external_by_provider.values()):
-        grand = "unpriced"
-    rows.append((Text("  "), "Total", grand))
-    for glyph, label, value in rows:
-        line = Text("  ")
-        line.append_text(glyph)
-        line.append(label, style="bold" if label == "Total" else "")
-        line.append(" " * max(1, inner_width - line.cell_len - len(value)))
-        line.append_text(magnitude_text(value))
-        body.append(_fit(line, inner_width))
-    return body
 
 
 def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False):
@@ -787,7 +734,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
     start = window_start(len(roots), sel_idx, nav.list_scroll, max(1, visible_rows))
     nav.list_scroll = start
     if not roots:
-        body.append(Text("No app threads found. Waiting for activity.", style="italic"))
+        body.append(Text("No chats found. Waiting for activity.", style="italic"))
         return body
 
     window = roots[start : start + visible_rows]
@@ -797,23 +744,28 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         totals.append(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—"))
     token_w = max((len(x) for x in totals), default=0)
 
-    models = [model_pill(getattr(root, "model", None), family_label(provider_key(getattr(root, "default_provider", None), getattr(root, "provider_instance_id", None)))) for root in window]
+    models = [model_pill(root.model, family_label(root.provider)) for root in window]
     model_w = min(max((m.cell_len for m in models), default=0), max(0, inner_width // 3))
+    origin_w = 5
+    if inner_width - 2 - origin_w - (2 + model_w) - (2 + token_w) < 14:
+        origin_w = 0
     if inner_width - 2 - (2 + model_w) - (2 + token_w) < 14:
         model_w = 0
-    title_w = max(1, inner_width - 2 - (2 + model_w if model_w else 0) - (2 + token_w))
+    title_w = max(1, inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + token_w))
 
     for root, model_label, total_str in zip(window, models, totals):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
-        status = _root_status(snapshot, root)
+        status = _chat_status(snapshot, root)
 
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
         title = _fit(Text(root.title or root.thread_id, style="" if is_selected else (get_status_style(status) or "bold")), title_w)
         line.append_text(title)
         line.append(" " * (title_w - title.cell_len))
+        if origin_w:
+            line.append(f"  {root.origin if root.origin in ('T3', 'CLI', 'SDK') else '?':<3}", style="dim")
         if model_w:
             line.append("  ")
             line.append_text(_fit(Text(model_label.plain) if is_selected else model_label, model_w))
@@ -871,9 +823,9 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     this_hour_seg.append(format_measure(hour_val, nav.measure))
 
     running_count = 0
-    visible = home_roots(roots, nav.home_provider) if roots else []
+    visible = home_roots(home_chats(roots, usage.external if usage is not None else ()), nav.home_provider)
     for root in visible:
-        if _root_status(snapshot, root) == "running":
+        if _chat_status(snapshot, root) == "running":
             running_count += 1
 
     if running_count > 0:
@@ -928,13 +880,14 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
 
 INSPECTOR_MIN_WIDTH = 110
 INSPECTOR_SHARE = 0.6
-CARDS_MIN_WIDTH = 72
+CARDS_MIN_WIDTH = 96
 CHATS_MIN_LINES = 8
 
 
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
-    nav.reconcile_roots(roots)
-    roots = home_roots(roots, nav.home_provider)
+    external = usage.external if usage is not None else []
+    nav.reconcile_roots(roots, external)
+    chats = home_roots(home_chats(roots, external), nav.home_provider)
     if limits is not None and nav.home_provider != "all":
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]
     focused = nav.home_focus == "usage"
@@ -949,20 +902,21 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
             last = period.window.end - timedelta(days=1)
             date_label = f"{start:%b %d}" if key == "today" else f"{start:%b %d}–{last:%b %d}"
         periods.append((key, period, stats, date_label))
+    periods.append(("lifetime", None, filter_period_stats(usage.lifetime_stats, nav.home_provider) if usage is not None else None, "all time"))
     if inner_width >= CARDS_MIN_WIDTH and inner_height >= 6 + CHATS_MIN_LINES:
-        cw = (inner_width - 2) // 3
-        widths = [cw, cw, inner_width - 2 - 2 * cw]
+        cw = (inner_width - 3) // 4
+        widths = [cw, cw, cw, inner_width - 3 - 3 * cw]
         usage_lines = hstack([
-            usage_card_lines(stats, nav.measure, width, title=PERIOD_LABELS[key],
+            usage_card_lines(stats, nav.measure, width, title=PERIOD_LABELS.get(key, "Lifetime"),
                              date_label=date_label, spark=period_spark(period, nav.measure, now, nav.home_provider) if period else [],
-                             focused=focused, selected=key == nav.selected_period)
+                             focused=focused, selected=key != "lifetime" and key == nav.selected_period)
             for (key, period, stats, date_label), width in zip(periods, widths)
         ], widths, gap=1)
     else:
-        use_box = inner_height >= 5 + CHATS_MIN_LINES
+        use_box = inner_height >= 6 + CHATS_MIN_LINES
         row_width = inner_width - 4 if use_box else inner_width
-        rows = [usage_row_line(PERIOD_LABELS[key], date_label, stats, nav.measure, row_width,
-                               pointed=key == nav.selected_period, focused=focused)
+        rows = [usage_row_line(PERIOD_LABELS.get(key, "Lifetime"), "" if key == "lifetime" else date_label, stats, nav.measure, row_width,
+                               pointed=key != "lifetime" and key == nav.selected_period, focused=focused)
                 for key, _, stats, date_label in periods]
         usage_lines = (boxed(rows, inner_width, title="Usage", note=unit_note, focused=focused)
                        if use_box else [section_rule("Usage", inner_width, note=unit_note, focused=focused), *rows])
@@ -973,7 +927,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
             top.extend(boxed(rows, inner_width, title="Limits", note="5h · week"))
     top.extend(usage_lines)
     chats_height = max(0, inner_height - len(top))
-    chats = _chats_body(roots, nav, chats_height, inner_width, snapshot, usage, syncing, now)
+    chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now)
     result = top + list(chats[:chats_height])
     result.extend(Text() for _ in range(max(0, inner_height - len(result))))
     return [_fit(line, inner_width) for line in result[:inner_height]]

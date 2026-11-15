@@ -492,17 +492,14 @@ def test_home_footer_keys():
     assert _footer_line(nav_usage, None, 140).plain == "1-4 provider  Tab chats  A/D period  E/Enter open  $ cost  q quit"
 
     # 2. Chats focused, T3 at width 140 (shows inspector) and width 90 (omits inspector)
-    nav_t3 = NavigationState(home_focus="threads", chats_tab="threads")
+    nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "1-4 provider  Tab usage  W/S move  E/Enter open  M other chats  I inspector  $ cost  q quit"
+    assert foot_140 == "1-4 provider  Tab usage  W/S move  E/Enter open  I inspector  $ cost  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
     assert "I inspector" not in foot_90
-    assert foot_90 == "1-4 provider  Tab usage  W/S move  E/Enter open  M other chats  $ cost  q quit"
+    assert foot_90 == "1-4 provider  Tab usage  W/S move  E/Enter open  $ cost  q quit"
 
-    # 3. Chats focused, Other at width 140
-    nav_other = NavigationState(home_focus="threads", chats_tab="external")
-    assert _footer_line(nav_other, None, 140).plain == "1-4 provider  Tab usage  M T3 chats  $ cost  q quit"
 
 
 
@@ -2556,7 +2553,7 @@ def test_home_chats_filtered_by_provider_and_dynamic_height():
     stats.add("gpt-5", now, 500, 0, 0, 40, False, family="Codex")
     usage = SimpleNamespace(periods={key: SimpleNamespace(stats=stats, window=period_window(key, now), buckets=[], cost_buckets=[])
                                      for key in ("today", "week", "month")},
-                            all_time={}, external=[])
+                            all_time={}, external=[], lifetime_stats=stats)
     limits = [LimitRow("c", "claude", "Claude account"), LimitRow("x", "codex", "Codex account")]
     nav = NavigationState(home_provider="claude", list_scroll=40)
     nav.selected_id = "codex-45"
@@ -2573,7 +2570,7 @@ def test_home_chats_filtered_by_provider_and_dynamic_height():
     assert len(sections) == 40
     nav.home_provider = "antigravity"
     empty, _ = render(20)
-    assert "No app threads" in empty
+    assert "No chats found" in empty
     assert nav.selected_id is None
     assert nav.list_scroll == 0
 
@@ -2587,16 +2584,16 @@ def test_home_header_parts_and_dropping():
 
     now = datetime(2026, 11, 4, 15, 30, tzinfo=timezone.utc)
     roots = [
-        SimpleNamespace(thread_id="c1", default_provider="claude", status="running"),
-        SimpleNamespace(thread_id="c2", default_provider="claude", status="running"),
-        SimpleNamespace(thread_id="c3", default_provider="claude", status="idle"),
-        SimpleNamespace(thread_id="x1", default_provider="codex", status="running"),
+        SimpleNamespace(thread_id="c1", title="c1", default_provider="claude", status="running"),
+        SimpleNamespace(thread_id="c2", title="c2", default_provider="claude", status="running"),
+        SimpleNamespace(thread_id="c3", title="c3", default_provider="claude", status="idle"),
+        SimpleNamespace(thread_id="x1", title="x1", default_provider="codex", status="running"),
     ]
     stats = UsageStats()
     stats.add("claude-sonnet-4", now, 100, 0, 0, 20, False, family="Claude")
     usage = SimpleNamespace(
         periods={"today": SimpleNamespace(stats=stats, window=period_window("today", now))},
-        hour_value=lambda now, measure, provider: 50,
+        external=[], hour_value=lambda now, measure, provider: 50,
     )
     nav = NavigationState(home_provider="claude")
 
@@ -2606,7 +2603,7 @@ def test_home_header_parts_and_dropping():
     assert "t3-top" in hdr_120.plain
     assert "today" in hdr_120.plain
     assert "this hour" in hdr_120.plain
-    assert "2 running" in hdr_120.plain
+    assert "idle" in hdr_120.plain
     assert f"{now:%a} {now.day} {now:%b}" in hdr_120.plain
 
     # At width 40: drops parts without exceeding the width
@@ -2618,7 +2615,7 @@ def test_home_header_parts_and_dropping():
     assert f"{now:%a} {now.day} {now:%b}" in hdr_40.plain
 
     # Idle when no running roots
-    idle_roots = [SimpleNamespace(thread_id="c3", default_provider="claude", status="idle")]
+    idle_roots = [SimpleNamespace(thread_id="c3", title="c3", default_provider="claude", status="idle")]
     hdr_idle = _home_header(idle_roots, usage, nav, None, now, 120, syncing=False)
     assert "idle" in hdr_idle.plain
     assert "running" not in hdr_idle.plain
@@ -2673,7 +2670,7 @@ def test_browser_frame_home_header_and_provider_tabs():
         periods={key: SimpleNamespace(stats=stats, window=period_window(key, now), buckets=[], cost_buckets=[])
                  for key in ("today", "week", "month")},
         all_time={},
-        external=[],
+        external=[], lifetime_stats=stats,
         hour_value=lambda now, measure, provider: 10,
     )
     nav = NavigationState(home_provider="all")
@@ -2747,11 +2744,11 @@ def test_home_size_budget(height, width):
         assert "Limits" not in text
 
 
-def test_home_chats_inspector_and_inline_tabs():
+def test_home_chats_inspector():
     from datetime import datetime, timezone
     from types import SimpleNamespace
     from t3_telemetry.cli import _home_body
-    from t3_telemetry.usage import ThreadUsage, UsageReport
+    from t3_telemetry.usage import ExternalChat, ThreadUsage, UsageReport
     from t3_telemetry.usage import TokenBreakdown
 
     now = datetime(2026, 11, 4, tzinfo=timezone.utc)
@@ -2764,14 +2761,16 @@ def test_home_chats_inspector_and_inline_tabs():
     wide = render(160)
     assert "opus-5.5" in wide and "[claude" not in wide
     assert "Inspector" in wide and "Cache hit" in wide
-    assert "T3" in wide and "Other" in wide and "of" in wide
+    assert "T3" in wide and "of" in wide
     assert "Inspector" not in render(100)
     nav.move(1)
     assert "Chat 1" in render(160).split("Inspector", 1)[1]
     nav.inspector = False
     assert "Inspector" not in render(160)
-    nav.toggle_chats()
-    assert "Inspector" not in render(160)
+    usage.external.append(ExternalChat("session:cli", "Outside chat", "CLI", "Claude", None, None))
+    nav.inspector = True
+    nav.selected_id = "session:cli"
+    assert "Outside chat" in render(160).split("Inspector", 1)[1]
 
 
 def test_home_header_and_inspector_count_t3_active_threads_as_running():
@@ -2794,6 +2793,7 @@ def test_home_header_and_inspector_count_t3_active_threads_as_running():
         get_provider_thread=lambda tid: pts["p1" if tid == "c1" else "p2"])
     nav = NavigationState(selected_id="c1")
     assert "1 running" in _home_header(roots, None, nav, snapshot, now, 120).plain
-    lines = _chats_body(roots, nav, 12, 140, snapshot, usage=None, now=now)
+    from t3_telemetry.tui import home_chats
+    lines = _chats_body(home_chats(roots), nav, 12, 140, snapshot, usage=None, now=now)
     inspector = "\n".join(line.plain for line in lines)
     assert "running" in inspector and "active ·" not in inspector

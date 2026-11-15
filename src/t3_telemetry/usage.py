@@ -323,28 +323,14 @@ def external_chats(sessions: dict, bindings: dict[str, str], threads: dict,
 
 
 @dataclass(slots=True)
-class ProviderTotal:
-    tokens: TokenBreakdown = field(default_factory=TokenBreakdown)
-    cost: CostBreakdown = field(default_factory=CostBreakdown)
-
-    def value(self, measure: str) -> float:
-        return self.cost.total if measure == "usd" else self.tokens.total
-
-
-@dataclass(slots=True)
 class UsageReport:
     generated_at: datetime
     periods: dict[str, PeriodUsage]
     # Lifetime totals per root thread (or unbound session), across every recorded step.
     all_time: dict[str, ThreadUsage] = field(default_factory=dict)
-    # Chats run outside T3, for the home screen's "Other" chats summary.
+    # Chats run outside T3.
     external: list[ExternalChat] = field(default_factory=list)
-    # Lifetime spend of those chats per provider family, in PROVIDER_ORDER.
-    external_by_provider: dict[str, ProviderTotal] = field(default_factory=dict)
     lifetime_stats: UsageStats = field(default_factory=UsageStats)
-
-    def external_value(self, measure: str = "tokens") -> float:
-        return sum(total.value(measure) for total in self.external_by_provider.values())
 
     def root_total(self, period: str, thread_id: str, measure: str = "tokens") -> float:
         return next((row.value(measure) for row in self.periods[period].threads if row.thread_id == thread_id), 0)
@@ -448,8 +434,6 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     prompts = store.first_prompts() if hasattr(store, "first_prompts") else {}
     statuses = statuses or {}
     external = external_chats(sessions, bindings, threads, prompts)
-    external_ids = {chat.thread_id for chat in external}
-    external_totals: dict[str, ProviderTotal] = {}
 
     rows = {key: {} for key in PERIODS}
     all_time: dict[str, tuple[ThreadUsage, set[str]]] = {}
@@ -490,10 +474,6 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             life.recent_days[RECENT_DAYS - 1 - offset] += sum(counts)
         if sum(counts):
             life_families.add(family)
-        if row_id in external_ids:
-            ext = external_totals.setdefault(family, ProviderTotal())
-            ext.tokens.add_counts(*counts)
-            ext.cost.add(cost)
         lifetime_stats.add(model, t, *counts, subagent=is_subagent, family=family,
                            thinking=thinking)
         for key, usage in periods.items():
@@ -521,8 +501,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     for row_id, (row, families) in all_time.items():
         row.providers = [f for f in PROVIDER_ORDER if f in families]
         lifetime[row_id] = row
-    by_provider = {f: external_totals[f] for f in PROVIDER_ORDER if f in external_totals and external_totals[f].tokens.total > 0}
-    return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external, by_provider,
+    return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external,
                        lifetime_stats=lifetime_stats)
 
 
