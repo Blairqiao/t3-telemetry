@@ -2019,9 +2019,15 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     width = max(0, width)
     date = Text(f"{now.strftime('%a')} {now.day} {now.strftime('%b')}", style="dim")
     crumb = Text(" › ".join(crumbs))
-    status = Text(node.status or "", style=get_status_style(node.status))
+    status = Text((node.status or "").upper(), style=get_status_style(node.status) or "bold")
     total = Text("Total ")
-    total.append_text(magnitude_text(format_measure(node_cost(node).total if measure == "usd" else node.rollup_metrics.total_tokens, measure)))
+    if measure == "usd":
+        cost = node_cost(node)
+        # Spend with no list price reads 'unpriced', not $0 (same rule as screen_common._agent_total).
+        total_label = "unpriced" if cost.total <= 0 and cost.unpriced_tokens else format_measure(cost.total, measure)
+    else:
+        total_label = format_measure(node.rollup_metrics.total_tokens, measure)
+    total.append_text(magnitude_text(total_label))
     pill = model_pill(node.model, family_label(provider_key(node.driver)))
     prefix = Text("t3-top", style="bold cyan")
     optional = [status, total, pill]

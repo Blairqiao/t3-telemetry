@@ -728,15 +728,20 @@ def test_session_header_segments_and_unicode_truncation():
         header = session_header(node, ["Parent", "Child"], "tokens", width, now)
         assert header.cell_len == width and header.plain.endswith("Sun 15 Nov")
     wide = session_header(node, ["Parent", "Child"], "tokens", 120, now)
-    assert all(x in wide.plain for x in ("running", "Total 3.3k", "sonnet-4"))
+    assert all(x in wide.plain for x in ("RUNNING", "Total 3.3k", "sonnet-4"))
     assert any(span.style == "bold cyan" for span in wide.spans)
     assert any(span.style == "bold bright_green" for span in wide.spans)
     short = session_header(node, ["Parent", "Child"], "tokens", 40, now).plain
     assert "Parent" in short and "Total" not in short and "sonnet" not in short
     long = session_header(node, ["長い親の名前", "子供の名前"], "tokens", 35, now)
     assert long.cell_len == 35 and "… " in long.plain and "子供の名前" in long.plain
-    usd = session_header(node, ["Child"], "usd", 120, now)
-    assert "Total $" in usd.plain
+    # The fixture's steps carry no timestamp, so they have no list price: 'unpriced', never '$0.00'.
+    assert "Total unpriced" in session_header(node, ["Child"], "usd", 120, now).plain
+    from t3_telemetry.models import ModelStep, ThreadTelemetryNode
+    priced = ThreadTelemetryNode("p", "Priced", "claude", None, "claude-sonnet-4-5", status="completed",
+        steps=[ModelStep(1, input_tokens=500_000, output_tokens=50_000, started_at="2026-11-01T00:00:00+00:00")])
+    usd = session_header(priced, ["Priced"], "usd", 120, now).plain
+    assert "Total $" in usd and "$0.00" not in usd
 
 
 def test_activity_preview_content_and_truncated_tools():
