@@ -1,0 +1,65 @@
+from datetime import datetime, timezone
+
+from t3_telemetry.activity import build_activity_entries
+from t3_telemetry.models import ModelStep, ThreadTelemetryNode
+from t3_telemetry.session_screens import session_frame
+from t3_telemetry.tui import NavigationState, ScreenState, TelemetryBrowser, TerminalAdapter
+
+
+def node(title="Session", subagents=None):
+    return ThreadTelemetryNode(
+        thread_id=title, title=title, driver="codex", provider_instance_id=None,
+        model="model", subagents=subagents or [],
+    )
+
+
+def test_session_frame_header_and_tabs():
+    child = node("Child")
+    parent = node("Parent", [child])
+    nav = NavigationState(period="week", stack=[ScreenState("Parent", title="Parent")])
+    header, panel = session_frame(parent, nav, 40, 120, now=datetime(2026, 11, 15, tzinfo=timezone.utc))
+    assert header.plain.startswith("t3-top")
+    assert "This week › Parent" in header.plain
+    assert panel.title.plain == " 1 ● Overview │ 2 Activity 0 │ 3 Subagents 1 "
+    assert panel.title_align == "left"
+
+    parent.steps = [ModelStep(step_index=1)]
+    parent.combined_steps = parent.steps
+    nav.stack[-1].detail_activity_id = build_activity_entries(parent)[0].entry_id
+    _, panel = session_frame(parent, nav, 40, 120)
+    assert "2 ● Activity 1" in panel.title.plain
+
+    nav.stack[-1].detail_activity_id = None
+    _, panel = session_frame(child, nav, 40, 120)
+    assert "Subagents" not in panel.title.plain
+
+
+def test_session_keys_and_home_provider_keys():
+    screen = ScreenState("parent", child_ids=["child"])
+    nav = NavigationState(stack=[screen])
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+    browser.handle_key("2")
+    assert screen.focus == "activity"
+    browser.handle_key("3")
+    assert screen.focus == "subagents" and screen.selected_child_id == "child"
+    browser.handle_key("1")
+    assert screen.focus == "overview"
+    browser.handle_key("I")
+    assert not nav.inspector
+    browser.handle_key("i")
+    assert nav.inspector
+    screen.child_ids.clear()
+    browser.handle_key("3")
+    assert screen.focus == "overview"
+    screen.detail_activity_id = "detail"
+    browser.handle_key("2")
+    browser.handle_key("I")
+    assert screen.focus == "overview" and nav.inspector
+
+    nav.stack.clear()
+    browser.handle_key("2")
+    assert nav.home_provider == "claude"
+    browser.handle_key("4")
+    assert nav.home_provider == "antigravity"
+    browser.handle_key("I")
+    assert not nav.inspector

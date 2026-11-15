@@ -410,6 +410,18 @@ class TelemetryBrowser:
             nav.list_scroll = 0
             nav.selected_id = None
             nav.reconcile(nav.provider_ids.get("all", nav.ids))
+        elif nav.stack and not nav.stack[-1].detail_activity_id and key in ("1", "2", "3"):
+            screen = nav.stack[-1]
+            if key == "1":
+                screen.focus = "overview"
+            elif key == "2":
+                screen.focus = "activity"
+            elif screen.child_ids:
+                screen.focus = "subagents"
+                if screen.selected_child_id not in screen.child_ids:
+                    screen.selected_child_id = screen.child_ids[0]
+        elif nav.stack and not nav.stack[-1].detail_activity_id and key in ("i", "I"):
+            nav.toggle_inspector()
         elif not nav.stack and not nav.period and key in ("LEFT", "a", "A", "h"):
             if nav.home_focus == "usage":
                 nav.move(-1)
