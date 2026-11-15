@@ -229,8 +229,8 @@ def test_activity_detail_reasoning_level_rendered_prominently():
 
     assert "Reasoning" in text
     assert "high" in text
-    reasoning_line = next(line for line in lines if line.plain.startswith("Reasoning"))
-    assert any(span.style == "bold cyan" for span in reasoning_line.spans)
+    reasoning_line = next(line for line in lines if line.plain.startswith("│") and "Reasoning" in line.plain)
+    assert any(span.style == "bold cyan" and "high" in reasoning_line.plain[span.start:span.end] for span in reasoning_line.spans)
 
 
 def test_activity_detail_card_sections_and_prompt_before_timeline():
@@ -391,15 +391,17 @@ def test_activity_detail_prompt_visual_wrap():
 
     assert "P to expand" in text_col
     hint_line = next(line for line in lines_col if "P to expand" in line.plain)
-    assert hint_line.style == "dim"
+    assert any(span.style == "dim" and "P to expand" in hint_line.plain[span.start:span.end] for span in hint_line.spans)
 
-    prompt_rendered = [l.plain for l in lines_col if l.plain.startswith("  Word")]
+    inner_lines_col = [l.plain[2:-2] for l in lines_col if l.plain.startswith("│")]
+    prompt_rendered = [l for l in inner_lines_col if l.startswith("  Word")]
     assert len(prompt_rendered) == 3
 
     lines_exp = build_activity_detail_lines(entry, node, width=50, prompt_expanded=True)
     text_exp = "\n".join(line.plain for line in lines_exp)
     assert "P to expand" not in text_exp
-    prompt_rendered_exp = [l.plain for l in lines_exp if l.plain.startswith("  Word")]
+    inner_lines_exp = [l.plain[2:-2] for l in lines_exp if l.plain.startswith("│")]
+    prompt_rendered_exp = [l for l in inner_lines_exp if l.startswith("  Word")]
     assert len(prompt_rendered_exp) > 3
 
 
