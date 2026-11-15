@@ -341,6 +341,7 @@ class UsageReport:
     external: list[ExternalChat] = field(default_factory=list)
     # Lifetime spend of those chats per provider family, in PROVIDER_ORDER.
     external_by_provider: dict[str, ProviderTotal] = field(default_factory=dict)
+    lifetime_stats: UsageStats = field(default_factory=UsageStats)
 
     def external_value(self, measure: str = "tokens") -> float:
         return sum(total.value(measure) for total in self.external_by_provider.values())
@@ -452,6 +453,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
 
     rows = {key: {} for key in PERIODS}
     all_time: dict[str, tuple[ThreadUsage, set[str]]] = {}
+    lifetime_stats = UsageStats()
     start = min(w.start.astimezone(timezone.utc) for w in windows.values())
     end = max(w.end.astimezone(timezone.utc) for w in windows.values())
     period_steps = store.all_steps() if hasattr(store, "all_steps") else store.steps_between(utc_iso(start), utc_iso(end))
@@ -492,6 +494,8 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             ext = external_totals.setdefault(family, ProviderTotal())
             ext.tokens.add_counts(*counts)
             ext.cost.add(cost)
+        lifetime_stats.add(model, t, *counts, subagent=is_subagent, family=family,
+                           thinking=thinking)
         for key, usage in periods.items():
             w = usage.window
             if not w.start.astimezone(timezone.utc) <= t < w.end.astimezone(timezone.utc):
@@ -518,7 +522,8 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         row.providers = [f for f in PROVIDER_ORDER if f in families]
         lifetime[row_id] = row
     by_provider = {f: external_totals[f] for f in PROVIDER_ORDER if f in external_totals and external_totals[f].tokens.total > 0}
-    return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external, by_provider)
+    return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external, by_provider,
+                       lifetime_stats=lifetime_stats)
 
 
 def read_store_usage_report(store: TelemetryStore, snapshot: T3StateSnapshot,

@@ -548,3 +548,35 @@ def test_lifetime_detail_period_spark_and_hour_value(tmp_path):
     assert report.hour_value(NOW - timedelta(days=1)) == 0.0
 
     store.close()
+
+
+def test_lifetime_stats_cover_all_steps_per_provider(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import build_store_usage_report, filter_period_stats
+
+    store = TelemetryStore(tmp_path / "lifetime.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:t3", "claude", "t3-1", origin_hint="t3", last_ts=utc_iso("2026-11-04T10:00:00Z")),
+        SessionRecord("claude:cli", "claude", "cli-1", origin_hint="cli", last_ts=utc_iso("2026-08-04T10:00:00Z")),
+        SessionRecord("codex:cli", "codex", "cli-2", origin_hint="cli", last_ts=utc_iso("2026-11-04T12:00:00Z")),
+    ])
+    store.replace_t3_graph([{"thread_id": "root-1", "title": "Root 1"}], [{"session_key": "claude:t3", "thread_id": "root-1"}])
+    store.upsert_steps([
+        StepRecord("claude:t3", "s1", utc_iso("2026-11-04T10:00:00Z"), input_tokens=100, output_tokens=20),
+        StepRecord("claude:cli", "s2", utc_iso("2026-08-04T10:00:00Z"), input_tokens=200, output_tokens=30),
+        StepRecord("codex:cli", "s3", utc_iso("2026-11-04T12:00:00Z"), input_tokens=300, output_tokens=40),
+    ])
+
+    report = build_store_usage_report(store, NOW)
+
+    assert report.lifetime_stats.tokens.total == 690
+    claude_lifetime = filter_period_stats(report.lifetime_stats, "claude")
+    assert claude_lifetime.tokens.total == 350
+    codex_lifetime = filter_period_stats(report.lifetime_stats, "codex")
+    assert codex_lifetime.tokens.total == 340
+    assert report.periods["month"].stats.tokens.total == 460
+    assert report.lifetime("root-1") == 120
+    assert report.lifetime("session:claude:cli") == 230
+
+    store.close()
+
