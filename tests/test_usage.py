@@ -439,3 +439,112 @@ def test_filter_period_stats():
     assert filter_period_stats(stats, "all").tokens.total == stats.tokens.total
     filtered.tokens.input_tokens = 0
     assert stats.provider_tokens["Claude"].input_tokens == 100
+
+
+def test_lifetime_detail_period_spark_and_hour_value(tmp_path):
+    from datetime import timedelta, timezone
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import (
+        PeriodUsage,
+        ThreadUsage,
+        TokenBreakdown,
+        UsageReport,
+        build_store_usage_report,
+        period_spark,
+    )
+
+    tu = ThreadUsage("t1", "Title", "running", [], TokenBreakdown())
+    assert tu.thinking_tokens == 0
+    assert tu.steps == 0
+    assert tu.first_ts is None
+    assert tu.last_ts is None
+    assert tu.recent_days == []
+
+    store = TelemetryStore(tmp_path / "usage.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:main", "claude", "main"),
+        SessionRecord("codex:main", "codex", "main"),
+    ])
+    store.replace_t3_graph([
+        {"thread_id": "root", "title": "Root"},
+    ], [
+        {"session_key": "claude:main", "thread_id": "root"},
+        {"session_key": "codex:main", "thread_id": "root"},
+    ])
+
+    t1 = datetime(2026, 11, 4, 19, 0, tzinfo=ZONE)
+    t2 = datetime(2026, 11, 4, 20, 0, tzinfo=ZONE)
+    t3 = datetime(2026, 11, 1, 12, 0, tzinfo=ZONE)
+
+    store.upsert_steps([
+        StepRecord("claude:main", "s1", utc_iso(t1), input_tokens=100, output_tokens=50, thinking_tokens=20),
+        StepRecord("codex:main", "s2", utc_iso(t2), input_tokens=200, output_tokens=100, thinking_tokens=30),
+        StepRecord("claude:main", "s3", utc_iso(t3), input_tokens=80, output_tokens=20, thinking_tokens=5),
+    ])
+
+    report = build_store_usage_report(store, NOW)
+    life = report.all_time["root"]
+    assert life.steps == 3
+    assert life.thinking_tokens == 55
+    assert life.first_ts == t3.astimezone(timezone.utc)
+    assert life.last_ts == t2.astimezone(timezone.utc)
+    assert len(life.recent_days) == 14
+    assert life.recent_days[-1] == 450
+    assert life.recent_days[-4] == 100
+    assert sum(life.recent_days) == 550
+
+    t4 = datetime(2026, 10, 15, 12, 0, tzinfo=ZONE)
+    store.upsert_steps([
+        StepRecord("claude:main", "s4", utc_iso(t4), input_tokens=1000),
+    ])
+    report = build_store_usage_report(store, NOW)
+    life = report.all_time["root"]
+    assert life.steps == 4
+    assert life.tokens.total == 1550
+    assert len(life.recent_days) == 14
+    assert life.recent_days[-1] == 450
+    assert life.recent_days[-4] == 100
+    assert sum(life.recent_days) == 550
+    assert life.first_ts == t4.astimezone(timezone.utc)
+
+    today = report.periods["today"]
+    assert today.threads[0].steps == 2
+    assert today.threads[0].thinking_tokens == 50
+    assert today.threads[0].first_ts is None
+    assert today.threads[0].last_ts is None
+    assert today.threads[0].recent_days == []
+
+    spark = period_spark(today, "tokens", NOW)
+    assert spark[19] == 150
+    assert spark[20] == 300
+    assert spark[21] is None
+    assert spark[22] is None
+    assert spark[23] is None
+
+    spark_claude = period_spark(today, "tokens", NOW, provider="claude")
+    assert spark_claude[19] == 150
+    assert spark_claude[20] == 0
+    assert spark_claude[21] is None
+
+    spark_codex = period_spark(today, "tokens", NOW, provider="codex")
+    assert spark_codex[19] == 0
+    assert spark_codex[20] == 300
+    assert spark_codex[21] is None
+
+    empty_period = PeriodUsage(today.window, TokenBreakdown(), {}, [], [])
+    empty_spark = period_spark(empty_period, "tokens", NOW)
+    assert empty_spark[20] == 0
+    assert empty_spark[21] is None
+
+    assert report.hour_value(NOW, measure="tokens", provider="all") == 300.0
+    assert report.hour_value(NOW, provider="claude") == 0.0
+    assert report.hour_value(NOW, provider="codex") == 300.0
+    assert report.hour_value(datetime(2026, 11, 4, 19, 30, tzinfo=ZONE)) == 150.0
+
+    empty_report = UsageReport(NOW, {})
+    assert empty_report.hour_value(NOW) == 0.0
+
+    assert report.hour_value(NOW + timedelta(days=1)) == 0.0
+    assert report.hour_value(NOW - timedelta(days=1)) == 0.0
+
+    store.close()
