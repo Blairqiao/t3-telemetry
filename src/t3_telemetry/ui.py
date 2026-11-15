@@ -7,10 +7,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from math import ceil, floor
 import re
-import textwrap
 from typing import Any
 
 from rich import box
+from rich.cells import cell_len
 from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
@@ -2260,7 +2260,68 @@ TOOL_CALL_BADGES: dict[str, tuple[str, str]] = {
 }
 
 
-def _timeline_item_line(item: TurnItem, width: int) -> Text:
+def wrap_cells(text: str, width: int) -> list[str]:
+    """Hard-wrap text into lines of at most ``width`` display cells, keeping newlines."""
+    width = max(1, width)
+    out: list[str] = []
+    for para in text.splitlines() or [""]:
+        if not para:
+            out.append("")
+            continue
+        if cell_len(para) <= width:
+            out.append(para)
+            continue
+        leading_ws = len(para) - len(para.lstrip(" "))
+        indent = para[:leading_ws]
+        body = para[leading_ws:]
+        words = body.split(" ")
+        cur_line = indent
+        cur_len = cell_len(indent)
+        for w in words:
+            w_len = cell_len(w)
+            if w_len > width:
+                if cur_line.strip():
+                    out.append(cur_line)
+                    cur_line = ""
+                    cur_len = 0
+                chunk = ""
+                chunk_len = 0
+                for ch in w:
+                    ch_len = cell_len(ch)
+                    if chunk_len + ch_len > width:
+                        if chunk:
+                            out.append(chunk)
+                        chunk = ch
+                        chunk_len = ch_len
+                    else:
+                        chunk += ch
+                        chunk_len += ch_len
+                if chunk:
+                    cur_line = chunk
+                    cur_len = chunk_len
+                continue
+
+            if not cur_line or not cur_line.strip():
+                cur_line += w
+                cur_len += w_len
+            elif cur_len + 1 + w_len <= width:
+                cur_line += " " + w
+                cur_len += 1 + w_len
+            else:
+                out.append(cur_line)
+                cur_line = w
+                cur_len = w_len
+        if cur_line:
+            out.append(cur_line)
+    return out
+
+
+def _wrap_plain(text: str, width: int) -> list[str]:
+    """Hard-wrap recorded text (newlines kept) into lines of at most ``width`` cells."""
+    return wrap_cells(text, width)
+
+
+def _timeline_item_line(item: TurnItem, width: int, wrap: bool = False) -> Text | list[Text]:
     clean = lambda value: neutralize(str(value), single_line=True)
     kind = item.kind.lower()
     badge, badge_style = TIMELINE_BADGES.get(kind, (clean(item.kind).capitalize(), "bold"))
@@ -2283,38 +2344,94 @@ def _timeline_item_line(item: TurnItem, width: int) -> Text:
 
     badge_str = f"[{badge}]"
     prefix = f"{badge_str} " if (text or is_running or dur_len > 0) else badge_str
-    prefix_len = len(prefix)
+    prefix_len = cell_len(prefix)
 
     min_gap = TIMELINE_DURATION_GAP if dur_len > 0 else 0
     avail_width = width - max(dur_len, TIMELINE_DURATION_COL) - min_gap if dur_len > 0 else width
     max_text_len = max(0, avail_width - prefix_len - running_len)
 
-    fitted_text = Text(text)
-    fitted_text.truncate(max_text_len, overflow="ellipsis")
-    text = fitted_text.plain
+    if not wrap:
+        fitted_text = Text(text)
+        fitted_text.truncate(max_text_len, overflow="ellipsis")
+        text = fitted_text.plain
 
-    current_left_len = prefix_len + fitted_text.cell_len + running_len
-    line = Text(badge_str, style=badge_style)
-    if text or is_running or dur_len > 0:
-        line.append(" ")
-    if text:
-        line.append(text)
+        current_left_len = prefix_len + fitted_text.cell_len + running_len
+        line = Text(badge_str, style=badge_style)
+        if text or is_running or dur_len > 0:
+            line.append(" ")
+        if text:
+            line.append(text)
+        if is_running:
+            line.append(running_tag, style="yellow")
+        if dur_len > 0:
+            pad_len = max(min_gap, width - current_left_len - dur_len)
+            line.append(" " * pad_len)
+            line.append(dur_str)
+        return line
+
+    if cell_len(text) <= max_text_len:
+        current_left_len = prefix_len + cell_len(text) + running_len
+        line = Text(badge_str, style=badge_style)
+        if text or is_running or dur_len > 0:
+            line.append(" ")
+        if text:
+            line.append(text)
+        if is_running:
+            line.append(running_tag, style="yellow")
+        if dur_len > 0:
+            pad_len = max(min_gap, width - current_left_len - dur_len)
+            line.append(" " * pad_len)
+            line.append(dur_str)
+        return [line]
+
+    words = text.split(" ")
+    chunk0 = ""
+    cur_len = 0
+    rem_words = []
+    for idx, w in enumerate(words):
+        w_len = cell_len(w)
+        if not chunk0:
+            if w_len > max_text_len:
+                for ch in w:
+                    if cell_len(chunk0) + cell_len(ch) <= max_text_len:
+                        chunk0 += ch
+                    else:
+                        break
+                rem_w = w[len(chunk0) :]
+                rem_words = [rem_w] + words[idx + 1 :]
+                break
+            else:
+                chunk0 = w
+                cur_len = w_len
+        elif cur_len + 1 + w_len <= max_text_len:
+            chunk0 += " " + w
+            cur_len += 1 + w_len
+        else:
+            rem_words = words[idx:]
+            break
+
+    line1 = Text(badge_str, style=badge_style)
+    if chunk0 or is_running or dur_len > 0:
+        line1.append(" ")
+    if chunk0:
+        line1.append(chunk0)
     if is_running:
-        line.append(running_tag, style="yellow")
+        line1.append(running_tag, style="yellow")
     if dur_len > 0:
-        pad_len = max(min_gap, width - current_left_len - dur_len)
-        line.append(" " * pad_len)
-        line.append(dur_str)
-    return line
+        cur_left = prefix_len + cell_len(chunk0) + running_len
+        pad_len = max(min_gap, width - cur_left - dur_len)
+        line1.append(" " * pad_len)
+        line1.append(dur_str)
 
-
-def _wrap_plain(text: str, width: int) -> list[str]:
-    """Hard-wrap recorded text (newlines kept) into lines of at most ``width`` cells."""
-    width = max(1, width)
-    out: list[str] = []
-    for para in text.splitlines() or [""]:
-        out.extend(textwrap.wrap(para, width, break_long_words=True, break_on_hyphens=False) or [""])
-    return out
+    res = [line1]
+    rem_text = " ".join(rem_words).strip()
+    if rem_text:
+        avail_cont = max(1, width - 2)
+        for chunk in wrap_cells(rem_text, avail_cont):
+            cont_line = Text("  ")
+            cont_line.append(chunk)
+            res.append(cont_line)
+    return res
 
 
 TIMELINE_TEXT_LABELS = {
@@ -2402,8 +2519,8 @@ class ActionsView:
     item_line_offsets: list[int] = field(default_factory=list)
 
 
-def _action_items(step: ModelStep, width: int) -> tuple[str | None, list[tuple[Text, Any]]]:
-    """Counts summary plus (one-line row, full-detail page builder) per action item."""
+def _action_items(step: ModelStep, width: int, wrap: bool = False) -> tuple[str | None, list[tuple[Any, Any]]]:
+    """Counts summary plus (one-line row or list of rows, full-detail page builder) per action item."""
     if step.timeline:
         kind_counts: dict[str, int] = {}
         for item in step.timeline:
@@ -2416,7 +2533,7 @@ def _action_items(step: ModelStep, width: int) -> tuple[str | None, list[tuple[T
         known = {k for k, _, _ in ORDERED_TIMELINE_KINDS}
         counts_parts.extend(f"{c} {kind}" for kind, c in kind_counts.items() if kind not in known and c > 0)
         items = [
-            (_timeline_item_line(item, width), (lambda w, it=item: _timeline_item_detail(it, w)))
+            (_timeline_item_line(item, width, wrap=wrap), (lambda w, it=item: _timeline_item_detail(it, w)))
             for item in step.timeline
         ]
         return (" · ".join(counts_parts) or None), items
@@ -2445,11 +2562,62 @@ def _action_items(step: ModelStep, width: int) -> tuple[str | None, list[tuple[T
                 target = "details unavailable"
             entries.append((d, b_name, b_style, target))
 
-        def collapsed(b_name: str, b_style: str, target: str) -> Text:
-            line = Text(f"[{b_name}]", style=b_style)
-            line.append(f" {target}")
-            line.truncate(width, overflow="ellipsis")
-            return line
+        def collapsed(b_name: str, b_style: str, target: str) -> Text | list[Text]:
+            if not wrap:
+                line = Text(f"[{b_name}]", style=b_style)
+                line.append(f" {target}")
+                line.truncate(width, overflow="ellipsis")
+                return line
+
+            badge_str = f"[{b_name}]"
+            prefix = f"{badge_str} "
+            prefix_len = cell_len(prefix)
+            avail_1 = max(0, width - prefix_len)
+
+            if cell_len(target) <= avail_1:
+                line = Text(badge_str, style=b_style)
+                line.append(f" {target}")
+                return [line]
+
+            words = target.split(" ")
+            chunk0 = ""
+            cur_len = 0
+            rem_words = []
+            for idx, w in enumerate(words):
+                w_len = cell_len(w)
+                if not chunk0:
+                    if w_len > avail_1:
+                        for ch in w:
+                            if cell_len(chunk0) + cell_len(ch) <= avail_1:
+                                chunk0 += ch
+                            else:
+                                break
+                        rem_w = w[len(chunk0) :]
+                        rem_words = [rem_w] + words[idx + 1 :]
+                        break
+                    else:
+                        chunk0 = w
+                        cur_len = w_len
+                elif cur_len + 1 + w_len <= avail_1:
+                    chunk0 += " " + w
+                    cur_len += 1 + w_len
+                else:
+                    rem_words = words[idx:]
+                    break
+
+            line1 = Text(badge_str, style=b_style)
+            line1.append(" ")
+            line1.append(chunk0)
+            res = [line1]
+
+            rem_text = " ".join(rem_words).strip()
+            if rem_text:
+                avail_cont = max(1, width - 2)
+                for chunk in wrap_cells(rem_text, avail_cont):
+                    cont_line = Text("  ")
+                    cont_line.append(chunk)
+                    res.append(cont_line)
+            return res
 
         items = [
             (
@@ -2474,20 +2642,37 @@ def build_action_detail_lines(step: ModelStep | None, index: int, width: int = 8
     return items[index][1](width)
 
 
-def _actions_lines(step: ModelStep, width: int = 80, view: ActionsView | None = None) -> list[Text]:
+def _actions_lines(
+    step: ModelStep,
+    width: int = 80,
+    view: ActionsView | None = None,
+    wrap: bool = False,
+) -> list[Text]:
     """Render tool timeline for an activity step: styled badges per item."""
     if view is not None:
-        width = max(10, width - 2)  # room for the "▶ " marker column
-    summary, items = _action_items(step, width)
+        item_w = max(1, width - 2)  # room for the "▶ " marker column
+    else:
+        item_w = max(1, width)
+    summary, items = _action_items(step, item_w, wrap=wrap)
     if not items:
         if view is not None:
             view.count = 0
             view.selected_line = None
+            view.selected_height = 0
             view.item_line_offsets = []
         return [Text("No actions recorded for this turn.", style="dim")]
 
     summary = neutralize(summary, single_line=True) if summary else ""
     if view is None:
+        if wrap:
+            summary_lines = [Text(h, style="dim") for h in _wrap_plain(summary, width)] if summary else []
+            out = list(summary_lines)
+            for item_data, _ in items:
+                if isinstance(item_data, list):
+                    out.extend(item_data)
+                else:
+                    out.append(item_data)
+            return out
         return ([Text(summary, style="dim")] if summary else []) + [collapsed for collapsed, _ in items]
 
     count = len(items)
@@ -2498,30 +2683,48 @@ def _actions_lines(step: ModelStep, width: int = 80, view: ActionsView | None = 
     start = window_start(count, sel, view.scroll, rows)
     view.scroll = start
     shown = items[start : start + rows]
-    head = _wrap_plain(summary, width + 2) if summary else []
-    if len(head) > 2:
-        head = head[:2]
-        head[1] = head[1][: max(0, width + 1)] + "…"
+
+    if wrap:
+        head = _wrap_plain(summary, width) if summary else []
+    else:
+        head = _wrap_plain(summary, width + 2) if summary else []
+        if len(head) > 2:
+            head = head[:2]
+            head[1] = head[1][: max(0, width + 1)] + "…"
     lines = [Text(h, style="dim") for h in head]
+
     if count <= len(shown):
         view.range_label = ""
     elif len(shown) == 1:
         view.range_label = f"{start + 1} of {count}"
     else:
         view.range_label = f"{start + 1}–{start + len(shown)} of {count}"
+
     item_offsets: list[int] = []
-    for offset, (collapsed, _) in enumerate(shown):
+    for offset, (item_data, _) in enumerate(shown):
         is_sel = start + offset == sel
         highlighted = is_sel and view.focused
-        row = Text("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
-        row.append_text(collapsed)
+        item_lines = item_data if isinstance(item_data, list) else [item_data]
+
+        first_line = Text("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
+        first_line.append_text(item_lines[0])
+
+        rows_for_item = [first_line]
+        for cont in item_lines[1:]:
+            cont_row = Text("  ", style="bold" if highlighted else "bold cyan")
+            cont_row.append_text(cont)
+            rows_for_item.append(cont_row)
+
         if highlighted:
-            row.stylize(SELECTED_ROW_STYLE)
+            for r in rows_for_item:
+                r.stylize(SELECTED_ROW_STYLE)
+
         item_offsets.append(len(lines))
         if is_sel:
             view.selected_line = len(lines)
-            view.selected_height = 1
-        lines.append(row)
+            view.selected_height = len(rows_for_item)
+        lines.extend(rows_for_item)
+
     view.item_line_offsets = item_offsets
     return lines
 
@@ -2534,23 +2737,40 @@ def build_activity_detail_lines(
     step = entry.detail
     lines: list[Text] = []
 
-    def field(label: str, value: str) -> None:
-        line = Text()
-        line.append(f"{label}: ", style="bold cyan")
-        line.append(value)
-        lines.append(line)
-
     if entry.launch is not None:
-        return _launch_detail_lines(entry, node, field, lines)
+        launch_lines: list[Text] = []
+
+        def launch_field(label: str, value: str) -> None:
+            line = Text()
+            line.append(f"{label}: ", style="bold cyan")
+            line.append(value)
+            launch_lines.append(line)
+
+        _launch_detail_lines(entry, node, launch_field, launch_lines)
+        out: list[Text] = []
+        for line in launch_lines:
+            t = line.copy() if isinstance(line, Text) else Text(str(line))
+            if t.cell_len < width:
+                t.pad_right(width - t.cell_len)
+            elif t.cell_len > width:
+                t.truncate(width, overflow="ellipsis")
+            t.no_wrap = True
+            out.append(t)
+        return out
 
     clean = lambda value: neutralize(str(value), single_line=True)
 
-    # 1. Resource & Reasoning Card:
+    # 1. Step title above boxes:
     title = Text(clean(step.row_label if step is not None else entry.title), style="bold")
     title.append(f"  {clean(entry.status)}", style=get_status_style(entry.status) or "dim")
+    if title.cell_len < width:
+        title.pad_right(width - title.cell_len)
+    elif title.cell_len > width:
+        title.truncate(width, overflow="ellipsis")
+    title.no_wrap = True
     lines.append(title)
-    lines.append(_section_rule("Resource & Reasoning", width))
 
+    # 2. Resource & Reasoning Card content:
     model = (step.model if step is not None else None) or (node.model if node is not None else None)
     cost = step_usd(model, step) if step is not None else CostBreakdown()
     provider = (step.provider if step is not None else None) or (provider_key(node.driver, node.provider_instance_id) if node is not None else None)
@@ -2569,70 +2789,103 @@ def build_activity_detail_lines(
         summary.append(("Est. cost", f"{format_usd(cost.total)} at API list prices"))
     elif cost.unpriced_tokens > 0:
         summary.append(("Est. cost", "unpriced (no list price for model)"))
-    lines.extend(_key_value_lines(summary))
+    rr_content = _key_value_lines(summary)
 
-    lines.append(_section_rule("Tokens", width))
+    # 3. Tokens Card content:
+    is_wide = width >= 110
+    if is_wide:
+        gap = 1
+        avail = width - gap
+        w_rr = round(avail * 0.45)
+        w_tokens = avail - w_rr
+    else:
+        w_rr = width
+        w_tokens = width
+
+    tokens_content: list[Text] = []
     if step is not None and entry.usage_status == "unavailable":
-        lines.append(Text("usage unavailable (not recorded; not zero)"))
+        tokens_content.append(Text("usage unavailable (not recorded; not zero)"))
     elif entry.total_tokens is None or step is None:
-        lines.append(Text("usage not recorded yet"))
+        tokens_content.append(Text("usage not recorded yet"))
     else:
         if entry.usage_provenance == "cumulative_fallback":
-            field("Usage source", "cumulative thread usage fallback; may include earlier turns")
+            us_line = Text("Usage source: ", style="bold cyan")
+            us_line.append("cumulative thread usage fallback; may include earlier turns")
+            tokens_content.append(us_line)
         elif entry.usage_status == "partial":
-            field("Usage source", "partial usage recorded")
+            us_line = Text("Usage source: ", style="bold cyan")
+            us_line.append("partial usage recorded")
+            tokens_content.append(us_line)
         total_input = step.input_tokens + step.cache_read_tokens + step.cache_creation_tokens
         values = {"cache_read": step.cache_read_tokens, "cache_write": step.cache_creation_tokens, "input": step.input_tokens, "output": step.output_tokens}
-        lines.append(kind_bar_line(values, max(1, width)))
-        lines.append(Text(""))
-        lines.extend(_token_table_lines(step, cost, total_input, width))
+        inner_tokens_w = max(1, w_tokens - 4)
+        tokens_content.append(kind_bar_line(values, inner_tokens_w))
+        tokens_content.append(Text(""))
+        tokens_content.extend(_token_table_lines(step, cost, total_input, inner_tokens_w))
 
-    # 2. Execution Story Card:
+    if is_wide:
+        h = max(len(rr_content), len(tokens_content)) + 2
+        box_rr = boxed(rr_content, width=w_rr, title="Resource & Reasoning", height=h)
+        box_tokens = boxed(tokens_content, width=w_tokens, title="Tokens", height=h)
+        lines.extend(hstack([box_rr, box_tokens], [w_rr, w_tokens], gap=1))
+    else:
+        box_rr = boxed(rr_content, width=w_rr, title="Resource & Reasoning")
+        box_tokens = boxed(tokens_content, width=w_tokens, title="Tokens")
+        lines.extend(box_rr)
+        lines.extend(box_tokens)
+
+    # 4. Execution Story Card:
     if step is not None:
-        rule_index = len(lines)
-        lines.append(_section_rule("Execution Story", width))
+        story_content: list[Text] = []
+        story_inner_w = max(1, width - 4)
 
         user_rec = next((r for r in step.context_texts if r.role == "user"), None) if step.context_texts else None
         if user_rec is not None and user_rec.text:
             clean_prompt = neutralize(user_rec.text)
-            avail_w = max(10, width - 2)
+            avail_w = max(1, story_inner_w - 2)
             wrapped_prompt = _wrap_plain(clean_prompt, avail_w)
             if wrapped_prompt:
                 if not prompt_expanded and len(wrapped_prompt) > 3:
                     for text_line in wrapped_prompt[:3]:
-                        lines.append(Text(f"  {text_line}"))
+                        story_content.append(Text(f"  {text_line}"))
                     remaining = len(wrapped_prompt) - 3
-                    lines.append(Text(f"  … {remaining} more lines · P to expand", style="dim"))
+                    story_content.append(Text(f"  … {remaining} more lines · P to expand", style="dim"))
                 else:
                     for text_line in wrapped_prompt:
-                        lines.append(Text(f"  {text_line}"))
+                        story_content.append(Text(f"  {text_line}"))
                     if user_rec.truncated:
-                        lines.append(Text("  … (truncated)", style="dim"))
-                lines.append(Text(""))
+                        story_content.append(Text("  … (truncated)", style="dim"))
+                story_content.append(Text(""))
 
-        actions_start = len(lines)
-        actions_lines = _actions_lines(step, width, actions_view)
-        lines.extend(actions_lines)
+        actions_start_in_story = len(story_content)
+        actions_lines = _actions_lines(step, story_inner_w, actions_view, wrap=True)
+        story_content.extend(actions_lines)
+
         if actions_view is not None:
-            lines[rule_index] = section_rule(
-                "Execution Story", width, note=actions_view.range_label,
-                focused=actions_view.focused and actions_view.count > 0,
-            )
-            if actions_view.selected_line is not None:
-                actions_view.selected_line += actions_start
-            actions_view.item_line_offsets = [
-                offset + actions_start for offset in actions_view.item_line_offsets
-            ]
             has_actions = actions_view.count > 0
+            range_label = actions_view.range_label
         else:
-            _, items = _action_items(step, width)
+            _, items = _action_items(step, story_inner_w, wrap=True)
             has_actions = bool(items)
+            range_label = ""
 
         if has_actions:
-            lines.append(Text("  Enter to inspect tool payloads · Esc to return", style="dim"))
+            story_content.append(Text("  Enter to inspect tool payloads · Esc to return", style="dim"))
 
-    # 3. Details Card:
-    lines.append(_section_rule("Details", width))
+        box_story = boxed(story_content, width=width, title="Execution Story", note=range_label, focused=True)
+        story_box_start = len(lines)
+        lines.extend(box_story)
+
+        if actions_view is not None:
+            action_base = story_box_start + 1 + actions_start_in_story
+            if actions_view.selected_line is not None:
+                actions_view.selected_line = action_base + actions_view.selected_line
+            actions_view.item_line_offsets = [
+                action_base + offset for offset in actions_view.item_line_offsets
+            ]
+
+    # 5. Details Card:
+    details_content: list[Text] = []
     if step is not None:
         details = []
         if step.provider_turn_id:
@@ -2640,7 +2893,10 @@ def build_activity_detail_lines(
         else:
             details.append(("Step index", str(step.step_index)))
         details.append(("Source", clean(step.source)))
-        lines.extend(_key_value_lines(details, dim=True))
+        details_content.extend(_key_value_lines(details, dim=True))
+    box_details = boxed(details_content, width=width, title="Details")
+    lines.extend(box_details)
+
     return lines
 
 
