@@ -3,14 +3,14 @@ import sqlite3
 import threading
 import time as clock_time
 from pathlib import Path
-from typing import Callable
 
 from .aggregator import snapshot_thread_status
 from .db_t3 import T3StateSnapshot
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from .models import ModelStep, ThreadTelemetryNode
 from .prices import CostBreakdown, model_key, step_cost
@@ -323,6 +323,22 @@ def external_chats(sessions: dict, bindings: dict[str, str], threads: dict,
 
 
 @dataclass(slots=True)
+class UsageStep:
+    """One stored step, already attributed and priced. Built once per report."""
+
+    t: datetime                         # UTC-aware
+    family: str                         # "Claude" | "Codex" | "Antigravity" | "Other"
+    row_id: str                         # root T3 thread id or "session:<root key>"
+    title: str
+    status: str
+    subagent: bool
+    model: str | None
+    counts: tuple[int, int, int, int]   # input, cache_read, cache_creation, output
+    cost: CostBreakdown
+    thinking: int
+
+
+@dataclass(slots=True)
 class UsageReport:
     generated_at: datetime
     periods: dict[str, PeriodUsage]
@@ -331,6 +347,24 @@ class UsageReport:
     # Chats run outside T3.
     external: list[ExternalChat] = field(default_factory=list)
     lifetime_stats: UsageStats = field(default_factory=UsageStats)
+    steps: list[UsageStep] = field(default_factory=list)
+    _period_cache: dict[tuple[str, int, str], PeriodUsage] = field(default_factory=dict, repr=False, compare=False)
+
+    def period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage:
+        if offset == 0 and provider == "all" and key in self.periods:
+            return self.periods[key]
+        cache_key = (key, offset, provider)
+        cached = self._period_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        built = build_period(period_window(key, self.generated_at, offset), self.steps, provider)
+        self._period_cache[cache_key] = built
+        return built
+
+    def min_offset(self, key: str) -> int:
+        if not self.steps:
+            return 0
+        return min(0, offset_for(key, self.steps[0].t, self.generated_at))
 
     def root_total(self, period: str, thread_id: str, measure: str = "tokens") -> float:
         return next((row.value(measure) for row in self.periods[period].threads if row.thread_id == thread_id), 0)
@@ -393,23 +427,52 @@ def provider_family(driver: str | None, provider_instance_id: str | None = None)
     return family_label(provider_key(driver, provider_instance_id))
 
 
-def period_window(key: str, now: datetime) -> PeriodWindow:
+def period_label(key: str, offset: int, first: date, now: datetime) -> str:
+    now_year = (now.astimezone(now.tzinfo) if now.tzinfo is not None else now).year
+    year_suffix = f" {first.year}" if first.year != now_year else ""
+    if key == "today":
+        if offset == 0:
+            return "Today"
+        if offset == -1:
+            return "Yesterday"
+        return f"{first:%a} {first.day} {first:%b}{year_suffix}"
+    if key == "week":
+        if offset == 0:
+            return "This week"
+        if offset == -1:
+            return "Last week"
+        return f"Week of {first:%a} {first.day} {first:%b}{year_suffix}"
+    if key == "month":
+        if offset == 0:
+            return "This month"
+        if offset == -1:
+            return "Last month"
+        return f"{first:%B %Y}"
+    raise ValueError(f"unknown period: {key}")
+
+
+def period_window(key: str, now: datetime, offset: int = 0) -> PeriodWindow:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     zone = now.tzinfo
     day = now.astimezone(zone).date()
     if key == "today":
-        first, last = day, day + timedelta(days=1)
+        first = day + timedelta(days=offset)
+        end_date = first + timedelta(days=1)
     elif key == "week":
-        first = day - timedelta(days=day.weekday())
-        last = first + timedelta(days=7)
+        monday = day - timedelta(days=day.weekday())
+        first = monday + timedelta(days=7 * offset)
+        end_date = first + timedelta(days=7)
     elif key == "month":
-        first = day.replace(day=1)
-        last = (first.replace(day=28) + timedelta(days=4)).replace(day=1)
+        total_months = day.year * 12 + (day.month - 1) + offset
+        year, month_zero = divmod(total_months, 12)
+        first = date(year, month_zero + 1, 1)
+        next_year, next_month_zero = divmod(total_months + 1, 12)
+        end_date = date(next_year, next_month_zero + 1, 1)
     else:
         raise ValueError(f"unknown period: {key}")
     midnight = lambda d: datetime.combine(d, time.min, tzinfo=zone)
-    start, end = midnight(first), midnight(last)
+    start, end = midnight(first), midnight(end_date)
     if key == "today":
         cursor, end_utc = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
         starts = []
@@ -417,31 +480,75 @@ def period_window(key: str, now: datetime) -> PeriodWindow:
             starts.append(cursor.astimezone(zone))
             cursor += timedelta(hours=1)
     else:
-        starts = [midnight(first + timedelta(days=i)) for i in range((last - first).days)]
-    return PeriodWindow(key, PERIOD_LABELS[key], start, end, "hour" if key == "today" else "day", starts)
+        starts = [midnight(first + timedelta(days=i)) for i in range((end_date - first).days)]
+    return PeriodWindow(key, period_label(key, offset, first, now), start, end,
+                        "hour" if key == "today" else "day", starts)
 
 
+def offset_for(key: str, moment: datetime, now: datetime) -> int:
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    zone = now.tzinfo
+    d1 = moment.astimezone(zone).date()
+    d0 = now.astimezone(zone).date()
+    if key == "today":
+        return (d1 - d0).days
+    if key == "week":
+        m1 = d1 - timedelta(days=d1.weekday())
+        m0 = d0 - timedelta(days=d0.weekday())
+        return (m1 - m0).days // 7
+    if key == "month":
+        return (d1.year * 12 + d1.month) - (d0.year * 12 + d0.month)
+    raise ValueError(f"unknown period: {key}")
 
+
+def build_period(window: PeriodWindow, steps: Sequence[UsageStep], provider: str = "all") -> PeriodUsage:
+    usage = _new_period(window)
+    start_utc = window.start.astimezone(timezone.utc)
+    end_utc = window.end.astimezone(timezone.utc)
+    lo = bisect_left(steps, start_utc, key=lambda s: s.t)
+    hi = bisect_left(steps, end_utc, lo=lo, key=lambda s: s.t)
+    target_family = None if provider == "all" else FAMILY_LABELS[provider]
+    utc_starts = [d.astimezone(timezone.utc) for d in window.bucket_starts]
+    rows: dict[str, tuple[ThreadUsage, set[str]]] = {}
+    for step in steps[lo:hi]:
+        if target_family is not None and step.family != target_family:
+            continue
+        usage.stats.add(step.model, step.t, *step.counts, subagent=step.subagent,
+                        family=step.family, thinking=step.thinking)
+        _add_to_period(usage, bisect_right(utc_starts, step.t) - 1, step.family,
+                       "Subagents" if step.subagent else "Main", step.counts, step.cost)
+        row, families = rows.setdefault(step.row_id, (ThreadUsage(step.row_id, step.title, step.status, [], TokenBreakdown()), set()))
+        row.tokens.add_counts(*step.counts)
+        row.cost.add(step.cost)
+        row.thinking_tokens += step.thinking
+        row.steps += 1
+        if sum(step.counts):
+            families.add(step.family)
+    for row, families in rows.values():
+        if row.tokens.total > 0:
+            row.providers = [f for f in PROVIDER_ORDER if f in families]
+            usage.threads.append(row)
+    _finish_period(usage)
+    return usage
 
 
 def build_store_usage_report(store: TelemetryStore, now: datetime,
                              statuses: dict[str, str] | None = None) -> UsageReport:
     windows = {key: period_window(key, now) for key in PERIODS}
-    periods = {key: _new_period(w) for key, w in windows.items()}
-    utc_starts = {key: [d.astimezone(timezone.utc) for d in w.bucket_starts] for key, w in windows.items()}
     sessions = {s.session_key: s for s in store.sessions()}
     bindings, threads = store.bindings(), store.t3_threads()
     prompts = store.first_prompts() if hasattr(store, "first_prompts") else {}
     statuses = statuses or {}
     external = external_chats(sessions, bindings, threads, prompts)
 
-    rows = {key: {} for key in PERIODS}
     all_time: dict[str, tuple[ThreadUsage, set[str]]] = {}
     lifetime_stats = UsageStats()
     start = min(w.start.astimezone(timezone.utc) for w in windows.values())
     end = max(w.end.astimezone(timezone.utc) for w in windows.values())
     period_steps = store.all_steps() if hasattr(store, "all_steps") else store.steps_between(utc_iso(start), utc_iso(end))
     today_local = now.astimezone(now.tzinfo).date()
+    steps: list[UsageStep] = []
     for step in period_steps:
         t = datetime.fromisoformat(step["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
         family = provider_family(step["provider"])
@@ -476,33 +583,18 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             life_families.add(family)
         lifetime_stats.add(model, t, *counts, subagent=is_subagent, family=family,
                            thinking=thinking)
-        for key, usage in periods.items():
-            w = usage.window
-            if not w.start.astimezone(timezone.utc) <= t < w.end.astimezone(timezone.utc):
-                continue
-            usage.stats.add(model, t, *counts, subagent=is_subagent, family=family,
-                            thinking=thinking)
-            _add_to_period(usage, bisect_right(utc_starts[key], t) - 1, family,
-                           "Subagents" if is_subagent else "Main", counts, cost)
-            row, families = rows[key].setdefault(row_id, (ThreadUsage(row_id, title, status, [], TokenBreakdown()), set()))
-            row.tokens.add_counts(*counts)
-            row.cost.add(cost)
-            row.thinking_tokens += thinking
-            row.steps += 1
-            if sum(counts):
-                families.add(family)
-    for key, usage in periods.items():
-        for row, families in rows[key].values():
-            if row.tokens.total > 0:
-                row.providers = [f for f in PROVIDER_ORDER if f in families]
-                usage.threads.append(row)
-        _finish_period(usage)
+        steps.append(UsageStep(
+            t=t, family=family, row_id=row_id, title=title, status=status,
+            subagent=is_subagent, model=model, counts=counts, cost=cost, thinking=thinking,
+        ))
+    steps.sort(key=lambda s: s.t)
+    periods = {key: build_period(windows[key], steps) for key in PERIODS}
     lifetime = {}
     for row_id, (row, families) in all_time.items():
         row.providers = [f for f in PROVIDER_ORDER if f in families]
         lifetime[row_id] = row
     return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external,
-                       lifetime_stats=lifetime_stats)
+                       lifetime_stats=lifetime_stats, steps=steps)
 
 
 def read_store_usage_report(store: TelemetryStore, snapshot: T3StateSnapshot,

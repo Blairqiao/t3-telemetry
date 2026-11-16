@@ -580,3 +580,124 @@ def test_lifetime_stats_cover_all_steps_per_provider(tmp_path):
 
     store.close()
 
+
+def test_period_window_offsets():
+    ny = ZoneInfo("America/New_York")
+    dst_now = datetime(2026, 11, 2, 12, tzinfo=ny)
+    yesterday = period_window("today", dst_now, -1)
+    assert yesterday.start == datetime(2026, 11, 1, tzinfo=ny)
+    assert yesterday.end == datetime(2026, 11, 2, tzinfo=ny)
+    assert yesterday.label == "Yesterday"
+    assert len(yesterday.bucket_starts) == 25
+
+    last_week = period_window("week", NOW, -1)
+    assert last_week.start == datetime(2026, 10, 26, tzinfo=ZONE)
+    assert last_week.end == datetime(2026, 11, 2, tzinfo=ZONE)
+    assert last_week.label == "Last week"
+    assert len(last_week.bucket_starts) == 7
+
+    jan = datetime(2027, 1, 15, tzinfo=ZONE)
+    prev_month = period_window("month", jan, -1)
+    assert prev_month.start == datetime(2026, 12, 1, tzinfo=ZONE)
+    assert prev_month.end == datetime(2027, 1, 1, tzinfo=ZONE)
+    assert prev_month.label == "Last month"
+    assert len(prev_month.bucket_starts) == 31
+
+    feb_2026 = period_window("month", jan, -11)
+    assert feb_2026.start == datetime(2026, 2, 1, tzinfo=ZONE)
+    assert feb_2026.end == datetime(2026, 3, 1, tzinfo=ZONE)
+    assert feb_2026.label == "February 2026"
+    assert len(feb_2026.bucket_starts) == 28
+
+
+def test_period_label():
+    from datetime import date
+    from t3_telemetry.usage import period_label
+
+    ref = datetime(2026, 11, 14, 12, tzinfo=ZONE)
+    assert period_label("today", 0, date(2026, 11, 14), ref) == "Today"
+    assert period_label("today", -1, date(2026, 11, 13), ref) == "Yesterday"
+    assert period_label("today", -3, date(2026, 11, 11), ref) == "Wed 11 Nov"
+    assert period_label("today", -3, date(2025, 11, 11), ref) == "Tue 11 Nov 2025"
+
+    assert period_label("week", 0, date(2026, 11, 9), ref) == "This week"
+    assert period_label("week", -1, date(2026, 11, 2), ref) == "Last week"
+    assert period_label("week", -3, date(2026, 10, 19), ref) == "Week of Mon 19 Oct"
+    assert period_label("week", -3, date(2025, 11, 2), ref) == "Week of Sun 2 Nov 2025"
+
+    assert period_label("month", 0, date(2026, 11, 1), ref) == "This month"
+    assert period_label("month", -1, date(2026, 10, 1), ref) == "Last month"
+    assert period_label("month", -3, date(2026, 8, 1), ref) == "August 2026"
+    assert period_label("month", -13, date(2025, 10, 1), ref) == "October 2025"
+
+
+def test_offset_for_round_trips():
+    from t3_telemetry.usage import PERIODS, offset_for
+
+    for ref in (NOW, datetime(2027, 1, 15, 12, tzinfo=ZONE)):
+        for key in PERIODS:
+            for offset in range(0, -6, -1):
+                win = period_window(key, ref, offset)
+                assert offset_for(key, win.start, ref) == offset
+
+
+def test_report_period_provider_history_and_cache(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import PERIODS, build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "history.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:main", "claude", "c-main", model="claude-opus-5-5"),
+        SessionRecord("claude:sub", "claude", "c-sub", parent_session_key="claude:main", model="claude-opus-5-5"),
+        SessionRecord("codex:main", "codex", "x-main", model="gpt-6.1-sol"),
+        SessionRecord("codex:other", "codex", "x-other", model="gpt-6.1-sol"),
+    ])
+    store.replace_t3_graph([
+        {"thread_id": "t-both", "title": "Both"},
+        {"thread_id": "t-codex", "title": "Codex Only"},
+    ], [
+        {"session_key": "claude:main", "thread_id": "t-both"},
+        {"session_key": "codex:main", "thread_id": "t-both"},
+        {"session_key": "codex:other", "thread_id": "t-codex"},
+    ])
+
+    last_week_mon = datetime(2026, 10, 26, 12, 0, tzinfo=ZONE)
+    last_week_wed = datetime(2026, 10, 28, 15, 0, tzinfo=ZONE)
+    this_week_tue = datetime(2026, 11, 3, 10, 0, tzinfo=ZONE)
+
+    store.upsert_steps([
+        StepRecord("claude:main", "lw-c1", utc_iso(last_week_mon), input_tokens=100, output_tokens=20),
+        StepRecord("claude:sub", "lw-c2", utc_iso(last_week_wed), input_tokens=40, output_tokens=10),
+        StepRecord("codex:main", "lw-x1", utc_iso(last_week_mon), input_tokens=200, output_tokens=50),
+        StepRecord("codex:other", "lw-x2", utc_iso(last_week_wed), input_tokens=300, output_tokens=60),
+        StepRecord("claude:main", "tw-c1", utc_iso(this_week_tue), input_tokens=500),
+        StepRecord("codex:other", "tw-x1", utc_iso(this_week_tue), input_tokens=600),
+    ])
+
+    report = build_store_usage_report(store, NOW)
+    assert report.period("week", 0, "all") is report.periods["week"]
+
+    last_claude = report.period("week", -1, "claude")
+    assert last_claude.total.total == 170
+    assert last_claude.stats.tokens.total == 170
+    assert list(last_claude.by_provider.keys()) == ["Claude"]
+    assert last_claude.by_provider["Claude"].total == 170
+    assert sum(sum(b.values()) for b in last_claude.buckets) == 170
+    assert last_claude.buckets[0] == {"Claude": 120}
+    assert last_claude.buckets[2] == {"Claude": 50}
+    assert last_claude.scope_buckets[0] == {"Main": 120}
+    assert last_claude.scope_buckets[2] == {"Subagents": 50}
+    assert [(t.thread_id, t.tokens.total, t.providers) for t in last_claude.threads] == [
+        ("t-both", 170, ["Claude"]),
+    ]
+
+    assert report.period("week", -1, "claude") is last_claude
+    assert report.min_offset("week") == -1
+    store.close()
+
+    empty_store = TelemetryStore(":memory:")
+    empty_report = build_store_usage_report(empty_store, NOW)
+    for key in PERIODS:
+        assert empty_report.min_offset(key) == 0
+    empty_store.close()
+
