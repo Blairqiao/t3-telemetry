@@ -701,3 +701,24 @@ def test_report_period_provider_history_and_cache(tmp_path):
         assert empty_report.min_offset(key) == 0
     empty_store.close()
 
+
+
+def test_period_window_resolves_dst_for_system_fixed_offset_zone(monkeypatch):
+    """The app passes datetime.now().astimezone(), a fixed offset; past days still get their own DST offset."""
+    import time as time_module
+    from datetime import timezone
+
+    monkeypatch.setenv("TZ", "America/New_York")
+    time_module.tzset()
+    try:
+        now = datetime(2026, 11, 2, 12, tzinfo=ZoneInfo("America/New_York")).astimezone()
+        assert now.utcoffset().total_seconds() == -5 * 3600
+        yesterday = period_window("today", now, -1)
+        assert yesterday.start.astimezone(timezone.utc) == datetime(2026, 11, 1, 4, tzinfo=timezone.utc)
+        assert yesterday.end.astimezone(timezone.utc) == datetime(2026, 11, 2, 5, tzinfo=timezone.utc)
+        assert len(yesterday.bucket_starts) == 25
+        october = period_window("month", now, -1)
+        assert october.start.astimezone(timezone.utc) == datetime(2026, 10, 1, 4, tzinfo=timezone.utc)
+    finally:
+        monkeypatch.undo()
+        time_module.tzset()
