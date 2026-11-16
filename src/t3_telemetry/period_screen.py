@@ -10,7 +10,7 @@ from rich.panel import Panel
 from rich.text import Text
 
 from t3_telemetry.limits import LimitRow
-from t3_telemetry.screen_common import _fit, _usage_label
+from t3_telemetry.screen_common import _fit, _usage_label, provider_tabs_title, scope_phrase
 from t3_telemetry.tui import NavigationState, window_start
 from t3_telemetry.ui import (
     PROVIDER_STYLES,
@@ -44,7 +44,7 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
 
     if usage is None:
         return finish([Text("Loading usage…", style="italic")])
-    p = usage.periods[nav.period]
+    p = usage.period(nav.period, nav.period_offset, nav.home_provider)
     content_width = max(1, inner_width - 4)
     variants = (
         dict(headline_on=True, legend="detailed", kpis_on=True),
@@ -59,7 +59,7 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
     reserve = 8 + 5 + min_pm + 3
     breakdown = []
     for variant in variants:
-        lines = breakdown_lines(p.stats, nav.measure, content_width, scope=SCOPE_PHRASE[nav.period], **variant)
+        lines = breakdown_lines(p.stats, nav.measure, content_width, scope=scope_phrase(nav.period, nav.period_offset), **variant)
         breakdown = lines
         if len(lines) + reserve <= inner_height:
             break
@@ -140,18 +140,24 @@ def period_frame(
     inner_height = max(1, height - 4)
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
+    p = usage.period(nav.period, nav.period_offset, nav.home_provider) if usage is not None else None
+    window_label = p.window.label if p is not None else PERIOD_LABELS[nav.period]
+    panel_title = provider_tabs_title(nav)
+    panel_title.append("· ", style="dim")
+    panel_title.append(window_label, style="bold cyan")
+    panel_title.append(" ")
     body_panel = Panel(
         Group(*_period_body(usage, nav, inner_height, inner_width, today)),
-        title=Text(PERIOD_LABELS[nav.period], style="bold cyan"),
+        title=panel_title,
+        title_align="left",
         box=box.ROUNDED,
         expand=True,
     )
     suffix = f"{today:%a} {today.day} {today:%b}"
     if usage is None and limits is not None:
         return limits_strip(limits, today, width, suffix=suffix), body_panel
-    parts = [Text("t3-top", style="bold cyan"), Text(PERIOD_LABELS[nav.period], style="bold")]
-    if usage is not None:
-        p = usage.periods[nav.period]
+    parts = [Text("t3-top", style="bold cyan"), Text(window_label, style="bold")]
+    if p is not None:
         start, end = p.window.start, p.window.end - timedelta(days=1)
         date = lambda d: f"{d:%a} {d.day} {d:%b}"
         label = date(start) if nav.period == "today" else f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}"

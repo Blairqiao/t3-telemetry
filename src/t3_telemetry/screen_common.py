@@ -5,9 +5,34 @@ from __future__ import annotations
 from rich.text import Text
 
 from t3_telemetry.models import ThreadTelemetryNode
-from t3_telemetry.tui import NavigationState
+from t3_telemetry.tui import HOME_PROVIDERS, NavigationState
 from t3_telemetry.ui import format_measure
 from t3_telemetry.usage import PERIOD_LABELS, node_cost
+
+
+def provider_tabs_title(nav: NavigationState) -> Text:
+    title = Text()
+    title.append(" ")
+    for i, provider in enumerate(HOME_PROVIDERS, 1):
+        if i > 1:
+            title.append(" │ ", style="dim")
+        is_active = provider == nav.home_provider
+        name = provider.capitalize()
+        if is_active:
+            title.append(f"{i} ● {name}", style="bold cyan")
+        else:
+            title.append(f"{i} {name}", style="dim")
+    title.append(" ")
+    return title
+
+
+def scope_phrase(key: str, offset: int = 0) -> str:
+    if offset == 0:
+        return {"today": "today's", "week": "this week's", "month": "this month's"}.get(key, f"this {key}'s")
+    if offset == -1:
+        return {"today": "yesterday's", "week": "last week's", "month": "last month's"}.get(key, f"last {key}'s")
+    return {"today": "that day's", "week": "that week's", "month": "that month's"}.get(key, f"that {key}'s")
+
 
 
 def _usage_label(row, measure: str) -> str:

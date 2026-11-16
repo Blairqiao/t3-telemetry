@@ -69,3 +69,86 @@ def test_usd_note_and_provider_colors(period_data):
         assert any(span.start <= start and span.end >= start + len(provider) and span.style == PROVIDER_STYLES[provider] for span in row.spans)
     header, _ = period_frame(report, nav, 44, 120, now=now)
     assert "Total $" in header.plain
+
+
+def test_period_frame_provider_filter_and_offset_history(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.ui import format_measure
+
+    now = datetime(2026, 11, 15, 12, tzinfo=timezone.utc)
+    store = TelemetryStore(tmp_path / "usage.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:main", "claude", "c-main", model="claude-sonnet-4-5"),
+        SessionRecord("codex:main", "codex", "x-main", model="gpt-6.1-sol"),
+    ])
+    store.replace_t3_graph([
+        {"thread_id": "root-claude", "title": "Claude Root"},
+        {"thread_id": "root-codex", "title": "Codex Root"},
+    ], [
+        {"session_key": "claude:main", "thread_id": "root-claude"},
+        {"session_key": "codex:main", "thread_id": "root-codex"},
+    ])
+    store.upsert_steps([
+        StepRecord("claude:main", "lw-c", utc_iso(datetime(2026, 11, 4, 10, 0, tzinfo=timezone.utc)), input_tokens=100, output_tokens=20),
+        StepRecord("codex:main", "lw-x", utc_iso(datetime(2026, 11, 4, 12, 0, tzinfo=timezone.utc)), input_tokens=200, output_tokens=30),
+        StepRecord("claude:main", "tw-c", utc_iso(datetime(2026, 11, 11, 10, 0, tzinfo=timezone.utc)), input_tokens=300, output_tokens=40),
+        StepRecord("codex:main", "tw-x", utc_iso(datetime(2026, 11, 11, 12, 0, tzinfo=timezone.utc)), input_tokens=400, output_tokens=50),
+    ])
+    report = build_store_usage_report(store, now)
+
+    # 1. Render period_frame with home_provider="claude"
+    nav_claude = NavigationState(period="week", home_provider="claude")
+    header_claude, panel_claude = period_frame(report, nav_claude, 44, 120, now=now)
+
+    p_claude = report.period("week", 0, "claude")
+    expected_claude_total = format_measure(p_claude.total_value(nav_claude.measure), nav_claude.measure)
+    assert f"Total {expected_claude_total}" in header_claude.plain
+
+    panel_text = "\n".join(
+        line.plain if hasattr(line, "plain") else str(line)
+        for line in panel_claude.renderable.renderables
+    )
+    pm_section = panel_text.split("Providers & models")[1].split("Top threads")[0]
+    assert "Codex" not in pm_section
+    assert "Claude" in pm_section
+    assert "2 ● Claude" in panel_claude.title.plain
+
+    # 2. Render with period_offset=-1 and home_provider="all"
+    nav_last_week = NavigationState(period="week", period_offset=-1, home_provider="all")
+    header_last, panel_last = period_frame(report, nav_last_week, 44, 120, now=now)
+
+    assert "Last week" in header_last.plain
+    assert "Mon 2 Nov" in header_last.plain
+
+    store.close()
+
+
+def test_period_screen_footer_line():
+    from t3_telemetry.cli import _footer_line
+
+    nav = NavigationState(period="week")
+    foot = _footer_line(nav, None, 140).plain
+    assert foot == "1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
+
+    nav.measure = "usd"
+    foot_usd = _footer_line(nav, None, 140).plain
+    assert "1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit" in foot_usd
+
+
+def test_scope_phrase():
+    from t3_telemetry.screen_common import scope_phrase
+
+    assert scope_phrase("today", 0) == "today's"
+    assert scope_phrase("week", 0) == "this week's"
+    assert scope_phrase("month", 0) == "this month's"
+
+    assert scope_phrase("today", -1) == "yesterday's"
+    assert scope_phrase("week", -1) == "last week's"
+    assert scope_phrase("month", -1) == "last month's"
+
+    assert scope_phrase("today", -2) == "that day's"
+    assert scope_phrase("week", -5) == "that week's"
+    assert scope_phrase("month", 1) == "that month's"
+
+
+

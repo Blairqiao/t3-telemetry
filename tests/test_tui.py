@@ -2384,9 +2384,9 @@ def test_footer_line_cost_and_split():
 
     # Period screen with empty stack
     nav = NavigationState(period="week")
-    assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ cost  M models  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 140).plain == "1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
     nav.measure = "usd"
-    assert _footer_line(nav, None, 100).plain == "W/S move  E/Enter open thread  $ tokens  M models  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 140).plain == "1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit"
     # Home offers the toggle too.
     assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  Tab usage  W/S move  E/Enter open  $ cost  q quit"
 

@@ -86,6 +86,7 @@ from t3_telemetry.screen_common import (
     _breadcrumb,
     _fit,
     _usage_label,
+    provider_tabs_title as _provider_tabs_title,
 )
 from t3_telemetry.session_screens import (
     _activity_tab_body,
@@ -363,7 +364,7 @@ def run_live_loop(
             cur_screen.child_scroll if cur_screen else None,
             nav.list_scroll,
             nav.notice,
-            nav.home_focus, nav.selected_period, nav.period, nav.selected_top_id, nav.top_scroll,
+            nav.home_focus, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
         )
@@ -404,8 +405,11 @@ def run_live_loop(
                         else:
                             usage = usage_cache.get(t3_dir, snapshot, force=polls == 1 or browser.navigation.period != last_period)
                         last_period = browser.navigation.period
+                        if usage:
+                            browser.navigation.sync_period_bounds({k: usage.min_offset(k) for k in PERIODS})
                         if usage and browser.navigation.period:
-                            browser.navigation.sync_top([t.thread_id for t in usage.periods[browser.navigation.period].top(browser.navigation.measure)])
+                            nav = browser.navigation
+                            browser.navigation.sync_top([t.thread_id for t in usage.period(nav.period, nav.period_offset, nav.home_provider).top(nav.measure)])
                         cached_snapshot = snapshot
                         if (last_limits_read is None or now - last_limits_read >= LIMITS_REFRESH_SECONDS
                                 or (poller is not None and poller.version != limits_version)):
@@ -538,8 +542,11 @@ def run_live_loop(
                     if not browser.handle_key(key):
                         break
 
+                    if usage:
+                        browser.navigation.sync_period_bounds({k: usage.min_offset(k) for k in PERIODS})
                     if usage and browser.navigation.period:
-                        browser.navigation.sync_top([t.thread_id for t in usage.periods[browser.navigation.period].top(browser.navigation.measure)])
+                        nav = browser.navigation
+                        browser.navigation.sync_top([t.thread_id for t in usage.period(nav.period, nav.period_offset, nav.home_provider).top(nav.measure)])
                     active_id = browser.navigation.detail_id or browser.navigation.selected_id
                     built = (build_node(active_id, cached_snapshot)
                              if active_id and active_id not in tree_node_cache and cached_snapshot else None)
@@ -666,7 +673,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
     elif nav.period and not nav.stack:
         models = "M fewer models" if nav.models_expanded else "M models"
-        keys = f"W/S move  E/Enter open thread  {money}  {models}  G split  Esc home  q quit"
+        keys = f"1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  {money}  {models}  G split  Esc home  q quit"
     else:
         if nav.home_focus == "usage":
             keys = f"1-4 provider  Tab chats  A/D period  E/Enter open  {money}  q quit"
@@ -778,20 +785,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
     return body
 
 
-def _provider_tabs_title(nav: NavigationState) -> Text:
-    title = Text()
-    title.append(" ")
-    for i, provider in enumerate(HOME_PROVIDERS, 1):
-        if i > 1:
-            title.append(" │ ", style="dim")
-        is_active = provider == nav.home_provider
-        name = provider.capitalize()
-        if is_active:
-            title.append(f"{i} ● {name}", style="bold cyan")
-        else:
-            title.append(f"{i} {name}", style="dim")
-    title.append(" ")
-    return title
+
 
 
 def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing: bool = False) -> Text:
