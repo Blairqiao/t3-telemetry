@@ -8,7 +8,7 @@ from typing import Any, Callable
 
 from t3_telemetry.context_history import ContextHistoryStore
 from t3_telemetry.providers import provider_key
-from t3_telemetry.usage import PERIODS
+from t3_telemetry.usage import PERIODS, offset_for, period_window
 
 
 HOME_PROVIDERS = ("all", "claude", "codex", "antigravity")
@@ -133,6 +133,8 @@ class NavigationState:
     provider_ids: dict[str, list[str]] = field(default_factory=dict)
     selected_period: str = "today"
     period: str | None = None
+    period_offset: int = 0
+    period_min_offsets: dict[str, int] = field(default_factory=dict)
     top_ids: list[str] = field(default_factory=list)
     selected_top_id: str | None = None
     top_scroll: int = 0
@@ -260,6 +262,50 @@ class NavigationState:
         else:
             self.selected_top_id = None
 
+    def _clamp_offset(self, key: str, offset: int) -> int:
+        clamped = min(0, offset)
+        min_bound = self.period_min_offsets.get(key)
+        if min_bound is not None:
+            clamped = max(min_bound, clamped)
+        return clamped
+
+    def shift_period(self, delta: int) -> None:
+        if not self.period:
+            return
+        new_offset = self._clamp_offset(self.period, self.period_offset + delta)
+        if new_offset != self.period_offset:
+            self.period_offset = new_offset
+            self.selected_top_id = None
+            self.top_scroll = 0
+
+    def reset_period_offset(self) -> None:
+        self.period_offset = 0
+        self.selected_top_id = None
+        self.top_scroll = 0
+
+    def cycle_period(self, now: datetime, reverse: bool = False) -> None:
+        if not self.period or self.period not in PERIODS:
+            return
+        curr_idx = PERIODS.index(self.period)
+        step = -1 if reverse else 1
+        new_key = PERIODS[(curr_idx + step) % len(PERIODS)]
+        w = period_window(self.period, now, self.period_offset)
+        anchor = now if (w.start <= now < w.end) else w.start
+        new_offset = self._clamp_offset(new_key, offset_for(new_key, anchor, now))
+        self.period = new_key
+        self.period_offset = new_offset
+        self.selected_top_id = None
+        self.top_scroll = 0
+
+    def sync_period_bounds(self, bounds: dict[str, int]) -> None:
+        self.period_min_offsets = dict(bounds)
+        if self.period:
+            clamped = self._clamp_offset(self.period, self.period_offset)
+            if clamped != self.period_offset:
+                self.period_offset = clamped
+                self.selected_top_id = None
+                self.top_scroll = 0
+
     def move(self, delta: int) -> None:
         if self.stack:
             screen = self.stack[-1]
@@ -341,6 +387,7 @@ class NavigationState:
                     self.stack = [ScreenState(node_id=self.selected_top_id)]
             elif self.home_focus == "usage":
                 self.period = self.selected_period
+                self.period_offset = 0
                 self.selected_top_id = None
                 self.top_scroll = 0
             elif self.selected_id:
@@ -379,6 +426,8 @@ class NavigationState:
                 if self.stack and not self.stack[-1].detail_activity_id:
                     self.stack[-1].focus = "subagents"
         elif self.period:
+            self.selected_period = self.period
+            self.period_offset = 0
             self.period = None
 
     def toggle_prompt(self) -> None:
@@ -443,21 +492,26 @@ class TelemetryBrowser:
         adapter: TerminalAdapter,
         navigation: NavigationState | None = None,
         history_store: ContextHistoryStore | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.adapter = adapter
         self.navigation = navigation or NavigationState()
         self.history_store = history_store or ContextHistoryStore()
+        self.clock = clock if clock is not None else (lambda: datetime.now().astimezone())
         self.last_signature: Any = None
 
     def handle_key(self, key: str) -> bool:
         if self.navigation.notice:
             self.navigation.notice = None
         nav = self.navigation
-        if key in HOME_PROVIDER_KEYS and not nav.stack and not nav.period:
+        if key in HOME_PROVIDER_KEYS and not nav.stack:
             nav.home_provider = HOME_PROVIDER_KEYS[key]
             nav.list_scroll = 0
             nav.selected_id = None
             nav.reconcile(nav.provider_ids.get("all", nav.ids))
+            if nav.period:
+                nav.selected_top_id = None
+                nav.top_scroll = 0
         elif nav.stack and not nav.stack[-1].detail_activity_id and key in ("1", "2", "3"):
             screen = nav.stack[-1]
             if key == "1":
@@ -478,6 +532,16 @@ class TelemetryBrowser:
                 nav.move(1)
         elif not nav.stack and not nav.period and key in ("i", "I"):
             nav.toggle_inspector()
+        elif nav.period and not nav.stack and key in ("LEFT", "a", "A", "h"):
+            nav.shift_period(-1)
+        elif nav.period and not nav.stack and key in ("RIGHT", "d", "D", "l"):
+            nav.shift_period(1)
+        elif nav.period and not nav.stack and key in ("t", "T"):
+            nav.reset_period_offset()
+        elif nav.period and not nav.stack and key in ("TAB", "\t"):
+            nav.cycle_period(self.clock())
+        elif nav.period and not nav.stack and key in ("SHIFT_TAB", "shift_tab"):
+            nav.cycle_period(self.clock(), reverse=True)
         elif key in ("UP", "k", "w", "W"):
             self.navigation.move(-1)
         elif key in ("DOWN", "j", "s", "S"):

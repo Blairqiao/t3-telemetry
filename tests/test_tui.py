@@ -2823,7 +2823,7 @@ def test_home_provider_keys_switch_tab():
     nav.escape()
     nav.period = "today"
     browser.handle_key("4")
-    assert nav.home_provider == "all"
+    assert nav.home_provider == "antigravity"
 
 
 def test_session_overview_context_graph_fills_spare_height():
@@ -3116,3 +3116,127 @@ def test_period_keys_are_noop_outside_home_and_period_inspector_is_noop():
         assert handled is True
         assert nav_period.inspector is True
         assert nav_period.period == "week"
+
+
+def test_period_offset_navigation_and_clamping():
+    from datetime import datetime, timezone
+    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)
+    browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"), clock=lambda: NOW)
+    nav = browser.navigation
+
+    # A twice gives offset -2
+    browser.handle_key("a")
+    assert nav.period_offset == -1
+    browser.handle_key("A")
+    assert nav.period_offset == -2
+
+    # D three times clamps to 0
+    browser.handle_key("d")
+    assert nav.period_offset == -1
+    browser.handle_key("D")
+    assert nav.period_offset == 0
+    browser.handle_key("d")
+    assert nav.period_offset == 0
+
+    # With sync_period_bounds({"week": -1}), A twice stops at -1
+    nav.sync_period_bounds({"week": -1})
+    browser.handle_key("a")
+    assert nav.period_offset == -1
+    browser.handle_key("a")
+    assert nav.period_offset == -1
+
+    # sync_period_bounds re-clamps an offset that is already lower
+    nav.period_offset = -3
+    nav.sync_period_bounds({"week": -1})
+    assert nav.period_offset == -1
+
+
+def test_period_granularity_cycling_and_anchors():
+    from datetime import datetime, timezone
+    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)  # Wednesday Apr 15, 2026
+    browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"), clock=lambda: NOW)
+    nav = browser.navigation
+
+    # Shift-Tab from week at offset -1 gives today at the offset of that week's Monday
+    nav.period_offset = -1
+    browser.handle_key("SHIFT_TAB")
+    assert nav.period == "today"
+    # Week at offset -1 for Apr 15 2026 has Monday on Apr 6 2026. Apr 6 - Apr 15 = -9 days.
+    assert nav.period_offset == -9
+
+    # Tab from today at offset 0 gives week at offset 0
+    nav.period = "today"
+    nav.period_offset = 0
+    browser.handle_key("TAB")
+    assert nav.period == "week"
+    assert nav.period_offset == 0
+
+    # Tab from month at offset -1 gives today at the offset of that month's first day
+    nav.period = "month"
+    nav.period_offset = -1
+    browser.handle_key("TAB")
+    assert nav.period == "today"
+    # Month at offset -1 is March 2026. First day is Mar 1 2026. Mar 1 - Apr 15 = -45 days.
+    assert nav.period_offset == -45
+
+
+def test_period_provider_keys_and_escape():
+    from datetime import datetime, timezone
+    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)
+    nav = NavigationState(period="week", selected_top_id="th-1", top_scroll=5)
+    browser = TelemetryBrowser(TerminalAdapter(), nav, clock=lambda: NOW)
+
+    # Pressing 2 on the period screen sets home_provider == "claude" and clears selected_top_id
+    browser.handle_key("2")
+    assert nav.home_provider == "claude"
+    assert nav.selected_top_id is None
+    assert nav.top_scroll == 0
+
+    # Esc returns Home with selected_period equal to the period that was shown and period_offset == 0
+    nav.period_offset = -3
+    browser.handle_key("ESC")
+    assert nav.period is None
+    assert nav.selected_period == "week"
+    assert nav.period_offset == 0
+
+
+def test_period_reset_offset_keys():
+    from datetime import datetime, timezone
+    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)
+    nav = NavigationState(period="week", period_offset=-3, selected_top_id="th-1", top_scroll=4)
+    browser = TelemetryBrowser(TerminalAdapter(), nav, clock=lambda: NOW)
+
+    browser.handle_key("t")
+    assert nav.period_offset == 0
+    assert nav.selected_top_id is None
+    assert nav.top_scroll == 0
+
+    nav.period_offset = -2
+    nav.selected_top_id = "th-2"
+    nav.top_scroll = 2
+    browser.handle_key("T")
+    assert nav.period_offset == 0
+    assert nav.selected_top_id is None
+    assert nav.top_scroll == 0
+
+
+def test_home_keys_unaffected_by_period_navigation():
+    # Home behaviour must not change: A/D still move selected card, Tab switches usage/chats
+    nav = NavigationState(home_focus="usage", selected_period="today")
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    browser.handle_key("d")
+    assert nav.selected_period == "week"
+    browser.handle_key("a")
+    assert nav.selected_period == "today"
+
+    browser.handle_key("TAB")
+    assert nav.home_focus == "threads"
+    browser.handle_key("TAB")
+    assert nav.home_focus == "usage"
+
+    # Enter from home usage sets period_offset = 0
+    nav.period_offset = -5
+    browser.handle_key("ENTER")
+    assert nav.period == "today"
+    assert nav.period_offset == 0
