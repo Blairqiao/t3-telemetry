@@ -451,11 +451,29 @@ def period_label(key: str, offset: int, first: date, now: datetime) -> str:
     raise ValueError(f"unknown period: {key}")
 
 
+def _is_system_zone(zone) -> bool:
+    """True for the fixed-offset zone `datetime.now().astimezone()` returns (named like the system's).
+
+    That zone carries today's UTC offset only, so other dates are resolved through the
+    system's local time instead, which gets their own DST offset right.
+    """
+    return isinstance(zone, timezone) and zone.tzname(None) in clock_time.tzname
+
+
+def _to_local(moment: datetime, zone) -> datetime:
+    return moment.astimezone() if _is_system_zone(zone) else moment.astimezone(zone)
+
+
+def _local_midnight(d: date, zone) -> datetime:
+    naive = datetime.combine(d, time.min)
+    return naive.astimezone() if _is_system_zone(zone) else naive.replace(tzinfo=zone)
+
+
 def period_window(key: str, now: datetime, offset: int = 0) -> PeriodWindow:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     zone = now.tzinfo
-    day = now.astimezone(zone).date()
+    day = _to_local(now, zone).date()
     if key == "today":
         first = day + timedelta(days=offset)
         end_date = first + timedelta(days=1)
@@ -471,13 +489,13 @@ def period_window(key: str, now: datetime, offset: int = 0) -> PeriodWindow:
         end_date = date(next_year, next_month_zero + 1, 1)
     else:
         raise ValueError(f"unknown period: {key}")
-    midnight = lambda d: datetime.combine(d, time.min, tzinfo=zone)
+    midnight = lambda d: _local_midnight(d, zone)
     start, end = midnight(first), midnight(end_date)
     if key == "today":
         cursor, end_utc = start.astimezone(timezone.utc), end.astimezone(timezone.utc)
         starts = []
         while cursor < end_utc:
-            starts.append(cursor.astimezone(zone))
+            starts.append(_to_local(cursor, zone))
             cursor += timedelta(hours=1)
     else:
         starts = [midnight(first + timedelta(days=i)) for i in range((end_date - first).days)]
@@ -489,8 +507,8 @@ def offset_for(key: str, moment: datetime, now: datetime) -> int:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     zone = now.tzinfo
-    d1 = moment.astimezone(zone).date()
-    d0 = now.astimezone(zone).date()
+    d1 = _to_local(moment, zone).date()
+    d0 = _to_local(now, zone).date()
     if key == "today":
         return (d1 - d0).days
     if key == "week":
