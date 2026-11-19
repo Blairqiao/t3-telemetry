@@ -37,6 +37,11 @@ def readings_from_observation(instance_id: str, obs: Observation, source: str,
     return readings
 
 
+def record_observation(store: TelemetryStore, instance_id: str, obs: Observation) -> int:
+    """Persist the attached buckets or derive the windows reported by a live client."""
+    return store.insert_quota_readings(obs.readings or readings_from_observation(instance_id, obs, "live"))
+
+
 def _ingest_quota_file(store: TelemetryStore, path: Path, source: str) -> int:
     try:
         stat = path.stat()

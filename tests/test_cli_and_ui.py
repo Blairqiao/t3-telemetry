@@ -2797,3 +2797,85 @@ def test_home_header_and_inspector_count_t3_active_threads_as_running():
     lines = _chats_body(home_chats(roots), nav, 12, 140, snapshot, usage=None, now=now)
     inspector = "\n".join(line.plain for line in lines)
     assert "running" in inspector and "active ·" not in inspector
+
+
+def test_run_quota_poll_records_new_rows_per_round(tmp_path, monkeypatch):
+    import re
+    from datetime import datetime, timedelta, timezone
+
+    from t3_telemetry.cli import run_quota_poll
+    from t3_telemetry.limits import Observation
+    from t3_telemetry.store import TelemetryStore
+
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    reset = now + timedelta(hours=5)
+    codex_home = tmp_path / "codex"
+    rollout = codex_home / "sessions/rollout-sample.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text(json.dumps({"type": "event_msg", "timestamp": now.isoformat(), "payload": {
+        "type": "token_count", "rate_limits": {
+            "primary": {"used_percent": 20, "window_minutes": 300, "resets_at": reset.isoformat()},
+        },
+    }}) + "\n")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    class Poller:
+        on_result = None
+        rounds = 0
+
+        def poll_once(self):
+            self.rounds += 1
+            self.on_result("claudeAgent", Observation(
+                0.2 + 0.01 * self.rounds, reset, now + timedelta(minutes=self.rounds),
+            ))
+
+    output, sleeps = [], []
+    store = TelemetryStore(tmp_path / "store.db")
+    poller = Poller()
+    assert run_quota_poll(store, poller, tmp_path, sleep=sleeps.append, max_rounds=2, out=output.append) == 0
+    assert poller.on_result is None
+    assert len(output) == 2
+    assert all(re.fullmatch(r"\d{2}:\d{2}:\d{2} recorded \d+ readings", line) for line in output)
+    assert [line.split(" recorded ")[1] for line in output] == ["2 readings", "1 readings"]
+    assert sleeps == [60]
+    assert [(r["instance_id"], r["source"]) for r in store.quota_readings()] == [
+        ("claudeAgent", "live"), ("claudeAgent", "live"), ("codex", "codex_rollout"),
+    ]
+    store.close()
+
+
+def test_quota_poll_rejects_offline(tmp_path, capsys):
+    db = tmp_path / "store.db"
+    assert main(["--quota-poll", "--offline", "--t3-dir", str(tmp_path), "--store", str(db)]) == 2
+    assert capsys.readouterr().err == "t3-top: --quota-poll needs network access (drop --offline)\n"
+    assert not db.exists()
+
+
+@pytest.mark.parametrize("flags,record", [([], True), (["--no-store"], False), (["--offline"], False)])
+def test_limits_records_live_readings_when_store_enabled(tmp_path, monkeypatch, flags, record):
+    from datetime import timedelta
+
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+    from t3_telemetry.limits import Observation
+
+    calls = []
+
+    class Client:
+        def fetch(self, instance, now):
+            calls.append(instance)
+            return Observation(0.42, now + timedelta(hours=2), now)
+
+    def fake_poller(t3_dir, on_result=None):
+        return AgyQuotaPoller(t3_dir, live={"codex": Client()}, on_result=on_result)
+
+    monkeypatch.setenv("T3_TELEMETRY_OFFLINE", "0")
+    monkeypatch.setattr("t3_telemetry.cli.default_poller", fake_poller)
+    db = tmp_path / "store.db"
+    assert main(["--limits", "--json", "--t3-dir", str(tmp_path), "--store", str(db), *flags]) == 0
+    assert calls == ([] if "--offline" in flags else ["codex"])
+    assert db.exists() == record
+    if record:
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT instance_id, used, source FROM quota_readings").fetchall() == [
+                ("codex", 0.42, "live"),
+            ]
