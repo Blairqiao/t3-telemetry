@@ -2388,7 +2388,7 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 140).plain == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  L limits  Tab usage  W/S move  E/Enter open  V history  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
@@ -3046,7 +3046,7 @@ def test_home_usage_period_navigation_and_clamping():
     assert nav.selected_period == "month"
 
     # Clamping at right end: month
-    for key in ("RIGHT", "d", "D", "l"):
+    for key in ("RIGHT", "d", "D"):
         browser.handle_key(key)
         assert nav.selected_period == "month"
 

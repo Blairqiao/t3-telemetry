@@ -489,16 +489,16 @@ def test_home_footer_keys():
 
     # 1. Usage focused at width 140
     nav_usage = NavigationState(home_focus="usage")
-    assert _footer_line(nav_usage, None, 140).plain == "1-4 provider  5 quota  Tab chats  A/D period  E/Enter open  $ cost  q quit"
+    assert _footer_line(nav_usage, None, 140).plain == "1-4 provider  L limits  Tab chats  A/D period  E/Enter open  $ cost  q quit"
 
     # 2. Chats focused, T3 at width 140 (shows inspector) and width 90 (omits inspector)
     nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history  I inspector  $ cost  q quit"
+    assert foot_140 == "1-4 provider  L limits  Tab usage  W/S move  E/Enter open  V history  I inspector  $ cost  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
     assert "I inspector" not in foot_90
-    assert foot_90 == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history  $ cost  q quit"
+    assert foot_90 == "1-4 provider  L limits  Tab usage  W/S move  E/Enter open  V history  $ cost  q quit"
 
 
 
@@ -724,6 +724,8 @@ def test_event_loop_same_root_build_reuse(
 
 
 def test_event_loop_unchanged_poll_no_redraw(synthetic_t3_dir: Path):
+    from t3_telemetry.quota_report import QuotaCache
+
     args = build_parser().parse_args(["--no-store", "--t3-dir", str(synthetic_t3_dir), "--interval", "1.0"])
     capture = CaptureLive()
 
@@ -736,7 +738,8 @@ def test_event_loop_unchanged_poll_no_redraw(synthetic_t3_dir: Path):
 
     adapter = ScriptedAdapter([None, None])
     code = run_live_loop(
-        args, _adapter=adapter, _clock=clock, _max_iterations=2, _live_cls=lambda **kw: capture
+        args, _adapter=adapter, _clock=clock, _max_iterations=2, _live_cls=lambda **kw: capture,
+        _quota_cache=QuotaCache()
     )
     assert code == 0
     # Redrawn on poll 1, but poll 2 has identical data so no redundant redraw
@@ -2742,7 +2745,7 @@ def test_home_size_budget(height, width):
 
     lines = _home_body([], None, NavigationState(), None, height, width,
                        datetime(2026, 11, 4, tzinfo=timezone.utc),
-                       limits=[LimitRow("c", "claude", "Claude account") for _ in range(12)])
+                       limits=[LimitRow(f"c-{i}", "claude", "Claude account") for i in range(12)])
     assert len(lines) == height
     assert all(line.cell_len <= width and "\n" not in line.plain for line in lines)
     text = "\n".join(line.plain for line in lines)
