@@ -1,7 +1,10 @@
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 
-from t3_telemetry.quota_intervals import base_model, pool_for, session_accounts
+import pytest
+
+from t3_telemetry.quota_intervals import base_model, build_intervals, pool_for, session_accounts
 from t3_telemetry.store import SessionRecord, TelemetryStore
 
 
@@ -70,3 +73,65 @@ def test_session_accounts_uses_file_paths_then_parents(tmp_path):
     assert session_accounts(store, t3_dir, agy_homes={}, home=home,
                             cli_dir=cli_dir)["agy-cli"] == "antigravity_main"
     store.close()
+
+
+START = datetime(2026, 11, 18, tzinfo=timezone.utc)
+
+
+def quota_row(minute, used, *, source="agy_poll", reset=300):
+    return {"instance_id": "agy", "pool": "gemini", "win": "5h",
+            "observed_at": (START + timedelta(minutes=minute)).isoformat(), "used": used,
+            "resets_at": (START + timedelta(minutes=reset)).isoformat(), "source": source}
+
+
+def step_row(second, *, model="gemini-4-hydrogen-medium", session="ours"):
+    ts = START + timedelta(seconds=second)
+    return {"ts": ts.isoformat().replace("+00:00", "Z"), "provider": "antigravity",
+            "model": model, "session_key": session, "input_tokens": 100, "cache_read_tokens": 200,
+            "cache_creation_tokens": 300, "output_tokens": 400, "thinking_tokens": 150}
+
+
+def test_precise_intervals_deduplicate_and_skip_resets_and_decreases():
+    readings = [quota_row(0, 0.04), quota_row(1, 0.05), quota_row(1, 0.045),
+                quota_row(2, 0.05), quota_row(3, 0.06, reset=600),
+                quota_row(4, 0.01, reset=600), quota_row(5, 0.03, reset=600)]
+    intervals = build_intervals(readings, [], {})
+    assert [(i.end - START).total_seconds() for i in intervals] == [60, 120, 300]
+    assert [i.delta for i in intervals] == pytest.approx([0.01, 0, 0.02])
+    assert all(i.precise for i in intervals)
+
+
+def test_imprecise_intervals_accumulate_and_ignore_reporting_lag():
+    readings = [quota_row(0, 0.04), quota_row(1, 0.04), quota_row(2, 0.05, source="t3_log"),
+                quota_row(3, 0.06), quota_row(4, 0.07)]
+    intervals = build_intervals(readings, [step_row(180)], {"ours": "agy"}, lag=timedelta(seconds=1))
+    interval, = intervals
+    assert not interval.precise
+    assert interval.start == START
+    assert interval.end == START + timedelta(minutes=3)
+    assert interval.delta == pytest.approx(0.02)
+    assert interval.tokens["gemini-4-hydrogen", "output"] == 400
+
+
+def test_usage_filters_accounts_pools_and_shifted_interval_boundaries():
+    readings = [quota_row(0, 0.04), quota_row(1, 0.05)]
+    steps = [step_row(-1), step_row(0), step_row(60, model="gemini-test-unpriced"),
+             step_row(61), step_row(12, session="theirs"), step_row(15, model="gemini-4-argon-high")]
+    accounts = {"ours": "agy", "theirs": "other"}
+    interval, = build_intervals(readings, steps, accounts)
+    assert interval.tokens == {("gemini-test-unpriced", "input"): 100,
+                               ("gemini-test-unpriced", "cache_read"): 200,
+                               ("gemini-test-unpriced", "cache_write"): 300,
+                               ("gemini-test-unpriced", "output"): 400}
+    assert interval.unpriced == {"gemini-test-unpriced"}
+    assert interval.cost == {}
+
+    shifted, = build_intervals(readings, steps, accounts, lag=timedelta(seconds=2),
+                               extra_pools={"gemini": ("gemini-4-argon",)})
+    assert shifted.tokens["gemini-4-hydrogen", "output"] == 800
+    assert shifted.tokens["gemini-4-argon", "output"] == 400
+    assert shifted.tokens["gemini-4-hydrogen", "cache_write"] == 600
+    assert set(shifted.cost) == {"gemini-4-hydrogen", "gemini-4-argon"}
+    assert shifted.cost["gemini-4-hydrogen"] == pytest.approx(
+        2 * (100 * 1.5 + 200 * 0.075 + 300 * 1.875 + 400 * 7.5) / 1e6)
+    assert not shifted.unpriced
