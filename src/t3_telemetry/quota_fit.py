@@ -1,0 +1,262 @@
+"""Non-negative quota fits with bootstrap ranges and per-model comparisons."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from math import fsum, sqrt
+from random import Random
+from statistics import median
+
+from t3_telemetry.prices import KINDS, rate_for
+from t3_telemetry.quota_intervals import Interval
+
+
+@dataclass(frozen=True, slots=True)
+class Estimate:
+    value: float
+    low: float
+    high: float
+
+
+@dataclass(frozen=True, slots=True)
+class ModelFit:
+    model: str
+    per_dollar: Estimate | None
+    per_mtok: dict[str, Estimate]
+    per_mtok_mix: float | None
+    relative: float | None
+    implied_price: dict[str, float] | None
+    solo_rows: int
+    tokens: int
+    confidence: str
+
+
+@dataclass(frozen=True, slots=True)
+class PoolFit:
+    instance_id: str
+    pool: str
+    win: str
+    rows: int
+    precise: bool
+    lag_seconds: float
+    leak_per_hour: Estimate
+    reference_per_dollar: float | None
+    proportional: bool | None
+    r2: float
+    models: list[ModelFit]
+    cross: list[ModelFit]
+
+
+def nnls(xtx: list[list[float]], xty: list[float], *, iters: int = 500,
+         tol: float = 1e-12) -> list[float]:
+    weights = [0.0] * len(xty)
+    gradient = xty.copy()
+    columns = [(j, matrix_row, 1 / matrix_row[j]) for j, matrix_row in enumerate(xtx)
+               if matrix_row[j] > 0]
+    for _ in range(iters):
+        biggest = 0.0
+        for j, column, inv_diagonal in columns:
+            new = max(0.0, weights[j] + gradient[j] * inv_diagonal)
+            change = new - weights[j]
+            if change:
+                weights[j] = new
+                biggest = max(biggest, abs(change))
+                for k, value in enumerate(column):
+                    gradient[k] -= change * value
+        if biggest < tol:
+            break
+    return weights
+
+
+@dataclass(slots=True)
+class FitRow:
+    delta: float = 0.0
+    hours: float = 0.0
+    tokens: Counter[tuple[str, str]] = field(default_factory=Counter)
+    cost: Counter[str] = field(default_factory=Counter)
+    unpriced: set[str] = field(default_factory=set)
+
+    def add(self, interval: Interval) -> None:
+        self.delta += interval.delta
+        self.hours += (interval.end - interval.start).total_seconds() / 3600
+        self.tokens.update(interval.tokens)
+        self.cost.update(interval.cost)
+        self.unpriced.update(interval.unpriced)
+
+
+def rows_for_fit(intervals: list[Interval]) -> list[FitRow]:
+    rows = []
+    buckets = {}
+    for interval in intervals:
+        if interval.precise:
+            end = interval.end
+            bucket = end.replace(minute=end.minute // 30 * 30, second=0, microsecond=0)
+            if bucket not in buckets:
+                buckets[bucket] = FitRow()
+                rows.append(buckets[bucket])
+            row = buckets[bucket]
+        else:
+            row = FitRow()
+            rows.append(row)
+        row.add(interval)
+    return [row for row in rows if row.hours <= 6]
+
+
+class _Design:
+    def __init__(self, predictors: list[list[float]], target: list[float]) -> None:
+        self.size = len(predictors[0])
+        self.target = target
+        self.predictors = [[(j, x) for j, x in enumerate(row) if x] for row in predictors]
+        self.products = [
+            [(j, k, x * z) for i, (j, x) in enumerate(row) for k, z in row[i:]]
+            + [(j, self.size, x * y) for j, x in row]
+            for row, y in zip(self.predictors, target)
+        ]
+
+    def solve(self, counts: Counter[int] | None = None) -> list[float]:
+        normal = [[0.0] * (self.size + 1) for _ in range(self.size)]
+        weights = enumerate([1] * len(self.products)) if counts is None else counts.items()
+        for idx, count in weights:
+            for j, k, value in self.products[idx]:
+                normal[j][k] += count * value
+        scales = [sqrt(row[j]) if row[j] > 0 else 1.0 for j, row in enumerate(normal)]
+        xty = [row[-1] / scale for row, scale in zip(normal, scales)]
+        xtx = [[0.0] * self.size for _ in scales]
+        for j, a in enumerate(scales):
+            for k in range(j, self.size):
+                xtx[j][k] = xtx[k][j] = normal[j][k] / (a * scales[k])
+        return [w / scale for w, scale in zip(nnls(xtx, xty), scales)]
+
+    def squared_error(self, weights: list[float]) -> float:
+        return fsum((y - sum(weights[j] * x for j, x in row)) ** 2
+                    for row, y in zip(self.predictors, self.target))
+
+    def estimates(self, seed: int) -> list[Estimate]:
+        point = self.solve()
+        rng = Random(seed)
+        indices = range(len(self.target))
+        samples = [self.solve(Counter(rng.choices(indices, k=len(indices)))) for _ in range(40)]
+        return [Estimate(value, _percentile(sample, 0.1), _percentile(sample, 0.9))
+                for value, sample in zip(point, zip(*samples))]
+
+
+def _percentile(values: tuple[float, ...], fraction: float) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    index = int(position)
+    return ordered[index] + (position - index) * (ordered[index + 1] - ordered[index])
+
+
+def _cost_design(rows: list[FitRow], models: list[str]) -> _Design:
+    return _Design([[*(row.cost[model] for model in models), row.hours] for row in rows],
+                   [row.delta for row in rows])
+
+
+def cost_squared_error(rows: list[FitRow]) -> float:
+    """Fit only the cost columns and leak for lag selection."""
+    if not rows:
+        return 0.0
+    models = sorted({model for row in rows for model in row.cost})
+    design = _cost_design(rows, models)
+    return design.squared_error(design.solve())
+
+
+def _solo_rows(model: str, rows: list[FitRow], *, priced: bool) -> int:
+    if priced:
+        exposures = ((row.cost[model], row.cost.total()) for row in rows)
+    else:
+        exposures = ((sum(row.tokens[model, kind] for kind in KINDS), row.tokens.total()) for row in rows)
+    return sum(total > 0 and value >= 0.8 * total for value, total in exposures)
+
+
+def _confidence(precise: bool, solo: int, estimate: Estimate | None) -> str:
+    if precise and solo >= 10 and estimate is not None and estimate.high - estimate.low <= 0.3 * estimate.value:
+        return "high"
+    return "medium" if solo >= 3 else "low"
+
+
+def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str,
+             lag_seconds: float, extra_models: tuple[str, ...] = (), seed: int = 0,
+             now: datetime | None = None) -> PoolFit | None:
+    rows = rows_for_fit(intervals)
+    total_delta = fsum(row.delta for row in rows)
+    if len(rows) < 5 or total_delta <= 0:
+        return None
+
+    # Quota from an unpriced model cannot be explained by cost or elapsed time.
+    cost_rows = [row for row in rows if not row.unpriced]
+    priced = {model for row in rows for model in row.cost}
+    cost_models = sorted({model for row in cost_rows for model in row.cost})
+    totals = Counter()
+    support = Counter()
+    for row in rows:
+        totals.update(row.tokens)
+        support.update(key for key, count in row.tokens.items() if count > 0)
+    model_totals = Counter()
+    kind_totals = Counter()
+    for (model, kind), count in totals.items():
+        model_totals[model] += count
+        kind_totals[kind] += count
+    token_keys = sorted(key for key, count in totals.items()
+                        if support[key] >= 3 and count >= 0.01 * model_totals[key[0]])
+
+    target = [row.delta for row in rows]
+    cost_design = _cost_design(cost_rows, cost_models) if cost_models else None
+    token_design = _Design([[*(row.tokens[key] for key in token_keys), row.hours] for row in rows], target)
+    cost_estimates = cost_design.estimates(seed) if cost_design is not None else []
+    token_estimates = token_design.estimates(seed)
+    primary_design = cost_design if cost_design is not None else token_design
+    primary_estimates = cost_estimates or token_estimates
+    error = primary_design.squared_error([e.value for e in primary_estimates])
+    primary_target = primary_design.target
+    average = fsum(primary_target) / len(primary_target)
+    variation = fsum((delta - average) ** 2 for delta in primary_target)
+    r2 = 1 - error / variation if variation else float(error < 1e-24)
+
+    dollars = dict(zip(cost_models, cost_estimates))
+    weights = dict(zip(token_keys, token_estimates))
+    total = kind_totals.total()
+    mix = {kind: kind_totals[kind] / total if total else 0.0 for kind in KINDS}
+    precise = all(interval.precise for interval in intervals)
+    now = now or datetime.now(timezone.utc)
+
+    models = []
+    for model in sorted(model_totals.keys() | priced):
+        dollar = dollars.get(model)
+        per_mtok = {kind: Estimate(weight.value * 1e6, weight.low * 1e6, weight.high * 1e6)
+                    for kind in KINDS if (weight := weights.get((model, kind))) is not None}
+        rate = rate_for(model, now) if dollar is not None else None
+        mix_weight = None
+        if dollar is not None and rate is not None and total:
+            mix_weight = dollar.value * sum(mix[kind] * getattr(rate, kind) for kind in KINDS)
+        elif per_mtok and model not in priced:
+            mix_weight = sum(mix[kind] * estimate.value for kind, estimate in per_mtok.items())
+        solo = _solo_rows(model, cost_rows if model in priced else rows, priced=model in priced)
+        estimate = dollar or max(per_mtok.values(), key=lambda e: e.value, default=None)
+        models.append(ModelFit(model, dollar, per_mtok, mix_weight, None, None, solo,
+                               model_totals[model], _confidence(precise, solo, estimate)))
+
+    comparable = [m for m in models if m.confidence != "low" and m.model not in extra_models]
+    comparable_dollars = [m.per_dollar for m in comparable if m.per_dollar is not None]
+    reference = median(e.value for e in comparable_dollars) if comparable_dollars else None
+    proportional = None
+    if len(comparable_dollars) >= 2:
+        proportional = all(
+            (reference > 0 and abs(e.value / reference - 1) <= 0.15) or e.low <= reference <= e.high
+            for e in comparable_dollars
+        )
+    cheapest = min((m.per_mtok_mix for m in comparable if m.per_mtok_mix is not None), default=None)
+    models = [replace(
+        model,
+        implied_price={kind: e.value / reference for kind, e in model.per_mtok.items()}
+        if model.model not in priced and reference and model.per_mtok else None,
+        relative=model.per_mtok_mix / cheapest
+        if cheapest and model.per_mtok_mix is not None else None,
+    ) for model in models]
+    models.sort(key=lambda m: (m.relative is None, m.relative, m.model))
+    return PoolFit(instance_id, pool, win, len(rows), precise, lag_seconds, primary_estimates[-1],
+                   reference, proportional, r2,
+                   [m for m in models if m.model not in extra_models],
+                   [m for m in models if m.model in extra_models])
