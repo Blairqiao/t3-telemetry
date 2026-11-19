@@ -274,6 +274,7 @@ def test_read_t3_state_synthetic_db(tmp_path: Path):
 
     t1 = snapshot.threads["thread-1"]
     assert t1.model == "gemini-3.8-flash"
+    assert snapshot.runs_by_thread == {}
     assert t1.thinking_level == "high"
     assert t1.parent_thread_id is None
     assert t1.active_provider_thread_id == "pt-1"
@@ -484,3 +485,47 @@ def test_usage_counts_clamps_uncached_input():
 
     assert _usage_counts({"inputTokens": 5, "cachedInputTokens": 4, "cacheCreationTokens": 3}) == (0, 4, 3, 0, 0)
 
+
+
+def test_read_t3_state_run_levels_in_ordinal_order(tmp_path):
+    conn = sqlite3.connect(tmp_path / "statev2.sqlite")
+    create_schema(conn)
+    with conn:
+        conn.execute("""
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT, ordinal INTEGER,
+                requested_at TEXT, completed_at TEXT, payload_json TEXT
+            )
+        """)
+        conn.executemany("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            ("r2", "thread", "provider-thread", 2, "2026-11-03T22:09:00Z", None, json.dumps({
+                "modelSelection": {"model": "gpt-x", "options": {"reasoningEffort": "HIGH"}},
+                "completedAt": "2026-11-03T22:10:00Z",
+            })),
+            ("r1", "thread", None, 1, None, None, json.dumps({
+                "modelSelection": {"model": "gpt-x", "options": [{"id": "thinking_level", "value": "med"}]},
+                "startedAt": "2026-11-03T22:08:00Z",
+            })),
+            ("r3", "thread", None, 3, None, None, json.dumps({
+                "modelSelection": {"options": [{"id": "effort", "value": "extra-high"}]},
+                "requestedAt": "2026-11-03T22:11:00Z",
+            })),
+            ("r4", "thread", None, 4, None, None, '{"modelSelection": {"model": "gpt-y"}}'),
+            ("r5", "thread", None, 5, None, None, "invalid json"),
+            ("other", "second-thread", None, 1, None, None, '{"modelSelection": []}'),
+        ])
+    conn.close()
+
+    runs = read_t3_state(tmp_path).runs_by_thread
+    assert [(run.run_id, run.ordinal, run.thinking_level) for run in runs["thread"]] == [
+        ("r1", 1, "medium"), ("r2", 2, "high"), ("r3", 3, "xhigh"), ("r4", 4, None), ("r5", 5, None),
+    ]
+    first, second, third, fourth, _ = runs["thread"]
+    assert first.requested_at == "2026-11-03T22:08:00Z"
+    assert first.provider_thread_id is None
+    assert (second.provider_thread_id, second.requested_at, second.completed_at, second.model) == (
+        "provider-thread", "2026-11-03T22:09:00Z", "2026-11-03T22:10:00Z", "gpt-x",
+    )
+    assert third.requested_at == "2026-11-03T22:11:00Z"
+    assert fourth.model == "gpt-y"
+    assert runs["second-thread"][0].thinking_level is None

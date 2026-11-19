@@ -2,16 +2,65 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import re
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
 from t3_telemetry.providers import provider_key
+from t3_telemetry.reasoning import normalize_reasoning_level
 from t3_telemetry.store import SessionRecord, StepRecord, utc_iso
 
 if TYPE_CHECKING:
     from t3_telemetry.db_t3 import T3StateSnapshot
     from t3_telemetry.store import TelemetryStore
+
+
+_RUN_TOLERANCE = timedelta(seconds=5)
+
+
+def _parse_timestamp(value: str | None) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(utc_iso(value))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _resolve_t3_reasoning(ts_utc: str, thread_id: str, snapshot: T3StateSnapshot) -> str | None:
+    step_time = _parse_timestamp(ts_utc)
+    if step_time is None:
+        return None
+
+    runs = getattr(snapshot, "runs_by_thread", {}).get(thread_id, [])
+    known_levels = set()
+    latest_match = None
+    matched_level = None
+    for run in runs:
+        level = normalize_reasoning_level(run.thinking_level)
+        if level is not None:
+            known_levels.add(level)
+        requested = _parse_timestamp(run.requested_at)
+        if requested is None or requested - step_time > _RUN_TOLERANCE:
+            continue
+        if run.completed_at is not None:
+            completed = _parse_timestamp(run.completed_at)
+            if completed is None or step_time - completed > _RUN_TOLERANCE:
+                continue
+        match = (requested, run.ordinal)
+        if latest_match is None or match > latest_match:
+            latest_match, matched_level = match, level
+
+    if latest_match is not None:
+        return matched_level
+    if len(known_levels) > 1:
+        return None
+    threads = snapshot.threads
+    app = threads.get(thread_id) if isinstance(threads, dict) else next(
+        (thread for thread in threads if thread.thread_id == thread_id), None,
+    )
+    return normalize_reasoning_level(getattr(app, "thinking_level", None))
 
 
 def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
@@ -104,6 +153,14 @@ def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
         store.upsert_steps(fallback_steps)
     store.replace_t3_graph(threads, bindings)
 
+    updates = []
+    for row in store.null_reasoning_steps():
+        level = _resolve_t3_reasoning(row["ts"], row["thread_id"], snapshot)
+        if level is not None:
+            updates.append((level, row["session_key"], row["event_id"]))
+    if updates:
+        store.backfill_step_reasoning(updates)
+
 
 FALLBACK_PROVIDER = "other"
 
@@ -121,16 +178,19 @@ def _fallback_session(snapshot: T3StateSnapshot, pt) -> tuple[SessionRecord, lis
         total = turn.input_tokens + turn.cache_read_tokens + turn.cache_creation_tokens + turn.output_tokens
         if not ts or total <= 0:
             continue
+        ts = utc_iso(ts)
         steps.append(StepRecord(
-            session_key=key, event_id=turn.provider_turn_id, ts=utc_iso(ts), model=model,
+            session_key=key, event_id=turn.provider_turn_id, ts=ts, model=model,
             input_tokens=turn.input_tokens, cache_read_tokens=turn.cache_read_tokens,
             cache_creation_tokens=turn.cache_creation_tokens, output_tokens=turn.output_tokens,
             thinking_tokens=turn.thinking_tokens,
+            reasoning_level=_resolve_t3_reasoning(ts, pt.thread_id, snapshot),
         ))
     steps.sort(key=lambda step: step.ts)
     session = SessionRecord(
         session_key=key, provider=FALLBACK_PROVIDER, native_id=pt.native_id or pt.provider_thread_id,
         title=app.title if app else None, model=model, origin_hint="t3",
         first_ts=steps[0].ts if steps else None, last_ts=steps[-1].ts if steps else None,
+        reasoning_level=normalize_reasoning_level(getattr(app, "thinking_level", None)),
     )
     return session, steps

@@ -12,10 +12,12 @@ import sqlite3
 from threading import Lock
 from typing import TYPE_CHECKING
 
+from t3_telemetry.reasoning import extract_model_reasoning_level
+
 if TYPE_CHECKING:
     from t3_telemetry.quota_log import QuotaReading
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 
@@ -32,6 +34,7 @@ class SessionRecord:
     origin_hint: str = "unknown"
     first_ts: str | None = None
     last_ts: str | None = None
+    reasoning_level: str | None = None
 
 
 @dataclass(slots=True)
@@ -47,6 +50,8 @@ class StepRecord:
     thinking_tokens: int = 0
     tool_names: list[str] = field(default_factory=list)
     turn_id: str | None = None
+    reasoning_level: str | None = None
+    user_turn_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -112,13 +117,14 @@ CREATE TABLE IF NOT EXISTS files (
 CREATE TABLE IF NOT EXISTS sessions (
   session_key TEXT PRIMARY KEY, provider TEXT NOT NULL, native_id TEXT NOT NULL,
   parent_session_key TEXT, title TEXT, cwd TEXT, model TEXT,
-  origin_hint TEXT NOT NULL DEFAULT 'unknown', first_ts TEXT, last_ts TEXT
+  origin_hint TEXT NOT NULL DEFAULT 'unknown', first_ts TEXT, last_ts TEXT, reasoning_level TEXT
 );
 CREATE TABLE IF NOT EXISTS steps (
   session_key TEXT NOT NULL, event_id TEXT NOT NULL, ts TEXT NOT NULL, model TEXT,
   input_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0,
   cache_creation_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
   thinking_tokens INTEGER NOT NULL DEFAULT 0, tool_names TEXT NOT NULL DEFAULT '[]', turn_id TEXT,
+  reasoning_level TEXT, user_turn_id TEXT,
   PRIMARY KEY (session_key, event_id)
 );
 CREATE INDEX IF NOT EXISTS steps_ts ON steps(ts);
@@ -166,8 +172,9 @@ class TelemetryStore:
         with self.lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.executescript(_SCHEMA)
-            row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             with self.conn:
+                self.conn.execute("BEGIN IMMEDIATE")
+                row = self.conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
                 if row is not None and int(row[0]) < 2:
                     # v1 filed forked Codex subagent steps under the parent session; re-read Codex.
                     self.conn.execute("DELETE FROM steps WHERE session_key LIKE 'codex:%'")
@@ -184,6 +191,24 @@ class TelemetryStore:
                     self.conn.execute("DELETE FROM files WHERE provider IN ('antigravity', 'claude')")
                     self.conn.execute("DELETE FROM steps WHERE model LIKE '<%'")
                     self.conn.execute("UPDATE sessions SET model=NULL WHERE model LIKE '<%'")
+                if row is not None and int(row[0]) < 7:
+                    session_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(sessions)")}
+                    if "reasoning_level" not in session_columns:
+                        self.conn.execute("ALTER TABLE sessions ADD COLUMN reasoning_level TEXT")
+                    step_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(steps)")}
+                    for column in ("reasoning_level", "user_turn_id"):
+                        if column not in step_columns:
+                            self.conn.execute(f"ALTER TABLE steps ADD COLUMN {column} TEXT")
+                    updates = []
+                    for key, event_id, model in self.conn.execute("""
+                        SELECT session_key, event_id, model FROM steps
+                        WHERE reasoning_level IS NULL AND model IS NOT NULL
+                    """):
+                        level = extract_model_reasoning_level(model)
+                        if level is not None:
+                            updates.append((level, key, event_id))
+                    self._backfill_step_reasoning(updates)
+                    self.conn.execute("DELETE FROM files")
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
@@ -194,15 +219,16 @@ class TelemetryStore:
         with self.lock, self.conn:
             self.conn.executemany("""
                 INSERT INTO sessions (session_key, provider, native_id, parent_session_key,
-                  title, cwd, model, origin_hint, first_ts, last_ts)
-                VALUES (:session_key, :provider, :native_id,
-                  :parent_session_key, :title, :cwd, :model, :origin_hint, :first_ts, :last_ts)
+                  title, cwd, model, origin_hint, first_ts, last_ts, reasoning_level)
+                VALUES (:session_key, :provider, :native_id, :parent_session_key,
+                  :title, :cwd, :model, :origin_hint, :first_ts, :last_ts, :reasoning_level)
                 ON CONFLICT(session_key) DO UPDATE SET
                   provider=COALESCE(excluded.provider, sessions.provider),
                   native_id=COALESCE(excluded.native_id, sessions.native_id),
                   parent_session_key=COALESCE(excluded.parent_session_key, sessions.parent_session_key),
                   title=COALESCE(excluded.title, sessions.title), cwd=COALESCE(excluded.cwd, sessions.cwd),
                   model=COALESCE(excluded.model, sessions.model),
+                  reasoning_level=COALESCE(excluded.reasoning_level, sessions.reasoning_level),
                   origin_hint=CASE WHEN
                     (CASE excluded.origin_hint WHEN 't3' THEN 3 WHEN 'cli' THEN 2 WHEN 'sdk' THEN 1 ELSE 0 END) >
                     (CASE sessions.origin_hint WHEN 't3' THEN 3 WHEN 'cli' THEN 2 WHEN 'sdk' THEN 1 ELSE 0 END)
@@ -223,15 +249,39 @@ class TelemetryStore:
                 values["tool_names"] = json.dumps(names)
                 self.conn.execute("""
                     INSERT INTO steps (session_key, event_id, ts, model, input_tokens, cache_read_tokens,
-                      cache_creation_tokens, output_tokens, thinking_tokens, tool_names, turn_id)
+                      cache_creation_tokens, output_tokens, thinking_tokens, tool_names, turn_id, reasoning_level, user_turn_id)
                     VALUES (:session_key, :event_id, :ts, :model, :input_tokens,
-                      :cache_read_tokens, :cache_creation_tokens, :output_tokens, :thinking_tokens, :tool_names, :turn_id)
+                      :cache_read_tokens, :cache_creation_tokens, :output_tokens, :thinking_tokens, :tool_names, :turn_id,
+                      :reasoning_level, :user_turn_id)
                     ON CONFLICT(session_key, event_id) DO UPDATE SET
                       ts=excluded.ts, model=excluded.model, input_tokens=excluded.input_tokens,
                       cache_read_tokens=excluded.cache_read_tokens, cache_creation_tokens=excluded.cache_creation_tokens,
                       output_tokens=excluded.output_tokens, thinking_tokens=excluded.thinking_tokens,
-                      tool_names=excluded.tool_names, turn_id=COALESCE(excluded.turn_id, steps.turn_id)
+                      tool_names=excluded.tool_names, turn_id=COALESCE(excluded.turn_id, steps.turn_id),
+                      reasoning_level=COALESCE(excluded.reasoning_level, steps.reasoning_level),
+                      user_turn_id=COALESCE(excluded.user_turn_id, steps.user_turn_id)
                 """, values)
+
+    def null_reasoning_steps(self) -> list[sqlite3.Row]:
+        """Return steps linked to T3 threads that have no reasoning level."""
+        with self.lock:
+            return self.conn.execute("""
+                SELECT st.session_key, st.event_id, st.ts, b.thread_id
+                FROM steps st JOIN t3_bindings b ON b.session_key = st.session_key
+                WHERE st.reasoning_level IS NULL
+                ORDER BY st.ts
+            """).fetchall()
+
+    def backfill_step_reasoning(self, updates: Iterable[tuple[str, str, str]]) -> int:
+        """Apply (level, session key, event ID) updates to unlabeled steps."""
+        with self.lock, self.conn:
+            return self._backfill_step_reasoning(updates)
+
+    def _backfill_step_reasoning(self, updates: Iterable[tuple[str, str, str]]) -> int:
+        return self.conn.executemany("""
+            UPDATE steps SET reasoning_level=?
+            WHERE session_key=? AND event_id=? AND reasoning_level IS NULL
+        """, updates).rowcount
 
     def upsert_turns(self, records: list[TurnRecord]) -> None:
         with self.lock, self.conn:

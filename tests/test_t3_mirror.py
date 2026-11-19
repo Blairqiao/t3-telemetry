@@ -1,8 +1,8 @@
 from pathlib import Path
 
 from t3_telemetry.db_t3 import T3StateSnapshot
-from t3_telemetry.models import AppThreadRecord, ProviderThreadRecord, SubagentLinkRecord
-from t3_telemetry.store import SessionRecord, TelemetryStore
+from t3_telemetry.models import AppThreadRecord, ProviderRunRecord, ProviderThreadRecord, SubagentLinkRecord
+from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore
 from t3_telemetry.t3_mirror import mirror_t3_graph
 
 
@@ -463,6 +463,10 @@ def test_unknown_driver_falls_back_to_t3_turn_usage(tmp_path: Path):
     snap.threads["t-oc"] = _make_app_thread("t-oc", title="OpenCode chat", default_provider="opencode",
                                             provider_instance_id="opencode")
     snap.provider_threads["pt-oc"] = _make_provider_thread("pt-oc", "t-oc", "opencode", "opencode", "ses_1")
+    snap.threads["t-oc"].thinking_level = "MED"
+    snap.runs_by_thread["t-oc"] = [
+        ProviderRunRecord("r", "t-oc", "pt-oc", 1, "2026-11-03T10:00:00Z", None, thinking_level="high"),
+    ]
     snap.provider_turns_by_thread["t-oc"] = [
         ProviderTurnRecord(provider_turn_id="turn-1", thread_id="t-oc", provider_thread_id="pt-oc",
                            driver="opencode", native_turn_id=None, ordinal=1, status="completed",
@@ -478,11 +482,70 @@ def test_unknown_driver_falls_back_to_t3_turn_usage(tmp_path: Path):
     sessions = store.sessions_by_key()
     assert set(sessions) == {"other:pt-oc"}
     assert family_label(provider_key(sessions["other:pt-oc"].provider)) == "Other"
+    assert sessions["other:pt-oc"].reasoning_level == "medium"
     assert store.bindings() == {"other:pt-oc": "t-oc"}
     steps = store.all_steps()
     assert [(s["event_id"], s["input_tokens"], s["cache_read_tokens"], s["output_tokens"]) for s in steps] == [
         ("turn-1", 100, 50, 20)
     ]
+    assert steps[0]["reasoning_level"] == "high"
     mirror_t3_graph(store, snap)  # idempotent
     assert len(store.all_steps()) == 1
+    store.close()
+
+
+def test_backfill_pruned_steps_uses_run_windows_and_preserves_native_levels(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    key = "codex:pruned"
+    store.upsert_sessions([SessionRecord(key, "codex", "pruned")])
+    store.upsert_steps([
+        StepRecord(key, "before", "2026-11-03T10:59:54Z"),
+        StepRecord(key, "start-tolerance", "2026-11-03T12:59:55+02:00"),
+        StepRecord(key, "medium", "2026-11-03T11:01:00Z"),
+        StepRecord(key, "end-tolerance", "2026-11-03T11:02:05Z"),
+        StepRecord(key, "between", "2026-11-03T11:03:00Z"),
+        StepRecord(key, "high", "2026-11-03T11:05:00Z"),
+        StepRecord(key, "latest-open", "2026-11-03T11:07:00Z"),
+        StepRecord(key, "native", "2026-11-03T11:07:00Z", reasoning_level="low"),
+    ])
+    snapshot = T3StateSnapshot()
+    snapshot.threads["t"] = _make_app_thread("t", default_provider="codex")
+    snapshot.threads["t"].thinking_level = "high"
+    snapshot.provider_threads["pt"] = _make_provider_thread("pt", "t", "codex", "codex", "pruned")
+    snapshot.runs_by_thread["t"] = [
+        ProviderRunRecord("r1", "t", "pt", 1, "2026-11-03T11:00:00Z", "2026-11-03T11:02:00Z", thinking_level="MED"),
+        ProviderRunRecord("r2", "t", "pt", 2, "2026-11-03T11:04:00Z", None, thinking_level="high"),
+        ProviderRunRecord("r3", "t", "pt", 3, "2026-11-03T11:06:00Z", None, thinking_level="very-high"),
+    ]
+
+    mirror_t3_graph(store, snapshot)
+    assert {row["event_id"]: row["reasoning_level"] for row in store.all_steps()} == {
+        "before": None, "start-tolerance": "medium", "medium": "medium", "end-tolerance": "medium",
+        "between": None, "high": "high", "latest-open": "xhigh", "native": "low",
+    }
+    store.close()
+
+
+def test_backfill_falls_back_to_thread_level_outside_unambiguous_runs(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    key = "codex:pruned"
+    store.upsert_sessions([SessionRecord(key, "codex", "pruned")])
+    store.upsert_steps([
+        StepRecord(key, "before", "2026-11-03T10:00:00Z"),
+        StepRecord(key, "unknown-run", "2026-11-03T11:01:00Z"),
+        StepRecord(key, "invalid-bound", "2026-11-03T11:03:00Z"),
+    ])
+
+    snapshot = T3StateSnapshot()
+    snapshot.threads["t"] = _make_app_thread("t", default_provider="codex")
+    snapshot.threads["t"].thinking_level = " MED "
+    snapshot.provider_threads["pt"] = _make_provider_thread("pt", "t", "codex", "codex", "pruned")
+    snapshot.runs_by_thread["t"] = [
+        ProviderRunRecord("r1", "t", "pt", 1, "2026-11-03T11:00:00Z", "2026-11-03T11:02:00Z"),
+        ProviderRunRecord("r2", "t", "pt", 2, "2026-11-03T11:03:00Z", "invalid", thinking_level="low"),
+    ]
+    mirror_t3_graph(store, snapshot)
+    assert {row["event_id"]: row["reasoning_level"] for row in store.all_steps()} == {
+        "before": "medium", "unknown-run": None, "invalid-bound": "medium",
+    }
     store.close()

@@ -7,14 +7,15 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any
 
 from t3_telemetry.models import (
     AppThreadRecord,
+    ProviderRunRecord,
     ProviderThreadRecord,
     ProviderTurnRecord,
     SubagentLinkRecord,
 )
+from t3_telemetry.reasoning import normalize_reasoning_level
 
 # Bounds for message text associated with provider turns.
 CONTEXT_ID_CHUNK = 500  # well under SQLite's default 999 bound-variable limit
@@ -59,6 +60,7 @@ class T3StateSnapshot:
     provider_turns_by_thread: dict[str, list[ProviderTurnRecord]] = field(default_factory=dict)
     subagents_by_parent: dict[str, list[SubagentLinkRecord]] = field(default_factory=dict)
     provider_threads_by_thread: dict[str, list[ProviderThreadRecord]] = field(default_factory=dict)
+    runs_by_thread: dict[str, list[ProviderRunRecord]] = field(default_factory=dict)
 
     def get_provider_thread(self, thread_id: str) -> ProviderThreadRecord | None:
         """Get the active provider thread for an app thread, or latest available."""
@@ -73,13 +75,18 @@ class T3StateSnapshot:
         return None
 
 
-def _extract_thinking_level(options: list[dict[str, Any]] | None) -> str | None:
-    if not options or not isinstance(options, list):
+def _extract_thinking_level(options: object) -> str | None:
+    keys = ("thinking_level", "reasoningEffort", "effort")
+    if isinstance(options, dict):
+        candidates = (options.get(key) for key in keys)
+    elif isinstance(options, list):
+        candidates = (opt.get("value") for opt in options if isinstance(opt, dict) and opt.get("id") in keys)
+    else:
         return None
-    for opt in options:
-        if isinstance(opt, dict) and opt.get("id") in ("thinking_level", "reasoningEffort", "effort"):
-            val = opt.get("value")
-            return str(val) if val is not None else None
+    for value in candidates:
+        level = normalize_reasoning_level(value)
+        if level is not None:
+            return level
     return None
 
 
@@ -149,6 +156,35 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                     deleted_at=row["deleted_at"],
                 )
                 snapshot.threads[thread_id] = app_record
+
+        if "orchestration_v2_projection_runs" in tables:
+            cur.execute("""
+                SELECT run_id, thread_id, provider_thread_id, ordinal,
+                       requested_at, completed_at, payload_json
+                FROM orchestration_v2_projection_runs
+                ORDER BY ordinal ASC
+            """)
+            for row in cur.fetchall():
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except (ValueError, TypeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                model_selection = payload.get("modelSelection")
+                if not isinstance(model_selection, dict):
+                    model_selection = {}
+                run = ProviderRunRecord(
+                    run_id=row["run_id"],
+                    thread_id=row["thread_id"],
+                    provider_thread_id=row["provider_thread_id"],
+                    ordinal=row["ordinal"],
+                    requested_at=row["requested_at"] or payload.get("requestedAt") or payload.get("startedAt"),
+                    completed_at=row["completed_at"] or payload.get("completedAt"),
+                    model=model_selection.get("model"),
+                    thinking_level=_extract_thinking_level(model_selection.get("options")),
+                )
+                snapshot.runs_by_thread.setdefault(run.thread_id, []).append(run)
 
         # 2. orchestration_v2_projection_provider_threads
         if "orchestration_v2_projection_provider_threads" in tables:

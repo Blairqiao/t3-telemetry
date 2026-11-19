@@ -34,6 +34,8 @@ from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.quota_log import ingest_quota_files, record_observation
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
 from t3_telemetry.quota_screen import quota_frame
+from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
+from t3_telemetry.reasoning_report import build_reasoning_report, render_reasoning_report
 from t3_telemetry.store import TelemetryStore, session_rows
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state
 from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_thread_node, resolve_thread_node, list_root_nodes
@@ -181,6 +183,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quota", action="store_true",
                         help="Print each model's quota cost per token and the remaining headroom, then exit. "
                              "With --json, print JSON.")
+    parser.add_argument("--reasoning", action="store_true",
+                        help="Print per-model token and cost usage by reasoning level relative to a baseline "
+                             "(default: medium), then exit. With --json, print JSON.")
+    parser.add_argument("--days", type=int,
+                        help="Restrict --reasoning to the last N days (default: all recorded history).")
+    parser.add_argument("--unit", choices=("turn", "step", "both"), default="turn",
+                        help="Aggregation unit for --reasoning text output (default: turn; "
+                             "--json always includes both).")
+    parser.add_argument("--baseline", default=DEFAULT_BASELINE_LEVEL,
+                        help="Baseline reasoning level for --reasoning multipliers (default: medium).")
+    parser.add_argument("--provider", choices=("all", "claude", "codex", "antigravity"), default="all",
+                        help="Filter --reasoning to a single provider (default: all).")
     parser.add_argument("--quota-poll", action="store_true",
                         help="Record 5h and weekly quota readings every 60 seconds until Ctrl-C, without the TUI.")
     parser.add_argument("--offline", action="store_true", help="Make no network requests: no live 5h or weekly limits from agy, claude or codex. Env: T3_TELEMETRY_OFFLINE=1.")
@@ -1122,6 +1136,25 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
             else:
                 for renderable in render_quota_report(report, console.width):
+                    console.print(renderable)
+            return 0
+        finally:
+            store.close()
+
+    if args.reasoning:
+        if args.days is not None and args.days <= 0:
+            print("t3-top: --days must be a positive integer", file=sys.stderr)
+            return 2
+        store, _ = _synced_store(args, t3_dir)
+        try:
+            report = build_reasoning_report(
+                store, datetime.now(timezone.utc), days=args.days,
+                baseline=args.baseline, provider=args.provider,
+            )
+            if args.json:
+                print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
+            else:
+                for renderable in render_reasoning_report(report, console.width, unit=args.unit):
                     console.print(renderable)
             return 0
         finally:

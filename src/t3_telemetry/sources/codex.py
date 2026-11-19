@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
+from t3_telemetry.reasoning import normalize_reasoning_level
 from t3_telemetry.sources._jsonl import read_jsonl
 from t3_telemetry.store import (
     MAX_ITEM_CHARS, MAX_TEXT_CHARS, ItemRecord, ParseResult, SessionRecord,
@@ -11,9 +12,11 @@ from t3_telemetry.store import (
 
 
 def parse_codex_file(
-    path: Path, offset: int = 0, session_id: str | None = None, *, model: str | None = None
+    path: Path, offset: int = 0, session_id: str | None = None, *,
+    model: str | None = None, reasoning_level: str | None = None,
 ) -> ParseResult:
-    """Parse complete new records; pass the saved model when resuming at an offset."""
+    """Parse complete new records using the saved turn context when resuming."""
+    reasoning_level = normalize_reasoning_level(reasoning_level)
     path = Path(path)
     native_id = session_id or path.stem[-36:]
     session = SessionRecord(session_key=f"codex:{native_id}", provider="codex", native_id=native_id)
@@ -71,6 +74,14 @@ def parse_codex_file(
             if isinstance(payload.get("model"), str):
                 model = payload["model"]
                 session.model = model
+            level = normalize_reasoning_level(payload.get("effort"))
+            if level is None:
+                collaboration = payload.get("collaboration_mode")
+                settings = collaboration.get("settings") if isinstance(collaboration, dict) else None
+                if isinstance(settings, dict):
+                    level = normalize_reasoning_level(settings.get("reasoning_effort"))
+            if level is not None:
+                reasoning_level = session.reasoning_level = level
         elif kind == "event_msg":
             event_type = payload.get("type")
             turn_id = payload.get("turn_id")
@@ -174,6 +185,9 @@ def parse_codex_file(
                 cache_read_tokens=cached, cache_creation_tokens=cache_write,
                 output_tokens=usage.get("output_tokens") or 0,
                 thinking_tokens=usage.get("reasoning_output_tokens") or 0, turn_id=turn_id,
+                reasoning_level=reasoning_level,
             ))
             session.model = model
+            if reasoning_level is not None:
+                session.reasoning_level = reasoning_level
     return ParseResult(sessions=[session], steps=steps, offset=offset, turns=list(turns.values()), items=items)
