@@ -138,17 +138,56 @@ def model_pill(model: str | None, family: str | None = None) -> Text:
     return Text(f"{MODEL_DOT} {short_model(model)}", style=style)
 
 
-def magnitude_text(label: str) -> Text:
+def magnitude_text(label: str, *, is_total: bool = False, kind: str | None = None) -> Text:
     """Style a formatted token label by its unit, for table and list cells.
 
     Millions and billions carry bold digits with a colored unit letter
     (UNIT_MILLIONS_STYLE), thousands have plain digits with a dim unit
     letter, and counts under 1,000 are dim throughout. Anything else
-    ($ amounts, "syncing…", "—", "unpriced") is returned unstyled.
+    ($ amounts, "syncing…", "—", "unpriced") is returned unstyled,
+    unless is_total=True is passed.
+
+    When is_total=True, $ amounts receive bold bright_green and token
+    totals receive bold bright_white with bold bright_cyan units to
+    draw immediate visual focus.
+    When kind="cache_read", high-magnitude counts drop bold styling
+    and colored units to prevent reused context from overpowering spend.
     A trailing "~" (approximate) is kept unstyled.
     """
     core, mark = (label[:-1], "~") if label.endswith("~") else (label, "")
     text = Text()
+    if is_total:
+        if core.startswith("$"):
+            text.append(core, style="bold bright_green")
+        elif core in ("unpriced", "—", "syncing…"):
+            text.append(core, style="dim")
+        elif core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1], style="bold bright_white")
+            text.append(core[-1], style="bold bright_cyan")
+        elif core.endswith("k") and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1], style="bold")
+            text.append(core[-1], style="bold bright_cyan")
+        elif core.isdigit():
+            text.append(core, style="bold")
+        else:
+            text.append(core, style="bold")
+        text.append(mark)
+        return text
+
+    if kind == "cache_read":
+        if core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1])
+            text.append(core[-1], style="dim")
+        elif core.endswith("k") and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1], style="dim")
+            text.append(core[-1], style="dim")
+        elif core.isdigit():
+            text.append(core, style="dim")
+        else:
+            text.append(core, style="dim")
+        text.append(mark)
+        return text
+
     if core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
         text.append(core[:-1], style="bold")
         text.append(core[-1], style=UNIT_MILLIONS_STYLE)
@@ -442,7 +481,7 @@ def format_axis_tokens(value: float) -> str:
 
 KIND_LABELS = {"cache_read": "Cache hit", "cache_write": "Cache write", "input": "Uncached", "output": "Output"}
 KIND_STYLES = {"cache_read": CHART_BLUE, "cache_write": CHART_ORANGE, "output": CHART_AQUA, "input": CHART_YELLOW}
-KIND_GLYPHS = {"cache_read": "█", "cache_write": "▓", "output": "▒", "input": "░"}
+KIND_GLYPHS = {"cache_read": "░", "cache_write": "▒", "input": "▓", "output": "█"}
 KIND_MEANINGS = {
     "cache_read": "context re-read from cache",
     "cache_write": "new context written to cache",
@@ -583,16 +622,21 @@ def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: boo
         for kind in KINDS:
             v = values.get(kind, 0.0)
             cell = Text(KIND_GLYPHS[kind], style=KIND_STYLES[kind])
-            cell.append(f" {KIND_LABELS[kind]}", style="bold")
+            k_lbl_style = "dim" if kind == "cache_read" else "bold"
+            cell.append(f" {KIND_LABELS[kind]}", style=k_lbl_style)
             cell.truncate(cw, overflow="ellipsis")
             head.append(" " * (cw - cell.cell_len))
             head.append_text(cell)
             label = format_usd(v) if measure == "usd" else format_tokens(v)
             amounts.append(" " * (cw - len(label)))
-            amounts.append_text(magnitude_text(label))
+            amounts.append_text(magnitude_text(label, kind=kind))
             shares.append(share_label(v, total).rjust(cw))
-        head.append("Total".rjust(cw), style="bold")
-        amounts.append((format_usd(total) if measure == "usd" else format_tokens(total)).rjust(cw), style="bold")
+        head.append("Total".rjust(cw), style="bold bright_white")
+        tot_label = format_usd(total) if measure == "usd" else format_tokens(total)
+        tot_text = magnitude_text(tot_label, is_total=True)
+        amounts.append(" " * (cw - len(tot_label)))
+        amounts.append_text(tot_text)
+        shares.append("100%".rjust(cw), style="dim")
         lines = [head, amounts, shares]
         for line in lines:
             line.no_wrap = True
@@ -601,6 +645,12 @@ def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: boo
 
     # Compact
     items: list[Text] = []
+    tot_label = format_usd(total) if measure == "usd" else format_tokens(total)
+    tot_item = Text()
+    tot_item.append("Total ", style="bold bright_white")
+    tot_item.append_text(magnitude_text(tot_label, is_total=True))
+    items.append(tot_item)
+
     for kind in KINDS:
         v = values.get(kind, 0.0)
         if v == 0:
@@ -610,7 +660,11 @@ def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: boo
         label = KIND_LABELS[kind]
         item = Text()
         item.append(KIND_GLYPHS[kind], style=KIND_STYLES[kind])
-        item.append(f" {label} {pct} {amount}")
+        if kind == "cache_read":
+            item.append(f" {label} {pct} {amount}", style="dim")
+        else:
+            item.append(f" {label} {pct} ")
+            item.append_text(magnitude_text(amount, kind=kind))
         items.append(item)
 
     if not items:
@@ -649,8 +703,15 @@ def kpi_lines(items: list[Kpi], width: int) -> list[Text]:
     for i in range(0, len(items), per_row):
         line = Text()
         for item in items[i:i + per_row]:
+            name = (item.name or "").lower()
             cell = Text((item.name or "").ljust(name_w), style="dim")
-            cell.append(item.value.ljust(value_w), style="bold")
+            if name in ("cost", "total", "total tokens"):
+                val_style = "bold bright_green" if item.value.startswith("$") else "bold bright_cyan"
+            elif name == "cache hit":
+                val_style = "dim" if detailed else ""
+            else:
+                val_style = "bold"
+            cell.append(item.value.ljust(value_w), style=val_style)
             if detailed:
                 cell.append(item.label, style="dim")
             cell.truncate(cw - 1, overflow="ellipsis")
@@ -1317,7 +1378,7 @@ def build_activity_table(
 
     for entry in entries:
         duration = "—" if entry.is_launch else format_duration(entry.duration_seconds)
-        tokens_str = magnitude_text(activity_tokens_cell(entry, measure, model, syncing))
+        tokens_str = magnitude_text(activity_tokens_cell(entry, measure, model, syncing), is_total=True)
 
         is_sel = entry.entry_id == selected_id
         highlighted = is_sel and focused
@@ -1349,7 +1410,7 @@ def build_activity_table(
                 values = _kind_values_of(step_tokens, step_cost, measure)
                 fmt = format_usd if measure == "usd" else format_tokens
                 mix_cell = kind_bar_line(values, 8)
-                cache_hit_cell = magnitude_text(fmt(values["cache_read"]))
+                cache_hit_cell = magnitude_text(fmt(values["cache_read"]), kind="cache_read")
                 new_in_cell = magnitude_text(fmt(values["input"] + values["cache_write"]))
                 out_cell = magnitude_text(fmt(values["output"]))
 
@@ -1972,12 +2033,12 @@ def kind_rows(tokens: TokenBreakdown | None, cost: CostBreakdown | None, measure
 
         if measure == "usd":
             k_cost = getattr(cost_obj, k, 0.0) if cost_obj else 0.0
-            val_text = Text(format_usd(k_cost))
+            val_text = Text(format_usd(k_cost), style="dim" if k == "cache_read" else "")
         else:
-            val_text = magnitude_text(format_tokens(k_tok))
+            val_text = magnitude_text(format_tokens(k_tok), kind=k)
 
         row = Text()
-        row.append(KIND_LABELS[k].ljust(12))
+        row.append(KIND_LABELS[k].ljust(12), style="dim" if k == "cache_read" else "")
         row.append(KIND_GLYPHS[k] * filled, style=KIND_STYLES[k])
         row.append("░" * (bw - filled), style="dim")
         pad = max(1, iw - 12 - bw - val_text.cell_len)
@@ -2000,8 +2061,8 @@ def kind_rows(tokens: TokenBreakdown | None, cost: CostBreakdown | None, measure
 
     # Total remains a token count in both measures.
     tot_row = Text()
-    tot_row.append("Total", style="bold")
-    tot_val = magnitude_text(format_tokens(tokens_total))
+    tot_row.append("Total", style="bold bright_white")
+    tot_val = magnitude_text(format_tokens(tokens_total), is_total=True)
     pad = max(1, iw - 5 - tot_val.cell_len)
     tot_row.append(" " * pad)
     tot_row.append_text(tot_val)
@@ -2020,14 +2081,14 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     date = Text(f"{now.strftime('%a')} {now.day} {now.strftime('%b')}", style="dim")
     crumb = Text(" › ".join(crumbs))
     status = Text((node.status or "").upper(), style=get_status_style(node.status) or "bold")
-    total = Text("Total ")
+    total = Text("Total ", style="bold")
     if measure == "usd":
         cost = node_cost(node)
         # Spend with no list price reads 'unpriced', not $0 (same rule as screen_common._agent_total).
         total_label = "unpriced" if cost.total <= 0 and cost.unpriced_tokens else format_measure(cost.total, measure)
     else:
         total_label = format_measure(node.rollup_metrics.total_tokens, measure)
-    total.append_text(magnitude_text(total_label))
+    total.append_text(magnitude_text(total_label, is_total=True))
     pill = model_pill(node.model, family_label(provider_key(node.driver)))
     prefix = Text("t3-top", style="bold cyan")
     optional = [status, total, pill]
@@ -2946,7 +3007,7 @@ def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, w
     # 1. Cache hit
     rows.append((
         "cache_read", "Cache hit", f"{step.cache_read_tokens:,}",
-        share(step.cache_read_tokens), format_usd(cost.cache_read), "", ""
+        share(step.cache_read_tokens), format_usd(cost.cache_read), "", "dim"
     ))
 
     # 2. Cache write (only if > 0)
@@ -2991,11 +3052,15 @@ def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, w
     def row_line(glyph_kind: str, label: str, tokens: str, pct: str, usd: str, note: str = "", style: str = "") -> Text:
         line = Text("  ")
         line.append(KIND_GLYPHS[glyph_kind] if glyph_kind else " ", style=KIND_STYLES.get(glyph_kind, ""))
-        line.append(" " + label.ljust(label_w), style=style)
-        line.append(tokens.rjust(tok_w), style=style)
+        is_tot = label == "Total"
+        lbl_style = "bold bright_white" if is_tot else style
+        tok_style = "bold bright_cyan" if is_tot else style
+        usd_style = "bold bright_green" if is_tot else style
+        line.append(" " + label.ljust(label_w), style=lbl_style)
+        line.append(tokens.rjust(tok_w), style=tok_style)
         line.append("  " + pct.rjust(share_w), style="dim" if style != "dim" else style)
         if priced:
-            line.append("  " + usd.rjust(usd_w), style=style)
+            line.append("  " + usd.rjust(usd_w), style=usd_style)
         if note:
             line.append("   " + note, style="dim")
         line.no_wrap = True
@@ -3004,7 +3069,7 @@ def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, w
     out = [row_line("", "Kind", "Tokens", "Share", "Est. $", "", style="dim")]
     for kind, label, tokens, pct, usd, note, style in rows:
         if label == "Total":
-            out.append(Text("  " + "─" * max(1, min(width - 2, fixed - 2)), style="dim"))
+            out.append(Text("  " + "━" * max(1, min(width - 2, fixed - 2)), style="bold cyan"))
         out.append(row_line(kind, label, tokens, pct, usd, note, style))
     return out
 
@@ -3095,7 +3160,9 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
         lines: list[Text] = []
         for i, (label, th, amt, tm) in enumerate([header, *rows]):
             line = Text()
-            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold")
+            is_sub = (i == 2)
+            lbl_style = "dim" if i == 0 else ("bold bright_white" if is_sub else "bold")
+            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style=lbl_style)
             line.append("  ")
             if i == 0:
                 line.append(th.rjust(th_w), style="dim")
@@ -3109,7 +3176,7 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
                 line.append(amt.rjust(amt_w), style="dim")
             else:
                 line.append(" " * (amt_w - len(amt)))
-                line.append_text(magnitude_text(amt))
+                line.append_text(magnitude_text(amt, is_total=is_sub))
             line.append("  ")
             line.append(tm.rjust(time_w), style="dim")
             line.no_wrap = True
@@ -3135,13 +3202,15 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
         lines: list[Text] = []
         for i, (label, amt, tm) in enumerate([header, *rows]):
             line = Text()
-            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style="dim" if i == 0 else "bold")
+            is_sub = (i == 2)
+            lbl_style = "dim" if i == 0 else ("bold bright_white" if is_sub else "bold")
+            line.append(label[:label_w - 1] + "…" if len(label) > label_w else label.ljust(label_w), style=lbl_style)
             line.append("  ")
             if i == 0:
                 line.append(amt.rjust(amt_w), style="dim")
             else:
                 line.append(" " * (amt_w - len(amt)))
-                line.append_text(magnitude_text(amt))
+                line.append_text(magnitude_text(amt, is_total=is_sub))
             line.append("  ")
             line.append(tm.rjust(time_w), style="dim")
             line.no_wrap = True

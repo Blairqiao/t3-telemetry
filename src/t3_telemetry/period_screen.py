@@ -114,7 +114,7 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
             line.append_text(providers)
         line.append(" " * max(0, content_width - token_w - line.cell_len))
         line.append(" " * (token_w - len(tokens)))
-        line.append_text(magnitude_text(tokens))
+        line.append_text(magnitude_text(tokens, is_total=True))
         if is_selected:
             line.stylize(SELECTED_ROW_STYLE)
         thread_lines.append(line)
@@ -161,8 +161,8 @@ def period_frame(
         start, end = p.window.start, p.window.end - timedelta(days=1)
         date = lambda d: f"{d:%a} {d.day} {d:%b}"
         label = date(start) if nav.period == "today" else f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}"
-        total = Text("Total ", style="dim")
-        total.append_text(magnitude_text(format_measure(p.total_value(nav.measure), nav.measure)))
+        total = Text("Total ", style="bold")
+        total.append_text(magnitude_text(format_measure(p.total_value(nav.measure), nav.measure), is_total=True))
         parts.extend([Text(label), total])
     while True:
         header = Text(no_wrap=True)
