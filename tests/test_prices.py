@@ -2,7 +2,7 @@ from datetime import datetime
 
 import pytest
 
-from t3_telemetry.prices import CostBreakdown, model_key, rate_for, step_cost
+from t3_telemetry.prices import CostBreakdown, Rate, model_key, rate_for, step_cost
 
 
 @pytest.mark.parametrize(("model", "expected"), [
@@ -32,6 +32,8 @@ from t3_telemetry.prices import CostBreakdown, model_key, rate_for, step_cost
     ("gemini-hydrogen", "gemini-4-hydrogen"),
     ("gemini-4-carbon-high", "gemini-4-carbon"),
     ("gemini-4-hydrogen-medium", "gemini-4-hydrogen"),
+    ("neon", "gemini-4-neon"), ("gemini-neon", "gemini-4-neon"),
+    ("gemini-4-neon-high", "gemini-4-neon"), ("Gemini 4 Neon", "gemini-4-neon"),
     ("gemini-3.5-flash-lite", "gemini-3.5-flash-lite"),
     ("gemini-3.6-flash", "gemini-3.6-flash"),
     ("gemini-3.1-pro-preview", "gemini-3.1-pro-preview"),
@@ -70,6 +72,7 @@ def test_effective_date():
     assert rate_for("gemini-4-carbon", datetime(2026, 11, 30, 12)).input == 2
     assert rate_for("gemini-4-carbon", datetime(2026, 12, 1, 12)).input == 4
     assert rate_for("gemini-4-hydrogen", None).input == 1.5
+    assert rate_for("gemini-4-neon", None) == Rate(3, 15, 0.15, 3.75)
     assert rate_for("gemini-3.5-flash-lite", None).output == 2.5
 
 
