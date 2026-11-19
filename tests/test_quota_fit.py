@@ -176,3 +176,30 @@ def test_headroom_ignores_oscillating_dips_in_active_window():
     assert row.used == pytest.approx(0.228)
     assert row.burn_per_hour == pytest.approx(0.0)
     assert row.blocks_at is None
+
+
+def test_tiny_exposure_or_zero_lower_bound_stays_low_confidence():
+    intervals = []
+    for i in range(4):
+        start = NOW + timedelta(minutes=30 * i)
+        end = start + timedelta(minutes=15)
+        cost = step_cost(HYDROGEN, NOW, 50_000, 1_000_000, 0, 20_000).total
+        intervals.append(Interval("agy", "gemini", "weekly", start, end, cost * 0.01,
+                                  {(HYDROGEN, "input"): 50_000, (HYDROGEN, "cache_read"): 1_000_000,
+                                   (HYDROGEN, "output"): 20_000},
+                                  {HYDROGEN: cost}, frozenset(), True))
+    for i in range(3):
+        start = NOW + timedelta(minutes=30 * (4 + i))
+        end = start + timedelta(minutes=15)
+        cost = step_cost(FLASH, NOW, 10_000, 0, 0, 1).total
+        delta = 0.004 if i == 0 else 0.0
+        intervals.append(Interval("agy", "gemini", "weekly", start, end, delta,
+                                  {(FLASH, "input"): 10_000, (FLASH, "output"): 1},
+                                  {FLASH: cost}, frozenset(), True))
+    fit = fit_pool(intervals, instance_id="agy", pool="gemini", win="weekly", lag_seconds=15, now=NOW)
+    assert fit is not None
+    by_model = {m.model: m for m in fit.models}
+    assert by_model[HYDROGEN].confidence == "medium"
+    assert by_model[FLASH].solo_rows == 3
+    assert by_model[FLASH].confidence == "low"
+

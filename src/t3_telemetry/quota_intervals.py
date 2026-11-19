@@ -178,14 +178,25 @@ def build_intervals(
         precise = all(row.source == "agy_poll" for row in group)
         times = timestamps.get((account, pool), ())
         records = usage.get((account, pool), ())
-        start, *rest = unique_observations(group)
-        for end in rest:
+        observations = unique_observations(group)
+        start = observations[0]
+        for idx in range(1, len(observations)):
+            end = observations[idx]
             if abs(end.resets_at - start.resets_at) > RESET_TOLERANCE:
                 start = end
                 continue
             delta = end.used - start.used
             if delta < -1e-9:
                 continue
+            if precise and delta > 1e-9 and idx + 1 < len(observations):
+                nxt = observations[idx + 1]
+                nxt2 = observations[idx + 2] if idx + 2 < len(observations) else None
+                if (abs(nxt.resets_at - end.resets_at) <= RESET_TOLERANCE
+                        and nxt.used < end.used - 1e-9
+                        and (nxt2 is None
+                             or abs(nxt2.resets_at - end.resets_at) > RESET_TOLERANCE
+                             or nxt2.used <= end.used + 1e-9)):
+                    continue
             if not precise and delta < min_delta and not isclose(delta, min_delta):
                 continue
             first = bisect_right(times, start.observed_at - lag)
