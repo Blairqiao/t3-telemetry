@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from rich import box
 from rich.console import Console, Group
@@ -348,7 +348,7 @@ def run_live_loop(
     usage = None
     quota = None
     reasoning = None
-    period_effort = None
+    quota_effort = None
     last_period = None
     cached_snapshot = None
     cached_roots: list[AppThreadRecord] = []
@@ -394,14 +394,15 @@ def run_live_loop(
             return reasoning_cache.get(scope=nav.reasoning_scope, baseline=nav.reasoning_baseline, force=force)
         return None
 
-    def period_effort_scope(nav):
-        window = nav.current_period_window
-        if nav.period is None or nav.stack or nav.reasoning_view or window is None:
+    def quota_effort_scope(nav):
+        if not nav.quota_view or nav.stack or nav.reasoning_view:
             return None
-        return ReasoningScope(window.start, window.end, nav.home_provider, None)
+        now = datetime.now().astimezone()
+        start = now - timedelta(days=14)
+        return ReasoningScope(start, now, nav.home_provider, None)
 
-    def refresh_period_effort(nav):
-        scope = period_effort_scope(nav)
+    def refresh_quota_effort(nav):
+        scope = quota_effort_scope(nav)
         return effort_cache.get(scope=scope, baseline=nav.reasoning_baseline) if scope else None
 
     def compute_signature(roots, node, nav, size):
@@ -453,7 +454,7 @@ def run_live_loop(
             quota_cache.refreshing,
             reasoning.generated_at if reasoning else None,
             reasoning_cache.refreshing,
-            period_effort.generated_at if period_effort else None,
+            quota_effort.generated_at if quota_effort else None,
             nav_sig,
             node_sig,
             size,
@@ -493,7 +494,7 @@ def run_live_loop(
                             quota = quota_cache.get(t3_dir, force=force_q)
                         reasoning = refresh_reasoning(browser.navigation)
                         sync_period_selection(browser.navigation)
-                        period_effort = refresh_period_effort(browser.navigation)
+                        quota_effort = refresh_quota_effort(browser.navigation)
                         cached_snapshot = snapshot
                         if (last_limits_read is None or now - last_limits_read >= LIMITS_REFRESH_SECONDS
                                 or (poller is not None and poller.version != limits_version)):
@@ -595,7 +596,7 @@ def run_live_loop(
                                 usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                                 quota=quota, quota_refreshing=quota_cache.refreshing,
                                 reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
-                                period_effort=period_effort,
+                                quota_effort=quota_effort,
                             )
                             cached_frame = frame
                             live.update(frame, refresh=True)
@@ -638,7 +639,7 @@ def run_live_loop(
                         force_q = nav.quota_refresh_requested
                         nav.quota_refresh_requested = False
                         quota = quota_cache.get(t3_dir, force=force_q)
-                    period_effort = refresh_period_effort(nav)
+                    quota_effort = refresh_quota_effort(nav)
                     active_id = browser.navigation.detail_id or browser.navigation.selected_id
                     built = (build_node(active_id, cached_snapshot)
                              if active_id and active_id not in tree_node_cache and cached_snapshot else None)
@@ -693,7 +694,7 @@ def run_live_loop(
                         usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
-                        period_effort=period_effort,
+                        quota_effort=quota_effort,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -716,7 +717,7 @@ def run_live_loop(
                         usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
-                        period_effort=period_effort,
+                        quota_effort=quota_effort,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -778,7 +779,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         keys = "W/S scroll  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
         models = "M confident" if nav.quota_expanded else "M all"
-        keys = f"W/S scroll  Esc home  A/D win:{nav.quota_win}  1-4 provider  {models}  R refresh  q quit"
+        keys = f"W/S scroll  Esc home  A/D win:{nav.quota_win}  1-4 provider  {money}  {models}  R refresh  q quit"
     elif nav.reasoning_view:
         details = "M compact" if nav.reasoning_expanded else "M stats"
         keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
@@ -786,7 +787,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         models = "" if nav.period_focus == "models" else ("M fewer models  " if nav.models_expanded else "M models  ")
         cycle = "Tab period" if width < 72 else "Tab day/week/month"
         switch = "F threads" if nav.period_focus == "models" else "F models"
-        action = "E/Enter effort" if nav.period_focus == "models" else "E/Enter open"
+        action = "E/Enter open"
         keys = f"{switch}  {action}  W/S move  Esc home  {cycle}  A/D dates  1-4 provider  T now  {money}  {models}G split  q quit"
     else:
         if nav.home_focus == "usage":
@@ -1105,7 +1106,9 @@ def _browser_frame(
     limits: list[LimitRow] | None = None,
     quota: QuotaReport | None = None, quota_refreshing: bool = False,
     reasoning: ReasoningReport | None = None, reasoning_refreshing: bool = False,
+    quota_effort: ReasoningReport | None = None,
     period_effort: ReasoningReport | None = None,
+    **extra: Any,
 ) -> Layout:
     """Construct Rich Layout bounded strictly to (height, width).
 
@@ -1114,22 +1117,23 @@ def _browser_frame(
     inner_height = max(1, height - 4)
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
+    effort = quota_effort if quota_effort is not None else (period_effort if period_effort is not None else extra.get("effort"))
 
     if nav.detail_id and node:
         header, body_panel = session_frame(
             node, nav, height, width, max_steps, limits=limits, now=today
         )
-    elif nav.quota_view:
-        header, body_panel = quota_frame(
-            quota, nav, height, width, now=today, refreshing=quota_refreshing, limits=limits,
-        )
     elif nav.reasoning_view:
         header, body_panel = reasoning_frame(
             reasoning, nav, height, width, now=today, refreshing=reasoning_refreshing
         )
+    elif nav.quota_view:
+        header, body_panel = quota_frame(
+            quota, nav, height, width, now=today, refreshing=quota_refreshing, limits=limits, effort=effort,
+        )
     elif nav.period:
         header, body_panel = period_frame(
-            usage, nav, height, width, limits=limits, now=today, effort=period_effort,
+            usage, nav, height, width, limits=limits, now=today, effort=effort,
         )
     else:
         body_panel = Panel(

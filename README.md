@@ -245,7 +245,7 @@ t3-top --max-steps 15
 The bottom footer dynamically reflects the available keys for the current screen and focus:
 
 - **1-4**: Switch provider filter tab on Home, Period, and Quota screens (`1-4 provider`: All, Claude, Codex, Antigravity). In a session, **1-3** (or **1-2** without subagents) directly switches session tabs (`1-3 tab` / `1-2 tab`: Overview, Activity, and Subagents when present).
-- **5**: Open or close the Quota page from Home (`5 quota`). Inside Quota, use **1-4** to filter by provider, **A/D** or **Tab** to switch windows (`all`, `5h`, `weekly`), **W/S** to scroll, **M** to show low-confidence models and unfitted pools, **R** to refresh, and **Esc** or **5** to return home.
+- **5**: Open or close the Quota page from Home (`5 quota`). Inside Quota, each provider panel features an **Effort ×** column comparing top reasoning multipliers. Use **1-4** to filter by provider, **A/D** or **Tab** to switch windows (`all`, `5h`, `weekly`), **W/S** to scroll, **M** to toggle expanded mode (showing low-confidence models, unfitted pools, and inline thinking level breakdowns), **E** to open the full reasoning detail view, **U** to cycle effort unit (`turn`/`step`), **B** to cycle effort baseline, **$** to toggle measure, **R** to refresh, and **Esc** or **5** to return home.
 - **Tab**: Switch between Usage and Chats on Home (`Tab chats` when Usage focused, `Tab usage` when Chats focused), cycle tabs in a session (`Tab activity` / `Tab subagents` / `Tab overview`), or switch between page and actions in activity details (`Tab actions` / `Tab page`). Shift-Tab cycles session tabs in reverse.
 - **A / D** (or **← / →**, **h**): When Usage is focused on Home, move selection across calendar periods (`A/D period`).
 - **W / S** (or **Up / Down**, **k / j**): Move selection in lists (`W/S move`), scroll details (`W/S scroll`), or select an action item (`W/S select`).
@@ -253,7 +253,7 @@ The bottom footer dynamically reflects the available keys for the current screen
 - **$** or **c**: Toggle usage numbers between token counts and estimated USD cost (`$ tokens` / `$ cost`).
 - **I**: Toggle the Inspector side pane in the chats box on Home (`I inspector`) or the preview side pane on session list tabs (`I preview` on Activity and Subagents), available when terminal inner width is at least 110 columns.
 - **V**: Open the focused chat's grouped model history at any width. Scroll with **W/S** and return with **Esc**.
-- **F**: Switch between Top threads and Providers & models on a period screen. Press **E/Enter** on a model for its effort comparison. **Tab/Shift-Tab** cycle day/week/month and **A/D** move through calendar dates within the period screen.
+- **F**: Switch focus between Top threads and Providers & models on a period screen for scrolling. **Tab/Shift-Tab** cycle day/week/month and **A/D** move through calendar dates within the period screen.
 - **P**: Toggle prompt expansion in activity details (`P prompt`).
 - **M**: Expand or collapse per-model rows in the Providers & models tables on the session Overview and period screens (`M models` / `M fewer models`). Collapsed, a provider with several models is one row of totals (`▸ Claude · 2 models`); expanded, the provider row is a label (`▾`) and each model gets its own row, as space allows.
 - **G**: Switch period chart between provider and scope splits (`G split`).

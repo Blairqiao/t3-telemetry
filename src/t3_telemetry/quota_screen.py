@@ -15,6 +15,7 @@ from rich.text import Text
 from t3_telemetry.limits import LimitRow
 from t3_telemetry.quota_fit import Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaReport, format_quota_cost, format_quota_tokens
+from t3_telemetry.reasoning_report import ReasoningReport
 from t3_telemetry.screen_common import _fit, provider_tabs_title
 from t3_telemetry.tui import NavigationState
 from t3_telemetry.ui import (
@@ -170,6 +171,78 @@ def _left_tokens_str(entry: QuotaPoolEntry, model: ModelFit, now: datetime) -> s
     return "—" if tokens is None else format_tokens(tokens)
 
 
+def _model_effort_cell(
+    effort: ReasoningReport | None,
+    provider: str,
+    model_name: str,
+    *,
+    measure: str = "tokens",
+    unit: str = "turn",
+) -> Text:
+    if effort is None:
+        return Text("—", style="dim")
+    comparisons = effort.per_turn if unit == "turn" else effort.per_step
+    entry = next(
+        (
+            c for c in comparisons
+            if _provider_family(c.provider) == _provider_family(provider)
+            and (c.model == model_name or c.model.lower() == model_name.lower() or short_model(c.model) == short_model(model_name))
+        ),
+        None,
+    )
+    if entry is None:
+        return Text("—", style="dim")
+    ratios = [
+        ratio for level in entry.levels
+        if level.level != entry.baseline_level
+        and (ratio := level.cost_ratio if measure == "usd" else level.total_ratio) is not None
+    ]
+    if ratios:
+        top = max(ratios)
+        style = "green" if top < 0.95 else "red" if top >= 1.5 else "yellow" if top > 1.05 else "dim"
+        return Text(f"{top:.2f}×", style=style)
+    elif entry.levels:
+        return Text(entry.levels[0].level if len(entry.levels) == 1 else "no base", style="dim")
+    return Text("—", style="dim")
+
+
+def _model_effort_levels_text(
+    effort: ReasoningReport | None,
+    provider: str,
+    model_name: str,
+    *,
+    measure: str = "tokens",
+    unit: str = "turn",
+) -> Text | None:
+    if effort is None:
+        return None
+    comparisons = effort.per_turn if unit == "turn" else effort.per_step
+    entry = next(
+        (
+            c for c in comparisons
+            if _provider_family(c.provider) == _provider_family(provider)
+            and (c.model == model_name or c.model.lower() == model_name.lower() or short_model(c.model) == short_model(model_name))
+        ),
+        None,
+    )
+    if entry is None or not entry.levels or len(entry.levels) <= 1:
+        return None
+    parts = Text("    effort: ", style="dim")
+    for i, level in enumerate(entry.levels):
+        if i:
+            parts.append(" · ", style="dim")
+        is_base = level.level == entry.baseline_level
+        ratio = level.cost_ratio if measure == "usd" else level.total_ratio
+        if is_base:
+            parts.append(f"{level.level} (base)", style="dim cyan")
+        elif ratio is not None:
+            style = "green" if ratio < 0.95 else "red" if ratio >= 1.5 else "yellow" if ratio > 1.05 else ""
+            parts.append(f"{level.level} {ratio:.2f}×", style=style)
+        else:
+            parts.append(level.level, style="dim")
+    return parts
+
+
 def _window_section_lines(
     entries: list[QuotaPoolEntry],
     width: int,
@@ -177,6 +250,9 @@ def _window_section_lines(
     *,
     expanded: bool,
     account_labels: Mapping[str, str] | None = None,
+    effort: ReasoningReport | None = None,
+    measure: str = "tokens",
+    unit: str = "turn",
 ) -> tuple[list[Text], int, int]:
     """Build lines for one quota window (5h or weekly).
 
@@ -253,9 +329,18 @@ def _window_section_lines(
                 stats.append_text(_cost_text(format_quota_cost(entry.fit, model, 1.0), dimmed=low))
                 stats.append(" · left ", style="dim")
                 stats.append_text(_tokens_text(_left_tokens_str(entry, model, now), dimmed=low))
+                eff_cell = _model_effort_cell(effort, fam, model.model, measure=measure, unit=unit)
+                if eff_cell.plain != "—":
+                    stats.append(" · eff ", style="dim")
+                    stats.append_text(eff_cell)
                 lines.append(_fit(stats, width))
+                if expanded:
+                    levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
+                    if levels_line:
+                        lines.append(_fit(levels_line, width))
         return lines, hidden_models, hidden_pools
 
+    show_effort = width >= 66
     table = Table(
         box=None,
         expand=True,
@@ -269,7 +354,12 @@ def _window_section_lines(
     table.add_column("Est. cost" if width >= 76 else "Cost", justify="right", no_wrap=True)
     table.add_column("Tokens left" if width >= 76 else "Left", justify="right", no_wrap=True)
     table.add_column("Rel / tok" if width >= 76 else "Rel", justify="right", no_wrap=True)
+    if show_effort:
+        table.add_column("Effort ×" if width >= 80 else "Effort", justify="right", no_wrap=True)
 
+    pad_cols = ("", "", "", "", "") if show_effort else ("", "", "", "")
+    post_row_lines: dict[int, Text] = {}
+    row_index = 0
     for entry, models, status_note in rows_to_render:
         fam = _provider_family(entry.instance_id)
         label = _pool_base_label(
@@ -280,7 +370,8 @@ def _window_section_lines(
         pool_cell.append(label, style="bold")
         if status_note:
             pool_cell.append(f"  ({status_note})", style="dim")
-        table.add_row(pool_cell, "", "", "", "")
+        table.add_row(pool_cell, *pad_cols)
+        row_index += 1
 
         fit = entry.fit
         for model in models:
@@ -292,15 +383,36 @@ def _window_section_lines(
             tok100 = format_quota_tokens(fit, model, 1.0) if fit is not None else "—"
             cost100 = format_quota_cost(fit, model, 1.0) if fit is not None else "—"
             left_tok = _left_tokens_str(entry, model, now)
-            table.add_row(
+            row_cells = [
                 m_name,
                 _tokens_text(tok100, dimmed=low),
                 _cost_text(cost100, dimmed=low),
                 _tokens_text(left_tok, dimmed=low),
                 _relative_text(model.relative, dimmed=low),
-            )
+            ]
+            if show_effort:
+                row_cells.append(_model_effort_cell(effort, fam, model.model, measure=measure, unit=unit))
+            table.add_row(*row_cells)
+            if expanded:
+                levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
+                if levels_line:
+                    post_row_lines[row_index] = _fit(levels_line, width)
+            row_index += 1
 
-    return renderable_lines(table, width), hidden_models, hidden_pools
+    rendered = renderable_lines(table, width)
+    if not post_row_lines:
+        return rendered, hidden_models, hidden_pools
+
+    out_lines: list[Text] = []
+    if rendered:
+        out_lines.append(rendered[0])
+    for i in range(row_index):
+        if 1 + i < len(rendered):
+            out_lines.append(rendered[1 + i])
+        if i in post_row_lines:
+            out_lines.append(post_row_lines[i])
+
+    return out_lines, hidden_models, hidden_pools
 
 
 def _quota_body(
@@ -312,6 +424,7 @@ def _quota_body(
     *,
     refreshing: bool = False,
     limits: list[LimitRow] | None = None,
+    effort: ReasoningReport | None = None,
 ) -> list[Text]:
     def finish(lines: list[Text]) -> list[Text]:
         nav.quota_max_scroll = max(0, len(lines) - inner_height)
@@ -354,6 +467,9 @@ def _quota_body(
                 now,
                 expanded=nav.quota_expanded,
                 account_labels=account_labels,
+                effort=effort,
+                measure=nav.measure,
+                unit=nav.reasoning_unit,
             )
             total_hidden_models += h_models
             total_hidden_pools += h_pools
@@ -387,7 +503,7 @@ def _quota_body(
         if hidden_parts:
             suffix = "(M to show)" if inner_width < 68 else "(M to show all)"
             body.append(Text(f"  {' · '.join(hidden_parts)} hidden  {suffix}", style="dim"))
-        body.append(Text("  100% quota and left estimates use each window's observed token mix.  t3-top --quota for full fit stats.", style="dim"))
+        body.append(Text("  100% quota and left estimates use each window's observed token mix.  Effort × compares thinking levels.", style="dim"))
 
     return finish(body)
 
@@ -401,6 +517,7 @@ def quota_frame(
     now: datetime | None = None,
     refreshing: bool = False,
     limits: list[LimitRow] | None = None,
+    effort: ReasoningReport | None = None,
 ) -> tuple[Text, Panel]:
     """Render the dedicated Quota overview screen."""
     inner_height = max(1, height - 4)
@@ -415,7 +532,7 @@ def quota_frame(
         panel_title.append(" ")
 
     body_panel = Panel(
-        Group(*_quota_body(report, nav, inner_height, inner_width, today, refreshing=refreshing, limits=limits)),
+        Group(*_quota_body(report, nav, inner_height, inner_width, today, refreshing=refreshing, limits=limits, effort=effort)),
         title=panel_title,
         title_align="left",
         box=box.ROUNDED,

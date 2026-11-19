@@ -2733,6 +2733,29 @@ def test_browser_frame_home_header_and_provider_tabs():
     assert "1 ● Overview │ 2 Activity" in s_lines[1]
 
 
+def test_browser_frame_accepts_extra_kwargs_and_effort_aliases():
+    """Ensure _browser_frame never crashes if unexpected kwargs or legacy effort aliases are passed."""
+    from t3_telemetry.cli import _browser_frame
+    from t3_telemetry.tui import NavigationState
+
+    nav = NavigationState()
+    # Should accept quota_effort, period_effort, effort, and arbitrary extra kwargs safely
+    layout = _browser_frame(
+        [],
+        None,
+        nav,
+        height=24,
+        width=80,
+        quota_effort=None,
+        period_effort=None,
+        effort=None,
+        summary=None,
+        running_ids=set(),
+        extra_param=123,
+    )
+    assert layout is not None
+
+
 
 @pytest.mark.parametrize("height,width", [(40, 100), (40, 160), (24, 70), (14, 60)])
 def test_home_size_budget(height, width):
