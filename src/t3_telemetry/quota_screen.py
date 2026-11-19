@@ -1,26 +1,38 @@
-"""Compact account quota summary for the period breakdown page."""
+"""Dedicated Quota overview page: 5-hour and weekly quota capacity, cost, tokens left, and relative model usage."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Mapping
 
+from rich import box
+from rich.console import Group
+from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from t3_telemetry.quota_fit import Headroom, PoolFit
-from t3_telemetry.quota_report import QuotaReport
+from t3_telemetry.limits import LimitRow
+from t3_telemetry.quota_fit import Headroom, ModelFit, PoolFit
+from t3_telemetry.quota_report import QuotaReport, format_quota_cost, format_quota_tokens
+from t3_telemetry.screen_common import _fit, provider_tabs_title
+from t3_telemetry.tui import NavigationState
 from t3_telemetry.ui import (
     PROVIDER_STYLES,
+    _PERIOD_COST_STYLE,
     _limit_color,
-    format_countdown,
+    boxed,
     format_tokens,
     limit_bar,
+    magnitude_text,
     renderable_lines,
     short_model,
 )
 
 PoolKey = tuple[str, str, str]
+
+_WIN_TITLES = {"5h": "5-hour quota", "weekly": "Weekly quota"}
+_WIN_LABELS = {"all": "5h · weekly", "5h": "5-hour", "weekly": "weekly"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,18 +61,39 @@ def _provider_family(instance_id: str, model: str | None = None) -> str:
     return "Antigravity"
 
 
-def _pool_base_label(instance_id: str, pool: str, compact: bool = False, *, omit_all: bool = False) -> str:
-    inst = instance_id
-    if compact and inst.startswith("antigravity_gemini_"):
-        inst = "agy_" + inst.removeprefix("antigravity_gemini_")
-    elif compact and inst.startswith("antigravity_"):
-        inst = "agy_" + inst.removeprefix("antigravity_")
+def _pool_base_label(
+    instance_id: str,
+    pool: str,
+    compact: bool = False,
+    *,
+    omit_all: bool = False,
+    account_labels: Mapping[str, str] | None = None,
+) -> str:
+    if account_labels and instance_id in account_labels:
+        inst = account_labels[instance_id]
+    elif instance_id == "claudeAgent":
+        inst = "Claude"
+    elif instance_id == "codex":
+        inst = "Codex"
+    elif compact and instance_id.startswith("antigravity_gemini_"):
+        inst = "agy_" + instance_id.removeprefix("antigravity_gemini_")
+    elif compact and instance_id.startswith("antigravity_"):
+        inst = "agy_" + instance_id.removeprefix("antigravity_")
+    elif instance_id.startswith("antigravity_gemini_"):
+        inst = "Gemini - " + instance_id.removeprefix("antigravity_gemini_").replace("_", " ").title()
+    else:
+        inst = instance_id
     if omit_all and pool == "all":
         return inst
     return f"{inst} · {pool}"
 
 
-def quota_pool_entries(report: QuotaReport | None, win_filter: str = "all") -> list[QuotaPoolEntry]:
+def quota_pool_entries(
+    report: QuotaReport | None,
+    win_filter: str = "all",
+    *,
+    provider: str = "all",
+) -> list[QuotaPoolEntry]:
     """Merge fits, collecting pools, and headroom into provider-clustered rows."""
     if report is None:
         return []
@@ -71,6 +104,8 @@ def quota_pool_entries(report: QuotaReport | None, win_filter: str = "all") -> l
     all_keys = set(fits_by_key) | set(collecting_by_key) | set(headroom_by_key)
     if win_filter in ("5h", "weekly"):
         all_keys = {k for k in all_keys if k[2] == win_filter}
+    if provider != "all":
+        all_keys = {k for k in all_keys if _provider_family(k[0]).lower() == provider}
 
     pool_ranks = {"gemini": 0, "all": 0, "argon": 1, "3p": 2}
 
@@ -81,95 +116,328 @@ def quota_pool_entries(report: QuotaReport | None, win_filter: str = "all") -> l
         has_fit = 0 if key in fits_by_key else 1
         return (provider_rank, has_fit, inst, pool_ranks.get(pool, 3), 0 if win == "5h" else 1, pool)
 
-    entries: list[QuotaPoolEntry] = []
-    for key in sorted(all_keys, key=sort_key):
-        entries.append(
-            QuotaPoolEntry(
-                key=key,
-                instance_id=key[0],
-                pool=key[1],
-                win=key[2],
-                fit=fits_by_key.get(key),
-                collecting_rows=collecting_by_key.get(key),
-                headroom=headroom_by_key.get(key),
-            )
+    return [
+        QuotaPoolEntry(
+            key=key,
+            instance_id=key[0],
+            pool=key[1],
+            win=key[2],
+            fit=fits_by_key.get(key),
+            collecting_rows=collecting_by_key.get(key),
+            headroom=headroom_by_key.get(key),
         )
-    return entries
+        for key in sorted(all_keys, key=sort_key)
+    ]
 
 
-def _blocks_style(blocks_at: datetime, now: datetime) -> str:
-    delta = (blocks_at - now).total_seconds()
-    return "bold red" if delta < 7200 else "bold yellow"
-
-
-def _left_cell(entry: QuotaPoolEntry) -> Text:
-    """Estimated tokens left for the busiest well-fitted model in the pool."""
-    hr, fit = entry.headroom, entry.fit
-    if hr is None or fit is None or fit.r2 <= 0:
+def _relative_text(relative: float | None, *, dimmed: bool = False) -> Text:
+    if relative is None:
         return Text("—", style="dim")
-    for model in sorted(fit.models, key=lambda m: m.tokens, reverse=True):
-        _dollars, tokens = hr.left.get(model.model, (None, None))
-        if model.confidence in ("medium", "high") and tokens is not None:
-            cell = Text(f"~{format_tokens(tokens)} ")
-            cell.append(short_model(model.model), style="dim")
-            return cell
-    return Text("—", style="dim")
+    label = f"{relative:.2f}×"
+    if dimmed:
+        return Text(label, style="dim")
+    if abs(relative - 1.0) < 0.005:
+        style = "bold cyan"
+    elif relative < 0.95:
+        style = "green"
+    elif relative >= 3.0:
+        style = "red"
+    elif relative >= 1.5:
+        style = "yellow"
+    else:
+        style = ""
+    return Text(label, style=style)
 
 
-def quota_summary_lines(report: QuotaReport | None, provider: str, width: int, now: datetime) -> list[Text]:
-    """One row per pool with a live reading: used share, reset, burn rate, forecast block, tokens left.
+def _cost_text(cost_str: str, *, dimmed: bool = False) -> Text:
+    if cost_str == "—":
+        return Text("—", style="dim")
+    return Text(cost_str, style="dim" if dimmed else _PERIOD_COST_STYLE)
 
-    Columns drop from the right (left, burn, blocks) until the table fits ``width``.
+
+def _tokens_text(tok_str: str, *, dimmed: bool = False) -> Text:
+    if tok_str == "—":
+        return Text("—", style="dim")
+    if dimmed:
+        return Text(tok_str, style="dim")
+    return magnitude_text(tok_str)
+
+
+def _used_cell(hr: Headroom | None, now: datetime, bar_w: int) -> Text:
+    if hr is None or hr.resets_at <= now:
+        return Text("—", style="dim")
+    cell = Text(no_wrap=True)
+    cell.append(f"{hr.used * 100:.3g}%".rjust(5), style=_limit_color(hr.used))
+    cell.append(" ")
+    cell.append_text(limit_bar(hr.used, bar_w))
+    return cell
+
+
+def _left_tokens_str(entry: QuotaPoolEntry, model: ModelFit, now: datetime) -> str:
+    hr, fit = entry.headroom, entry.fit
+    if hr is None or fit is None or fit.r2 <= 0 or hr.resets_at <= now:
+        return "—"
+    _dollars, tokens = hr.left.get(model.model, (None, None))
+    return "—" if tokens is None else format_tokens(tokens)
+
+
+def _window_section_lines(
+    entries: list[QuotaPoolEntry],
+    width: int,
+    now: datetime,
+    *,
+    expanded: bool,
+    account_labels: Mapping[str, str] | None = None,
+) -> tuple[list[Text], int, int]:
+    """Build lines for one quota window (5h or weekly).
+
+    Returns ``(lines, hidden_models, hidden_pools)``.
     """
-    # Pools with nothing used and no burn add rows without telling anything.
-    entries = [entry for entry in quota_pool_entries(report)
-               if entry.headroom is not None and entry.headroom.resets_at > now
-               and (entry.headroom.used > 0 or entry.headroom.burn_per_hour)
-               and (provider == "all" or _provider_family(entry.instance_id).lower() == provider)]
-    if not entries:
-        return []
-    labels = [_pool_base_label(e.instance_id, e.pool, compact=True, omit_all=True) for e in entries]
-    name_w = min(28, max(len(label) for label in labels) + 2)
-    left = [_left_cell(e) for e in entries]
-    show_left = any(cell.plain != "—" for cell in left)
-    for show_burn, show_blocks, show_left in ((True, True, show_left), (True, True, False),
-                                               (False, True, False), (False, False, False)):
-        need = name_w + 4 + 13 + 9 + (9 if show_burn else 0) + (13 if show_blocks else 0)
-        need += (max(cell.cell_len for cell in left) + 2) if show_left else 0
-        if need <= width:
-            break
-    table = Table(box=None, expand=True, padding=(0, 1), pad_edge=False, show_edge=False,
-                  header_style="dim", show_header=False)
-    table.add_column("Pool", ratio=1, no_wrap=True, overflow="ellipsis")
-    table.add_column("Win", no_wrap=True)
+    hidden_models = 0
+    hidden_pools = 0
+    rows_to_render: list[tuple[QuotaPoolEntry, list[ModelFit], str | None]] = []
+
+    for entry in entries:
+        fit = entry.fit
+        hr = entry.headroom
+        live = hr is not None and hr.resets_at > now
+        if fit is not None and fit.r2 > 0:
+            if expanded:
+                models = list(fit.models)
+            else:
+                models = [m for m in fit.models if m.confidence in ("medium", "high")]
+            if models:
+                if not expanded:
+                    hidden_models += len(fit.models) - len(models)
+                rows_to_render.append((entry, models, None))
+            elif expanded:
+                rows_to_render.append((entry, [], "no fitted models"))
+            else:
+                hidden_pools += 1
+        elif fit is not None:
+            # Weak fit (R² <= 0): show pool status when active or expanded.
+            if expanded:
+                rows_to_render.append((entry, list(fit.models), "weak fit"))
+            elif live and hr.used > 0:
+                rows_to_render.append((entry, [], "weak fit"))
+            else:
+                hidden_pools += 1
+        else:
+            if expanded:
+                count = entry.collecting_rows or 0
+                note = "idle" if count >= 5 else f"collecting ({count}/5)"
+                rows_to_render.append((entry, [], note))
+            else:
+                hidden_pools += 1
+
+    if not rows_to_render:
+        return [], hidden_models, hidden_pools
+
+    compact_names = width < 76
+    if width < 56:
+        lines: list[Text] = []
+        for entry, models, status_note in rows_to_render:
+            fam = _provider_family(entry.instance_id)
+            label = _pool_base_label(
+                entry.instance_id, entry.pool, compact=True, omit_all=True, account_labels=account_labels
+            )
+            header = Text(no_wrap=True)
+            header.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
+            header.append(label, style="bold")
+            used = _used_cell(entry.headroom, now, 4)
+            if used.plain != "—":
+                header.append("  ")
+                header.append_text(used)
+            if status_note:
+                header.append(f"  ({status_note})", style="dim")
+            lines.append(_fit(header, width))
+            for model in models:
+                low = model.confidence == "low"
+                m_line = Text("  ", no_wrap=True)
+                m_line.append(short_model(model.model), style="dim" if low else "bold")
+                if low:
+                    m_line.append(" (low)", style="dim")
+                m_line.append("  ")
+                m_line.append_text(_relative_text(model.relative, dimmed=low))
+                lines.append(_fit(m_line, width))
+
+                stats = Text("    ", no_wrap=True)
+                stats.append("100% ", style="dim")
+                stats.append_text(_tokens_text(format_quota_tokens(entry.fit, model, 1.0), dimmed=low))
+                stats.append(" · ", style="dim")
+                stats.append_text(_cost_text(format_quota_cost(entry.fit, model, 1.0), dimmed=low))
+                stats.append(" · left ", style="dim")
+                stats.append_text(_tokens_text(_left_tokens_str(entry, model, now), dimmed=low))
+                lines.append(_fit(stats, width))
+        return lines, hidden_models, hidden_pools
+
+    bar_w = 6 if width >= 76 else 4
+    table = Table(
+        box=None,
+        expand=True,
+        padding=(0, 1),
+        pad_edge=False,
+        show_edge=False,
+        header_style="dim",
+    )
+    table.add_column("Pool / Model", ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column("Used", no_wrap=True)
-    table.add_column("Resets", justify="right", no_wrap=True)
-    if show_burn:
-        table.add_column("Burn", justify="right", no_wrap=True)
-    if show_blocks:
-        table.add_column("Blocks", justify="right", no_wrap=True)
-    if show_left:
-        table.add_column("Left", justify="right", no_wrap=True)
-    for entry, label, left_cell in zip(entries, labels, left):
-        hr: Headroom = entry.headroom
-        family = _provider_family(entry.instance_id)
-        name = Text("● ", style=PROVIDER_STYLES.get(family, "dim"))
-        name.append(label, style="bold")
-        used = Text(f"{hr.used * 100:.3g}%".rjust(5), style=_limit_color(hr.used))
-        used.append(" ")
-        used.append_text(limit_bar(hr.used, 6))
-        resets = Text(f"resets {format_countdown((hr.resets_at - now).total_seconds())}", style="dim")
-        cells = [name, Text("wk" if entry.win == "weekly" else entry.win, style="cyan" if entry.win == "5h" else "dim"),
-                 used, resets]
-        if show_burn:
-            cells.append(Text(f"{hr.burn_per_hour * 100:.2g}%/h") if hr.burn_per_hour is not None
-                         else Text("—", style="dim"))
-        if show_blocks:
-            cells.append(Text(f"blocks {hr.blocks_at.astimezone(now.tzinfo):%a %H:%M}",
-                              style=_blocks_style(hr.blocks_at, now))
-                         if hr.blocks_at is not None and now < hr.blocks_at < hr.resets_at
-                         else Text(""))
-        if show_left:
-            cells.append(left_cell)
-        table.add_row(*cells)
-    return renderable_lines(table, width)
+    table.add_column("Quota (100%)" if width >= 76 else "100% tok", justify="right", no_wrap=True)
+    table.add_column("Est. cost" if width >= 76 else "Cost", justify="right", no_wrap=True)
+    table.add_column("Tokens left" if width >= 76 else "Left", justify="right", no_wrap=True)
+    table.add_column("Rel / tok" if width >= 76 else "Rel", justify="right", no_wrap=True)
+
+    for entry, models, status_note in rows_to_render:
+        fam = _provider_family(entry.instance_id)
+        label = _pool_base_label(
+            entry.instance_id, entry.pool, compact=compact_names, omit_all=True, account_labels=account_labels
+        )
+        pool_cell = Text(no_wrap=True)
+        pool_cell.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
+        pool_cell.append(label, style="bold")
+        if status_note:
+            pool_cell.append(f"  ({status_note})", style="dim")
+        table.add_row(pool_cell, _used_cell(entry.headroom, now, bar_w), "", "", "", "")
+
+        fit = entry.fit
+        for model in models:
+            low = model.confidence == "low"
+            m_name = Text("  ", no_wrap=True)
+            m_name.append(short_model(model.model) if compact_names else model.model, style="dim" if low else "")
+            if low:
+                m_name.append(" (low)", style="dim")
+            tok100 = format_quota_tokens(fit, model, 1.0) if fit is not None else "—"
+            cost100 = format_quota_cost(fit, model, 1.0) if fit is not None else "—"
+            left_tok = _left_tokens_str(entry, model, now)
+            table.add_row(
+                m_name,
+                "",
+                _tokens_text(tok100, dimmed=low),
+                _cost_text(cost100, dimmed=low),
+                _tokens_text(left_tok, dimmed=low),
+                _relative_text(model.relative, dimmed=low),
+            )
+
+    return renderable_lines(table, width), hidden_models, hidden_pools
+
+
+def _quota_body(
+    report: QuotaReport | None,
+    nav: NavigationState,
+    inner_height: int,
+    inner_width: int,
+    now: datetime,
+    *,
+    refreshing: bool = False,
+    limits: list[LimitRow] | None = None,
+) -> list[Text]:
+    def finish(lines: list[Text]) -> list[Text]:
+        nav.quota_max_scroll = max(0, len(lines) - inner_height)
+        nav.quota_scroll = max(0, min(nav.quota_scroll, nav.quota_max_scroll))
+        visible = list(lines[nav.quota_scroll:nav.quota_scroll + inner_height])
+        visible.extend(Text() for _ in range(max(0, inner_height - len(visible))))
+        for line in visible:
+            _fit(line, inner_width)
+            line.pad_right(max(0, inner_width - line.cell_len))
+        return visible
+
+    if report is None:
+        msg = "Loading quota…" if refreshing else "No quota data yet — keep t3-top open or run t3-top --quota-poll."
+        return finish([Text(msg, style="italic" if refreshing else "dim italic")])
+
+    account_labels = {row.instance_id: row.label for row in limits or () if row.label}
+    entries = quota_pool_entries(report, nav.quota_win, provider=nav.home_provider)
+    windows = ("5h", "weekly") if nav.quota_win == "all" else (nav.quota_win,)
+    content_width = max(1, inner_width - 4)
+
+    body: list[Text] = []
+    total_hidden_models = 0
+    total_hidden_pools = 0
+
+    for win in windows:
+        win_entries = [e for e in entries if e.win == win]
+        section_lines, h_models, h_pools = _window_section_lines(
+            win_entries,
+            content_width,
+            now,
+            expanded=nav.quota_expanded,
+            account_labels=account_labels,
+        )
+        total_hidden_models += h_models
+        total_hidden_pools += h_pools
+        if section_lines:
+            note = "all models" if nav.quota_expanded else "confident fits"
+            body.extend(boxed(section_lines, inner_width, title=_WIN_TITLES[win], note=note))
+
+    if not body:
+        if total_hidden_models or total_hidden_pools:
+            body.append(Text("No confident quota fits for this filter yet. Press M to show all pools and models.", style="dim italic"))
+        else:
+            body.append(Text("No quota data for this provider/window.", style="dim italic"))
+    else:
+        hidden_parts: list[str] = []
+        if total_hidden_models:
+            noun = "model" if total_hidden_models == 1 else "models"
+            hidden_parts.append(f"{total_hidden_models} {noun}" if inner_width < 68 else f"{total_hidden_models} low-confidence {noun}")
+        if total_hidden_pools:
+            noun = "pool" if total_hidden_pools == 1 else "pools"
+            hidden_parts.append(f"{total_hidden_pools} {noun}" if inner_width < 68 else f"{total_hidden_pools} unfitted {noun}")
+        if hidden_parts:
+            suffix = "(M to show)" if inner_width < 68 else "(M to show all)"
+            body.append(Text(f"  {' · '.join(hidden_parts)} hidden  {suffix}", style="dim"))
+        body.append(Text("  100% quota and left estimates use each window's observed token mix.  t3-top --quota for full fit stats.", style="dim"))
+
+    return finish(body)
+
+
+def quota_frame(
+    report: QuotaReport | None,
+    nav: NavigationState,
+    height: int,
+    width: int,
+    *,
+    now: datetime | None = None,
+    refreshing: bool = False,
+    limits: list[LimitRow] | None = None,
+) -> tuple[Text, Panel]:
+    """Render the dedicated Quota overview screen."""
+    inner_height = max(1, height - 4)
+    inner_width = max(10, width - 4)
+    today = now or datetime.now().astimezone()
+
+    panel_title = provider_tabs_title(nav)
+    win_tag = "Quota" if nav.quota_win == "all" else f"Quota ({_WIN_LABELS[nav.quota_win]})"
+    if panel_title.cell_len + len(win_tag) + 3 <= width - 6:
+        panel_title.append("· ", style="dim")
+        panel_title.append(win_tag, style="bold cyan")
+        panel_title.append(" ")
+
+    body_panel = Panel(
+        Group(*_quota_body(report, nav, inner_height, inner_width, today, refreshing=refreshing, limits=limits)),
+        title=panel_title,
+        title_align="left",
+        box=box.ROUNDED,
+        expand=True,
+    )
+
+    suffix = f"{today:%a} {today.day} {today:%b}"
+    parts = [Text("t3-top", style="bold cyan"), Text("Quota", style="bold"), Text(_WIN_LABELS.get(nav.quota_win, nav.quota_win), style="cyan")]
+    if refreshing:
+        parts.append(Text("refreshing…", style="dim"))
+    while True:
+        header = Text(no_wrap=True)
+        for i, part in enumerate(parts):
+            if i:
+                header.append("  ·  ", style="dim")
+            header.append_text(part)
+        if header.cell_len + 2 + len(suffix) <= width or len(parts) <= 1:
+            break
+        parts.pop()
+    if header.cell_len + 2 + len(suffix) <= width:
+        header.append(" " * (width - header.cell_len - len(suffix)))
+        header.append(suffix, style="dim")
+    else:
+        header.truncate(width, overflow="ellipsis")
+        header.pad_right(max(0, width - header.cell_len))
+
+    return header, body_panel

@@ -1,4 +1,4 @@
-"""Tests for the period page quota summary, QuotaCache, and pool merging."""
+"""Tests for the dedicated Quota overview page, QuotaCache, and pool merging."""
 
 from __future__ import annotations
 
@@ -8,13 +8,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from rich.console import Console
 
-from t3_telemetry.cli import run_live_loop
+from t3_telemetry.cli import _browser_frame, run_live_loop
+from t3_telemetry.limits import LimitRow
 from t3_telemetry.period_screen import _period_body
 from t3_telemetry.quota_fit import Estimate, Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, format_quota_cost
-from t3_telemetry.quota_screen import quota_pool_entries, quota_summary_lines
+from t3_telemetry.quota_screen import _quota_body, quota_frame, quota_pool_entries
 from t3_telemetry.store import TelemetryStore
 from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter
 from t3_telemetry.usage import build_store_usage_report
@@ -55,46 +57,82 @@ def _sample_report(now: datetime) -> QuotaReport:
                 tokens=53_000_000,
                 confidence="medium",
             ),
-        ],
-        cross=[],
-    )
-    agy_fit = PoolFit(
-        instance_id="antigravity_gemini_main",
-        pool="gemini",
-        win="5h",
-        rows=18,
-        precise=True,
-        lag_seconds=15,
-        leak_per_hour=Estimate(0.0, 0.0, 0.001),
-        reference_per_dollar=0.01,
-        proportional=True,
-        r2=-0.12,
-        models=[
             ModelFit(
-                model="gemini-4-hydrogen",
-                per_dollar=None,
-                per_mtok={"input": Estimate(0.015, 0.012, 0.018), "output": Estimate(0.075, 0.06, 0.09)},
-                per_mtok_mix=0.025,
-                relative=1.0,
-                implied_price={"input": 1.5, "output": 7.5},
-                solo_rows=12,
-                tokens=12_000_000,
-                confidence="high",
-            ),
-        ],
-        cross=[
-            ModelFit(
-                model="argon-fast",
-                per_dollar=None,
-                per_mtok={"output": Estimate(0.03, 0.02, 0.04)},
-                per_mtok_mix=0.03,
-                relative=1.2,
-                implied_price={"output": 3.0},
-                solo_rows=2,
-                tokens=1_000_000,
+                model="claude-haiku-5-5",
+                per_dollar=Estimate(0.005, 0.001, 0.01),
+                per_mtok={},
+                per_mtok_mix=0.0005,
+                relative=0.25,
+                implied_price=None,
+                solo_rows=1,
+                tokens=50_000,
                 confidence="low",
             ),
         ],
+        cross=[],
+    )
+    agy_5h_fit = PoolFit(
+        instance_id="antigravity_gemini_main",
+        pool="gemini",
+        win="5h",
+        rows=30,
+        precise=True,
+        lag_seconds=15,
+        leak_per_hour=Estimate(0.0, 0.0, 0.001),
+        reference_per_dollar=0.033,
+        proportional=True,
+        r2=0.98,
+        models=[
+            ModelFit(
+                model="gemini-4-hydrogen",
+                per_dollar=Estimate(0.0345, 0.03, 0.04),
+                per_mtok={"input": Estimate(0.008, 0.007, 0.009)},
+                per_mtok_mix=0.00843,
+                relative=1.0,
+                implied_price=None,
+                solo_rows=18,
+                tokens=32_000_000,
+                confidence="high",
+            ),
+            ModelFit(
+                model="gemini-4-neon",
+                per_dollar=Estimate(0.0328, 0.028, 0.038),
+                per_mtok={"input": Estimate(0.016, 0.014, 0.018)},
+                per_mtok_mix=0.016,
+                relative=1.9,
+                implied_price=None,
+                solo_rows=10,
+                tokens=16_000_000,
+                confidence="medium",
+            ),
+        ],
+        cross=[],
+    )
+    weak_fit = PoolFit(
+        instance_id="codex",
+        pool="all",
+        win="weekly",
+        rows=20,
+        precise=False,
+        lag_seconds=0,
+        leak_per_hour=Estimate(0.0, 0.0, 0.001),
+        reference_per_dollar=None,
+        proportional=None,
+        r2=-0.5,
+        models=[
+            ModelFit(
+                model="gpt-6.1-sol",
+                per_dollar=None,
+                per_mtok={},
+                per_mtok_mix=0.01,
+                relative=1.0,
+                implied_price=None,
+                solo_rows=8,
+                tokens=50_000_000,
+                confidence="medium",
+            ),
+        ],
+        cross=[],
     )
     headrooms = [
         Headroom(
@@ -115,16 +153,27 @@ def _sample_report(now: datetime) -> QuotaReport:
             used=0.121,
             resets_at=now + timedelta(hours=3, minutes=30),
             observed_at=now,
+            burn_per_hour=0.03,
+            blocks_at=None,
+            left={"gemini-4-hydrogen": (25.5, 104_300_000), "gemini-4-neon": (26.8, 54_900_000)},
+        ),
+        Headroom(
+            instance_id="codex",
+            pool="all",
+            win="weekly",
+            used=0.36,
+            resets_at=now + timedelta(days=4),
+            observed_at=now,
             burn_per_hour=None,
             blocks_at=None,
-            left={"gemini-4-hydrogen": (None, 35_000_000)},
+            left={},
         ),
     ]
     collecting = [("codex", "all", "5h", 2)]
     return QuotaReport(
         generated_at=now,
         days=14,
-        fits=[claude_fit, agy_fit],
+        fits=[claude_fit, agy_5h_fit, weak_fit],
         collecting=collecting,
         headroom=headrooms,
         unmapped_steps=17,
@@ -160,48 +209,109 @@ def test_quota_cache_sync_and_force(tmp_path: Path):
     assert calls == 3
 
 
-def test_quota_summary_lists_live_pools_with_forecasts():
+@pytest.mark.parametrize("width", [52, 70, 120])
+def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blocks(width: int):
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
-    lines = [line.plain for line in quota_summary_lines(report, "all", 116, now)]
-    # The codex pool is still collecting and has no reading, so it has no row.
-    assert len(lines) == 2 and not any("codex" in line for line in lines)
-    agy, claude = lines
-    assert "gemini" in agy and "5h" in agy and "12.1%" in agy and "resets 3h 30m" in agy and "blocks" not in agy
-    assert "claudeAgent" in claude and "wk" in claude and "78%" in claude and "4%/h" in claude
-    assert "blocks Wed 17:00" in claude and "~108.2M" in claude
-    # An R² <= 0 fit gives no token estimate.
-    assert "35.0M" not in agy
-    assert all(len(line) <= 116 for line in lines)
+    nav = NavigationState(quota_view=True)
+    limits = [
+        LimitRow("antigravity_gemini_main", "antigravity", "Gemini - Main"),
+        LimitRow("claudeAgent", "claude", "Claude"),
+        LimitRow("codex", "codex", "Codex"),
+    ]
+    header, panel = quota_frame(report, nav, 40, width, now=now, limits=limits)
+    assert header.cell_len == width
+    body = _quota_body(report, nav, 36, width - 4, now, limits=limits)
+    assert len(body) == 36
+    assert all(line.cell_len == width - 4 for line in body)
+    text = "\n".join(line.plain for line in body)
 
-    only_claude = quota_summary_lines(report, "claude", 116, now)
-    assert len(only_claude) == 1 and "claudeAgent" in only_claude[0].plain
-    assert quota_summary_lines(report, "codex", 116, now) == []
-    assert quota_summary_lines(None, "all", 116, now) == []
+    # Both 5h and weekly sections appear with capacity, cost, tokens left, and relative usage.
+    assert "5-hour quota" in text and "Weekly quota" in text
+    assert "Gemini - Main" in text and "Claude" in text
+    assert "118.6M" in text and "$29" in text and "104.3M" in text and "1.00×" in text
+    assert "1.90×" in text and "4.00×" in text
+    assert "492.6M" in text and "$299" in text and "108.2M" in text
+    # Weak fit pool is marked cleanly without fake token estimates.
+    assert "Codex" in text and "weak fit" in text
+    # Burn/h, reset countdown, and blocks forecast are intentionally omitted.
+    assert "resets" not in text and "blocks" not in text and "%/h" not in text
+    # Low-confidence model and collecting pool are hidden by default.
+    assert "haiku" not in text and "collecting" not in text
+    assert "M to show" in text
 
-    narrow = [line.plain for line in quota_summary_lines(report, "all", 56, now)]
-    assert len(narrow) == 2 and all(len(line) <= 56 for line in narrow)
-    assert "78%" in narrow[1] and "resets" in narrow[1] and "~108.2M" not in narrow[1]
+
+def test_quota_page_expanded_and_filters():
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    report = _sample_report(now)
+
+    # Expanded shows low-confidence models and collecting pools.
+    nav_exp = NavigationState(quota_view=True, quota_expanded=True)
+    exp_text = "\n".join(line.plain for line in _quota_body(report, nav_exp, 40, 116, now))
+    assert "claude-haiku-5-5" in exp_text and "(low)" in exp_text
+    assert "collecting (2/5)" in exp_text
+
+    # Window filter: 5h only vs weekly only.
+    nav_5h = NavigationState(quota_view=True, quota_win="5h")
+    text_5h = "\n".join(line.plain for line in _quota_body(report, nav_5h, 30, 116, now))
+    assert "5-hour quota" in text_5h and "Weekly quota" not in text_5h
+    assert "gemini-4-hydrogen" in text_5h and "claude-opus-5-5" not in text_5h
+
+    nav_wk = NavigationState(quota_view=True, quota_win="weekly")
+    text_wk = "\n".join(line.plain for line in _quota_body(report, nav_wk, 30, 116, now))
+    assert "Weekly quota" in text_wk and "5-hour quota" not in text_wk
+    assert "claude-opus-5-5" in text_wk and "gemini-4-hydrogen" not in text_wk
+
+    # Provider filter: Claude only.
+    nav_claude = NavigationState(quota_view=True, home_provider="claude")
+    text_claude = "\n".join(line.plain for line in _quota_body(report, nav_claude, 30, 116, now))
+    assert "claude-opus-5-5" in text_claude and "gemini-4-hydrogen" not in text_claude and "Codex" not in text_claude
 
 
-def test_period_page_shows_quota_box_and_l_no_longer_opens_limits():
+def test_quota_page_navigation_keys_and_scrolling():
+    nav = NavigationState()
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    # 5 opens Quota page from Home, Esc closes it.
+    browser.handle_key("5")
+    assert nav.quota_view is True
+    browser.handle_key("d")
+    assert nav.quota_win == "5h"
+    browser.handle_key("TAB")
+    assert nav.quota_win == "weekly"
+    browser.handle_key("a")
+    assert nav.quota_win == "5h"
+    browser.handle_key("2")
+    assert nav.home_provider == "claude" and nav.quota_view is True
+    browser.handle_key("m")
+    assert nav.quota_expanded is True
+    browser.handle_key("r")
+    assert nav.quota_refresh_requested is True
+    nav.quota_max_scroll = 5
+    browser.handle_key("s")
+    assert nav.quota_scroll == 1
+    browser.handle_key("w")
+    assert nav.quota_scroll == 0
+    browser.handle_key("ESC")
+    assert nav.quota_view is False
+
+    # 5 also toggles closed.
+    browser.handle_key("5")
+    assert nav.quota_view is True
+    browser.handle_key("5")
+    assert nav.quota_view is False
+
+
+def test_period_page_no_longer_shows_quota_box():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     usage = build_store_usage_report(TelemetryStore(":memory:"), now)
     nav = NavigationState(period="week")
-    text = "\n".join(line.plain for line in _period_body(usage, nav, 40, 116, now, _sample_report(now)))
-    assert "Quota" in text and "claudeAgent" in text and "blocks" in text
-    assert text.index("Providers & models") < text.index("Quota") < text.index("Top threads")
-    # Too short for the quota box: Top threads keeps its rows.
-    short = "\n".join(line.plain for line in _period_body(usage, nav, 18, 116, now, _sample_report(now)))
-    assert "Quota" not in short and "Top threads" in short
-
-    home = NavigationState(home_focus="usage")
-    browser = TelemetryBrowser(TerminalAdapter(), home)
-    browser.handle_key("L")
-    assert home.period is None and home.detail_id is None and not hasattr(home, "limits_focus")
+    text = "\n".join(line.plain for line in _period_body(usage, nav, 40, 116, now))
+    assert "Quota" not in text
+    assert "Providers & models" in text and "Top threads" in text
 
 
-def test_live_loop_reads_quota_for_the_period_page(tmp_path: Path):
+def test_live_loop_reads_quota_on_quota_page_and_refreshes(tmp_path: Path):
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     usage = build_store_usage_report(TelemetryStore(":memory:"), now)
     quota_reads = []
@@ -225,7 +335,7 @@ def test_live_loop_reads_quota_for_the_period_page(tmp_path: Path):
         def update(self, frame, refresh=True):
             frames.append(_render(frame, 120, 40))
 
-    keys = iter([None, "TAB", "ENTER", None, "q"])
+    keys = iter([None, "5", "r", "ESC", "q"])
 
     class FakeAdapter(TerminalAdapter):
         def read_key(self, timeout: float):
@@ -240,24 +350,25 @@ def test_live_loop_reads_quota_for_the_period_page(tmp_path: Path):
                          _adapter=FakeAdapter(), _clock=lambda: 0.0, _live_cls=FakeLive,
                          _usage_cache=SimpleNamespace(get=lambda *a, **kw: usage),
                          _quota_cache=QuotaCache(reader=read_quota, background=False)) == 0
-    assert quota_reads
-    assert not any("Quota" in frame for frame in frames if "Top threads" not in frame)
-    assert any("Quota" in frame and "claudeAgent" in frame for frame in frames)
+    assert len(quota_reads) == 2
+    assert any("5-hour quota" in frame and "Weekly quota" in frame and "claude-opus-5-5" in frame for frame in frames)
+    # Home footer advertises 5 quota.
+    assert any("5 quota" in frame for frame in frames)
 
 
 def test_quota_pool_entries_filter():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
-    assert len(quota_pool_entries(report, "all")) == 3
+    assert len(quota_pool_entries(report, "all")) == 4
     assert [e.win for e in quota_pool_entries(report, "5h")] == ["5h", "5h"]
-    assert [e.win for e in quota_pool_entries(report, "weekly")] == ["weekly"]
+    assert [e.win for e in quota_pool_entries(report, "weekly")] == ["weekly", "weekly"]
+    assert [e.instance_id for e in quota_pool_entries(report, "all", provider="claude")] == ["claudeAgent"]
 
 
 def test_quota_pool_entries_cluster_by_provider():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     base = _sample_report(now)
     extra_fits = [
-        PoolFit("codex", "all", "weekly", 20, False, 0, Estimate(0.0, 0.0, 0.0), None, False, 0.2, [], []),
         PoolFit("codex", "all", "5h", 20, False, 0, Estimate(0.0, 0.0, 0.0), None, False, 0.4, [], []),
         PoolFit("claudeAgent", "all", "5h", 20, False, 0, Estimate(0.0, 0.0, 0.0), None, False, 0.5, [], []),
         PoolFit("antigravity_gemini_main", "gemini", "weekly", 10, True, 30, Estimate(0.0, 0.0, 0.0), None, None, 0.9, [], []),
@@ -285,25 +396,19 @@ def test_format_quota_cost():
     fit_good = PoolFit("c", "p", "w", 10, False, 0, Estimate(0.0, 0.0, 0.0), None, False, 0.5, [], [])
     fit_bad_r2 = PoolFit("c", "p", "w", 10, False, 0, Estimate(0.0, 0.0, 0.0), None, False, -0.1, [], [])
 
-    # Valid estimate
     m_valid = ModelFit("m", Estimate(0.005, 0.004, 0.006), {}, None, None, None, 1, 10, "medium")
     assert format_quota_cost(fit_good, m_valid, 1.0) == "$200"
 
-    # Large cost (>= 1000)
     m_large = ModelFit("m", Estimate(0.0005, 0.0004, 0.0006), {}, None, None, None, 1, 10, "medium")
     assert format_quota_cost(fit_good, m_large, 1.0) == "$2,000"
 
-    # None per_dollar
     m_none = ModelFit("m", None, {}, None, None, None, 1, 10, "low")
     assert format_quota_cost(fit_good, m_none, 1.0) == "—"
 
-    # Zero or negative per_dollar value
     m_zero = ModelFit("m", Estimate(0.0, 0.0, 0.0), {}, None, None, None, 1, 10, "low")
     assert format_quota_cost(fit_good, m_zero, 1.0) == "—"
 
-    # Low bound <= 0
     m_cross_zero = ModelFit("m", Estimate(0.005, -0.001, 0.01), {}, None, None, None, 1, 10, "low")
     assert format_quota_cost(fit_good, m_cross_zero, 1.0) == "—"
 
-    # r2 <= 0
     assert format_quota_cost(fit_bad_r2, m_valid, 1.0) == "—"
