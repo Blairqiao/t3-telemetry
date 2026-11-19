@@ -854,8 +854,12 @@ def _home_model_label(chat, width: int | None = None) -> Text:
     leading = Text(short_model(model) if model else family, style=pill.style)
     suffix = "+" + "+".join(others)
     if width is not None and leading.cell_len + len(suffix) > width:
+        if not model and family == "Antigravity":
+            leading = Text("Antig.", style=pill.style)
         suffix = suffix.replace("Antigravity", "Antig.")
-        while others and len(suffix) >= width:
+        # Keep enough of the starting model to identify it before dropping providers.
+        keep = min(leading.cell_len, 4)
+        while others and width - len(suffix) < keep:
             others.pop()
             suffix = ("+" + "+".join(others)).replace("Antigravity", "Antig.") if others else ""
         leading = _fit(leading, width - len(suffix))

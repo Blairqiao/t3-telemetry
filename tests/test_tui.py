@@ -3258,6 +3258,11 @@ def test_home_mixed_chat_survives_filter_refresh_and_history_scroll():
     assert _home_model_label(home_chats([root])[0]).plain.endswith("neon")
     child_only = {"mixed": ChatModelHistory(None, None, ("codex",), {"codex": ("gpt-5",)})}
     assert _home_model_label(home_chats([root], history=child_only)[0]).plain == "neon+Codex"
+    # Narrow rows shorten the starter, then drop providers, but never erase the starter.
+    assert _home_model_label(chat, 14).plain == "argon-4+Codex"
+    assert _home_model_label(chat, 10).plain == "arg…+Codex"
+    unknown = {"mixed": ChatModelHistory("antigravity", None, ("antigravity", "codex"), {"codex": ("gpt-5",)})}
+    assert _home_model_label(home_chats([root], history=unknown)[0], 14).plain == "Antig.+Codex"
     nav = NavigationState()
     browser = TelemetryBrowser(None, nav)
     nav.reconcile_roots([root], history=history)

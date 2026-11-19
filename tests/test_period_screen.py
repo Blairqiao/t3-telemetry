@@ -146,8 +146,14 @@ def test_model_keys_and_table_columns(period_data):
     ]:
         table = build_period_model_table(expanded, "tokens", width, selected=("claude", "claude-haiku-3-5"))
         assert [col.header for col in table.columns] == headers
-        selected = [line.plain for line in renderable_lines(table, width) if "▶" in line.plain]
+        lines = [line.plain for line in renderable_lines(table, width)]
+        selected = [line for line in lines if "▶" in line]
         assert len(selected) == 1 and "60%" in selected[0]
+        # Unselected rows keep the marker column so names stay aligned.
+        body = lines[1:]
+        assert all(line.startswith(("▶ ", "  ")) for line in body)
+        assert len({line[2:].index(next(ch for ch in line[2:] if ch in "▾├└")) for line in body
+                    if any(ch in line for ch in "▾├└")}) == 2  # headings and children, each aligned
 
 
 def test_period_frame_provider_filter_and_offset_history(tmp_path):

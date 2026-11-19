@@ -642,8 +642,8 @@ def build_period_model_table(
     full_metrics = ["Total", *kind_labels, "Hit %"]
     short_labels = dict(zip(kind_labels, ("Read", "Write", "Input", "Out")))
     entries = [_period_metric_cells(row.usage.tokens, row.usage.cost, measure) if row.usage else {} for row in rows]
-    name_width = min(20, max((cell_len(row.label) + (2 if selected is not None and row.key == selected else 0)
-                              for row in rows), default=4))
+    marker_width = 2 if selected is not None else 0
+    name_width = min(20, max((cell_len(row.label) + marker_width for row in rows), default=4))
     value_widths = {
         label: max((cells[label].cell_len for cells in entries if cells), default=0)
         for label in full_metrics
@@ -670,8 +670,8 @@ def build_period_model_table(
     for row, cells in zip(rows, entries):
         is_selected = selected is not None and row.key == selected
         name = Text(row.label, style=row.style)
-        if is_selected:
-            name = Text.assemble(("▶ ", "bold cyan"), name)
+        if selected is not None:
+            name = Text.assemble(("▶ " if is_selected else "  ", "bold cyan"), name)
         if row.usage is None:
             table.add_row(name)
             continue
