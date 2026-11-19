@@ -1,14 +1,21 @@
 """Persistent store for native session telemetry."""
 
+from __future__ import annotations
+
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
 from threading import Lock
+from typing import TYPE_CHECKING
 
-SCHEMA_VERSION = 5
+if TYPE_CHECKING:
+    from t3_telemetry.quota_log import QuotaReading
+
+SCHEMA_VERSION = 6
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 
@@ -135,6 +142,16 @@ CREATE TABLE IF NOT EXISTS t3_threads (
 );
 CREATE TABLE IF NOT EXISTS t3_bindings (
   session_key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT
+);
+CREATE TABLE IF NOT EXISTS quota_readings (
+  instance_id TEXT NOT NULL, pool TEXT NOT NULL, win TEXT NOT NULL,
+  observed_at TEXT NOT NULL, used REAL NOT NULL, resets_at TEXT NOT NULL,
+  source TEXT NOT NULL, bucket_id TEXT,
+  PRIMARY KEY (instance_id, pool, win, observed_at, source)
+);
+CREATE INDEX IF NOT EXISTS quota_readings_key ON quota_readings(instance_id, pool, win, observed_at);
+CREATE TABLE IF NOT EXISTS quota_files (
+  path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, offset INTEGER NOT NULL
 );
 """
 
@@ -316,6 +333,68 @@ class TelemetryStore:
                 ON CONFLICT(path) DO UPDATE SET provider=excluded.provider, size=excluded.size,
                 mtime_ns=excluded.mtime_ns, offset=excluded.offset, session_key=excluded.session_key""",
                 (str(path), provider, size, mtime_ns, offset, session_key))
+
+    def insert_quota_readings(self, readings: Iterable[QuotaReading], *, min_gap_seconds: float = 300.0) -> int:
+        ordered = sorted(readings, key=lambda reading: reading.observed_at)
+        if not ordered:
+            return 0
+        inserted = 0
+        with self.lock, self.conn:
+            # Serialize the latest-row check with writes from other connections.
+            self.conn.execute("BEGIN IMMEDIATE")
+            for reading in ordered:
+                key = (reading.instance_id, reading.pool, reading.win)
+                observed = utc_iso(reading.observed_at)
+                reset = utc_iso(reading.resets_at)
+                if min_gap_seconds > 0:
+                    latest = self.conn.execute("""
+                        SELECT observed_at, used, resets_at FROM quota_readings
+                        WHERE instance_id=? AND pool=? AND win=?
+                        ORDER BY observed_at DESC, rowid DESC LIMIT 1
+                    """, key).fetchone()
+                    if (latest and latest["observed_at"] <= observed and latest["resets_at"] == reset
+                            and abs(latest["used"] - reading.used) <= 1e-12):
+                        gap = datetime.fromisoformat(observed) - datetime.fromisoformat(latest["observed_at"])
+                        if gap.total_seconds() < min_gap_seconds:
+                            continue
+                cursor = self.conn.execute("""
+                    INSERT OR IGNORE INTO quota_readings
+                    (instance_id, pool, win, observed_at, used, resets_at, source, bucket_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """, (*key, observed, reading.used, reset, reading.source, reading.bucket_id))
+                inserted += cursor.rowcount
+        return inserted
+
+    def quota_readings(self, since_utc: str | None = None) -> list[sqlite3.Row]:
+        """Return rows ordered by instance, pool, window and observation time."""
+        query = "SELECT * FROM quota_readings"
+        params = ()
+        if since_utc is not None:
+            query += " WHERE observed_at >= ?"
+            params = (utc_iso(since_utc),)
+        with self.lock:
+            return self.conn.execute(query + " ORDER BY instance_id, pool, win, observed_at", params).fetchall()
+
+    def get_quota_file(self, path: Path) -> tuple[int, int, int] | None:
+        with self.lock:
+            row = self.conn.execute("SELECT size, mtime_ns, offset FROM quota_files WHERE path=?",
+                                    (str(path),)).fetchone()
+            return tuple(row) if row else None
+
+    def set_quota_file(self, path: Path, size: int, mtime_ns: int, offset: int) -> None:
+        with self.lock, self.conn:
+            self.conn.execute("""
+                INSERT INTO quota_files VALUES (?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns,
+                    offset=excluded.offset
+            """, (str(path), size, mtime_ns, offset))
+
+    def session_files(self) -> dict[str, str]:
+        """Map each session key to its lexicographically first source path."""
+        with self.lock:
+            return dict(self.conn.execute("""
+                SELECT session_key, MIN(path) FROM files WHERE session_key IS NOT NULL GROUP BY session_key
+            """).fetchall())
 
     def replace_t3_graph(self, threads: list[dict], bindings: list[dict]) -> None:
         with self.lock, self.conn:

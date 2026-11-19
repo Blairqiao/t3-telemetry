@@ -170,7 +170,7 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store = TelemetryStore(path)
     assert "turn_id" in {row[1] for row in store.conn.execute("PRAGMA table_info(steps)")}
     assert store.conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
-    assert store.get_meta("schema_version") == "5"
+    assert store.get_meta("schema_version") == "6"
     store.set_file(tmp_path / "new", "claude", 1, 2, 3, None)
     store.close()
     store = TelemetryStore(path)
@@ -190,7 +190,7 @@ def test_v3_migration_drops_antigravity_files(tmp_path):
     store = TelemetryStore(path)
     assert store.get_file(tmp_path / "agy.db") is None
     assert store.get_file(tmp_path / "codex.jsonl") == (10, 20, 0)
-    assert store.get_meta("schema_version") == "5"
+    assert store.get_meta("schema_version") == "6"
     store.close()
 
 
@@ -217,7 +217,7 @@ def test_v4_migration_cleans_claude_and_synthetic(tmp_path):
     remaining_steps = store.steps_for(["claude:s1"])
     assert len(remaining_steps) == 1
     assert remaining_steps[0]["model"] == "claude-opus-5-5"
-    assert store.get_meta("schema_version") == "5"
+    assert store.get_meta("schema_version") == "6"
     store.close()
 
 
@@ -287,4 +287,47 @@ def test_session_rows_group_app_threads_and_native_children(tmp_path):
     assert (rows[0]["session_key"], rows[0]["provider"], rows[0]["subagents"], rows[0]["tokens"], rows[0]["last_active"], rows[0]["model"]) == ("claude:root", "Claude, Codex", 2, 30, "2026-01-04", "root-model")
     assert rows[1]["origin"] == "T3"
     assert session_rows(store, limit=1) == rows[:1]
+    store.close()
+
+
+def test_quota_readings_deduplicate_and_throttle_unchanged_values(tmp_path):
+    from dataclasses import replace
+
+    from t3_telemetry.quota_log import QuotaReading
+
+    store = TelemetryStore(tmp_path / "store.db")
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    reading = QuotaReading("codex", "all", "5h", 0.123456789012, now + timedelta(hours=5), now, "live")
+    minute_later = replace(reading, used=reading.used + 1e-13, observed_at=now + timedelta(seconds=60))
+    later = replace(reading, observed_at=now + timedelta(seconds=301))
+    backfill = replace(reading, observed_at=now - timedelta(seconds=30), source="codex_rollout")
+    changed = replace(minute_later, used=0.2)
+    other = replace(reading, instance_id="a", win="weekly", source="t3_log")
+    assert store.insert_quota_readings([later, minute_later, reading]) == 2
+    assert store.insert_quota_readings([reading], min_gap_seconds=0) == 0
+    assert store.insert_quota_readings([backfill, changed, other]) == 3
+    assert store.insert_quota_readings([
+        replace(later, used=0.4, observed_at=later.observed_at + timedelta(seconds=10)),
+    ]) == 1
+    rows = store.quota_readings()
+    assert [r["instance_id"] for r in rows] == ["a", "codex", "codex", "codex", "codex", "codex"]
+    assert [r["used"] for r in rows[1:]] == [reading.used, reading.used, changed.used, later.used, 0.4]
+    assert [r["observed_at"] for r in store.quota_readings(utc_iso(later.observed_at))] == [
+        utc_iso(later.observed_at), utc_iso(later.observed_at + timedelta(seconds=10)),
+    ]
+    store.close()
+
+
+def test_quota_files_and_session_files_are_independent(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    first, last = tmp_path / "a.log", tmp_path / "z.log"
+    store.set_file(last, "codex", 10, 20, 10, "codex:1")
+    store.set_file(first, "codex", 10, 20, 10, "codex:1")
+    store.set_file(tmp_path / "unbound.log", "codex", 1, 2, 1, None)
+    assert store.session_files() == {"codex:1": str(first)}
+    assert store.get_quota_file(first) is None
+    store.set_quota_file(first, 10, 20, 8)
+    store.set_quota_file(first, 12, 30, 10)
+    assert store.get_quota_file(first) == (12, 30, 10)
+    assert store.get_file(first) == (10, 20, 10)
     store.close()

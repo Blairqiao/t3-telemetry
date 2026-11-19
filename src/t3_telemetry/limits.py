@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
@@ -38,6 +38,7 @@ from t3_telemetry.providers import FAMILY_LABELS, provider_key
 
 if TYPE_CHECKING:
     from t3_telemetry.agy_quota import AgyQuotaPoller
+    from t3_telemetry.quota_log import QuotaReading
 
 WINDOW = timedelta(hours=5)
 WINDOW_MINUTES = 300
@@ -64,6 +65,7 @@ class Observation:
     observed_at: datetime
     weekly_used: float | None = None  # fraction of the weekly window used, 0..1
     weekly_resets_at: datetime | None = None
+    readings: tuple["QuotaReading", ...] = field(default=(), compare=False)
 
     def with_weekly_from(self, other: "Observation | None") -> "Observation":
         """Keep ``other``'s weekly window when this reading has none and that one is still running."""
