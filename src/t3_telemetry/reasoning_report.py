@@ -1,0 +1,364 @@
+"""Compare observed token usage and API-equivalent cost across reasoning levels."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta, timezone
+from itertools import groupby
+from math import fsum
+from statistics import fmean, median
+
+from rich import box
+from rich.console import RenderableType
+from rich.table import Table
+from rich.text import Text
+
+from t3_telemetry.prices import model_key, step_cost
+from t3_telemetry.providers import PROVIDER_KEYS, family_label
+from t3_telemetry.reasoning import (
+    DEFAULT_BASELINE_LEVEL,
+    extract_model_reasoning_level,
+    normalize_reasoning_level,
+    reasoning_level_sort_key,
+)
+from t3_telemetry.store import TelemetryStore, utc_iso
+from t3_telemetry.ui import PROVIDER_STYLES, format_tokens, format_usd
+from t3_telemetry.usage import PROVIDER_ORDER
+
+LOW_SAMPLE_THRESHOLD = 5
+
+
+@dataclass(frozen=True, slots=True)
+class LevelStats:
+    level: str
+    samples: int
+    total_steps: int
+    avg_steps_per_sample: float
+    mean_thinking: float
+    median_thinking: float
+    mean_output: float
+    median_output: float
+    mean_total: float
+    median_total: float
+    mean_cost: float
+    median_cost: float
+    sum_thinking: int
+    sum_output: int
+    sum_total: int
+    sum_cost: float
+    thinking_ratio: float | None = None
+    output_ratio: float | None = None
+    total_ratio: float | None = None
+    cost_ratio: float | None = None
+    median_output_ratio: float | None = None
+    median_total_ratio: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelReasoningComparison:
+    provider: str
+    family: str
+    model: str
+    baseline_level: str
+    has_baseline: bool
+    levels: tuple[LevelStats, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningReport:
+    generated_at: datetime
+    days: int | None
+    provider_filter: str
+    baseline_level: str
+    total_steps: int
+    labeled_steps: int
+    unlabeled_steps: int
+    ungrouped_turn_steps: int
+    per_turn: tuple[ModelReasoningComparison, ...]
+    per_step: tuple[ModelReasoningComparison, ...]
+
+    def to_dict(self) -> dict:
+        payload = asdict(self)
+        payload["generated_at"] = utc_iso(self.generated_at)
+        for unit in ("per_turn", "per_step"):
+            payload[unit] = list(payload[unit])
+            for model in payload[unit]:
+                model["levels"] = list(model["levels"])
+        return payload
+
+
+@dataclass(slots=True)
+class _Sample:
+    thinking: int = 0
+    output: int = 0
+    total: int = 0
+    cost: float = 0.0
+    steps: int = 0
+
+    def add(self, step: _Sample) -> None:
+        self.thinking += step.thinking
+        self.output += step.output
+        self.total += step.total
+        self.cost += step.cost
+        self.steps += step.steps
+
+
+type _ModelKey = tuple[str, str]
+type _Buckets = dict[_ModelKey, dict[str, list[_Sample]]]
+
+
+def _summarize(level: str, samples: list[_Sample]) -> LevelStats:
+    thinking = [sample.thinking for sample in samples]
+    output = [sample.output for sample in samples]
+    total = [sample.total for sample in samples]
+    cost = [sample.cost for sample in samples]
+    steps = sum(sample.steps for sample in samples)
+
+    return LevelStats(
+        level=level,
+        samples=len(samples),
+        total_steps=steps,
+        avg_steps_per_sample=steps / len(samples),
+        mean_thinking=fmean(thinking),
+        median_thinking=float(median(thinking)),
+        mean_output=fmean(output),
+        median_output=float(median(output)),
+        mean_total=fmean(total),
+        median_total=float(median(total)),
+        mean_cost=fmean(cost),
+        median_cost=median(cost),
+        sum_thinking=sum(thinking),
+        sum_output=sum(output),
+        sum_total=sum(total),
+        sum_cost=fsum(cost),
+    )
+
+
+def _ratio(value: float, base_value: float | None) -> float | None:
+    return value / base_value if base_value is not None and base_value > 0 else None
+
+
+def _compare_models(buckets: _Buckets, baseline: str) -> tuple[ModelReasoningComparison, ...]:
+    models = []
+    for (provider, model), levels in buckets.items():
+        stats = [_summarize(level, levels[level]) for level in sorted(levels, key=reasoning_level_sort_key)]
+        base = next((level for level in stats if level.level == baseline), None)
+        if base is not None:
+            stats = [
+                replace(
+                    level,
+                    thinking_ratio=_ratio(level.mean_thinking, base.mean_thinking),
+                    output_ratio=_ratio(level.mean_output, base.mean_output),
+                    total_ratio=_ratio(level.mean_total, base.mean_total),
+                    cost_ratio=_ratio(level.mean_cost, base.mean_cost),
+                    median_output_ratio=_ratio(level.median_output, base.median_output),
+                    median_total_ratio=_ratio(level.median_total, base.median_total),
+                )
+                for level in stats
+            ]
+        models.append(ModelReasoningComparison(
+            provider, family_label(provider), model, baseline, base is not None, tuple(stats),
+        ))
+    return tuple(sorted(models, key=lambda model: (
+        PROVIDER_ORDER.index(model.family),
+        -sum(level.sum_total for level in model.levels),
+        model.model,
+    )))
+
+
+def build_reasoning_report(
+    store: TelemetryStore, now: datetime, *, days: int | None = None,
+    baseline: str = DEFAULT_BASELINE_LEVEL, provider: str = "all",
+) -> ReasoningReport:
+    baseline = normalize_reasoning_level(baseline) or DEFAULT_BASELINE_LEVEL
+    if days is None:
+        rows = store.all_steps()
+    else:
+        rows = store.steps_between(utc_iso(now - timedelta(days=days)), utc_iso(now))
+    if provider != "all":
+        rows = [row for row in rows if row["provider"] == provider]
+
+    step_buckets: _Buckets = defaultdict(lambda: defaultdict(list))
+    turn_accum: dict[tuple[_ModelKey, str, str, str], _Sample] = defaultdict(_Sample)
+    unlabeled_steps = ungrouped_turn_steps = 0
+    for row in rows:
+        model = (row["model"] or "").strip()
+        level = normalize_reasoning_level(row["reasoning_level"]) or extract_model_reasoning_level(model)
+        if level is None or not model or model.startswith("<"):
+            unlabeled_steps += 1
+            continue
+        raw_provider = row["provider"]
+        source = raw_provider if raw_provider in PROVIDER_KEYS else "other"
+        key = (source, model_key(model) or model)
+
+        stamp = datetime.fromisoformat(row["ts"]).astimezone(timezone.utc)
+        input_tokens = row["input_tokens"]
+        cache_read = row["cache_read_tokens"]
+        cache_creation = row["cache_creation_tokens"]
+        output = row["output_tokens"]
+        cost = step_cost(model, stamp, input_tokens, cache_read, cache_creation, output).total
+        sample = _Sample(
+            row["thinking_tokens"], output, input_tokens + cache_read + cache_creation + output, cost, 1,
+        )
+        step_buckets[key][level].append(sample)
+
+        turn = (row["user_turn_id"] or "").strip()
+        if not turn and source != "antigravity":
+            turn = (row["turn_id"] or "").strip()
+        if turn:
+            turn_accum[key, level, row["session_key"], turn].add(sample)
+        else:
+            ungrouped_turn_steps += 1
+
+    turn_buckets: _Buckets = defaultdict(lambda: defaultdict(list))
+    for (key, level, _, _), sample in turn_accum.items():
+        turn_buckets[key][level].append(sample)
+
+    return ReasoningReport(
+        generated_at=now,
+        days=days,
+        provider_filter=provider,
+        baseline_level=baseline,
+        total_steps=len(rows),
+        labeled_steps=len(rows) - unlabeled_steps,
+        unlabeled_steps=unlabeled_steps,
+        ungrouped_turn_steps=ungrouped_turn_steps,
+        per_turn=_compare_models(turn_buckets, baseline),
+        per_step=_compare_models(step_buckets, baseline),
+    )
+
+
+def _metric(value: str, ratio: float | None, *, baseline: bool, compact: bool) -> Text:
+    cell = Text(value)
+    if ratio is None:
+        cell.append(" (—)", style="dim")
+    elif not baseline:
+        delta = "" if compact else f" {(ratio - 1) * 100:+.0f}%"
+        style = ""
+        if ratio < 0.95:
+            style = "green"
+        elif ratio >= 1.5:
+            style = "red"
+        elif ratio > 1.05:
+            style = "yellow"
+        cell.append(f" ({ratio:.2f}×{delta})", style=style)
+    return cell
+
+
+def _row_cells(
+    model: ModelReasoningComparison, index: int, stats: LevelStats,
+    *, show_steps: bool, show_median: bool, compact: bool,
+) -> list[Text]:
+    baseline = stats.level == model.baseline_level
+    label = Text(stats.level, style="bold cyan" if baseline else "")
+    if baseline:
+        label.append(" (base)", style="dim")
+    count = Text(f"{stats.samples:,}")
+    if stats.samples < LOW_SAMPLE_THRESHOLD:
+        count.append("*", style="dim")
+
+    cells = [Text(model.model if index == 0 else ""), label, count]
+    if show_steps:
+        cells.append(Text(f"{stats.avg_steps_per_sample:.1f}"))
+    metrics = [
+        (format_tokens(stats.mean_thinking), stats.thinking_ratio),
+        (format_tokens(stats.mean_output), stats.output_ratio),
+    ]
+    if show_median:
+        metrics.append((format_tokens(stats.median_output), stats.median_output_ratio))
+    cost = stats.mean_cost
+    cost_text = f"${cost:.2g}" if 0 < cost < 0.01 else format_usd(cost)
+    metrics.extend([
+        (format_tokens(stats.mean_total), stats.total_ratio),
+        (cost_text, stats.cost_ratio),
+    ])
+    cells.extend(_metric(value, ratio, baseline=baseline, compact=compact) for value, ratio in metrics)
+    return cells
+
+
+def _provider_table(
+    family: str, models: list[ModelReasoningComparison], width: int, *, per_turn: bool,
+) -> Table:
+    model_width = max(5, min(max(len(model.model) for model in models), width // 4, 28))
+    level_width = max(
+        len(stats.level) + (len(" (base)") if stats.level == model.baseline_level else 0)
+        for model in models for stats in model.levels
+    )
+    level_width = max(5, min(level_width, width // 5, 20))
+    count_header = "Turns" if per_turn else "Steps"
+
+    # Width caps from the spec, then drop the redundant percent first, then the
+    # median and steps columns, until every row fits on one line.
+    layouts = dict.fromkeys(
+        (show_steps and per_turn and width >= 92, show_median and width >= 115, compact or width < 100)
+        for show_steps, show_median, compact in (
+            (True, True, False), (True, True, True), (True, False, True), (False, False, True),
+        )
+    )
+    for show_steps, show_median, compact in layouts:
+        headers = [count_header] + (["Steps/t"] if show_steps else []) + ["Think", "Output"]
+        headers += (["Med. Out"] if show_median else []) + ["Total", "Est. $"]
+        rows = [
+            _row_cells(model, index, stats, show_steps=show_steps, show_median=show_median, compact=compact)
+            for model in models for index, stats in enumerate(model.levels)
+        ]
+        widths = [
+            max(len(header), *(row[column].cell_len for row in rows))
+            for column, header in enumerate(headers, start=2)
+        ]
+        if model_width + level_width + sum(widths) + len(headers) + 1 <= width:
+            break
+
+    title = Text(family, style=PROVIDER_STYLES[family])
+    table = Table(title=title, title_justify="left", box=box.SIMPLE,
+                  padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
+    table.add_column("Model", width=model_width, overflow="fold")
+    table.add_column("Level", width=level_width, overflow="fold")
+    for header in headers:
+        table.add_column(header, justify="right")
+    for row in rows:
+        table.add_row(*row)
+    return table
+
+
+def render_reasoning_report(
+    report: ReasoningReport, width: int, *, unit: str = "turn",
+) -> list[RenderableType]:
+    window = "all time" if report.days is None else f"last {report.days} days"
+    header = Text(f"Reasoning level comparison (baseline: {report.baseline_level} = 1.00×)", style="bold")
+    header.append(f" · {window}", style="dim")
+    if report.provider_filter != "all":
+        header.append(f" · {family_label(report.provider_filter)}", style="dim")
+
+    result: list[RenderableType] = [header]
+    sections = []
+    if unit in ("turn", "both"):
+        sections.append(("Per turn", report.per_turn))
+    if unit in ("step", "both"):
+        sections.append(("Per step", report.per_step))
+
+    low_samples = False
+    for title, models in sections:
+        per_turn = title == "Per turn"
+        result.append(Text(title, style="bold"))
+        if not models:
+            message = "No labeled steps were found."
+            if per_turn and report.labeled_steps:
+                message = "No labeled steps with a turn ID were found."
+            if report.unlabeled_steps:
+                message += " Run t3-top --sync to refresh stored labels."
+            result.append(Text(message, style="dim"))
+        for family, group in groupby(models, key=lambda model: model.family):
+            provider_models = list(group)
+            result.append(_provider_table(family, provider_models, width, per_turn=per_turn))
+        low_samples |= any(stats.samples < LOW_SAMPLE_THRESHOLD for model in models for stats in model.levels)
+
+    if low_samples:
+        result.append(Text(f"* fewer than {LOW_SAMPLE_THRESHOLD} samples (noisy)", style="dim"))
+    if report.unlabeled_steps:
+        result.append(Text(f"Unlabeled steps excluded: {report.unlabeled_steps:,}", style="dim"))
+    if unit in ("turn", "both") and report.ungrouped_turn_steps:
+        result.append(Text(f"Steps without a turn ID excluded from per-turn totals: {report.ungrouped_turn_steps:,}",
+                           style="dim"))
+    return result

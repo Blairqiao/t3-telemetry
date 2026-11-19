@@ -165,6 +165,26 @@ every minute. Pools display `collecting` until there is enough data for an estim
 Claude and Codex history is reported in whole percents, so those estimates have lower
 confidence than fits from Antigravity's precise readings.
 
+## Reasoning level comparison (`--reasoning`)
+
+Run `t3-top --reasoning` to compare token usage and estimated API cost by provider,
+model, and reasoning level. Multipliers use `medium` as the baseline by default.
+Use `--baseline low` to compare against low effort, `--days 14` to restrict the
+time window, or `--provider codex` to select one provider. The provider choices
+are `all`, `claude`, `codex`, and `antigravity`. The report uses local telemetry.
+
+Claude levels come from recorded request or message effort. Codex uses rollout
+effort settings and T3 run metadata for backfilled steps. Antigravity uses
+reasoning suffixes in model names. The report counts steps without a usable label
+and excludes them from the comparisons.
+
+`--unit turn` (the default) sums model steps within user turns, so tool calls and
+follow-up requests count toward the same turn. `--unit step` compares individual
+model requests, and `--unit both` shows both views. Medians help show a typical
+sample when a few large turns raise the mean. `--json` always includes both views
+and their means, medians, totals, and ratios. A dash in text or `null` in JSON marks
+an unavailable comparison, such as a model without baseline samples.
+
 ## Command-line options
 
 | Flag | What it does |
@@ -172,11 +192,16 @@ confidence than fits from Antigravity's precise readings.
 | *(none)* | Live dashboard. |
 | `QUERY` | Open a thread by ID prefix, native session ID prefix, or title substring. |
 | `--once` | Print one snapshot of the latest (or queried) thread and exit. |
-| `--json` | Print the thread telemetry as JSON and exit. Combine with `--list` or `--sessions`. |
+| `--json` | Print JSON and exit. Works with thread telemetry, `--list`, `--sessions`, `--limits`, `--quota`, and `--reasoning`. |
 | `--list` | List recent T3 threads with totals and exit. |
 | `--sessions` | List native sessions in the store (T3, CLI and SDK) and exit. |
 | `--limits` | Print each provider account's current 5-hour and weekly usage windows and exit. Combine with `--json`. |
 | `--quota` | Estimate per-model subscription quota use and show headroom. Combine with `--json`. |
+| `--reasoning` | Compare per-model token usage and estimated API cost by reasoning level. |
+| `--days N` | Limit the reasoning report to the last N days. |
+| `--unit turn\|step\|both` | Choose the aggregation unit for reasoning report text output. |
+| `--baseline LEVEL` | Set the reasoning level used for comparison. Defaults to `medium`. |
+| `--provider PROVIDER` | Filter the reasoning report by provider. Defaults to `all`. |
 | `--quota-poll` | Record quota readings every 60 seconds without the dashboard. |
 | `--offline` | Run offline: disable live 5h and weekly limits from `agy`, `claude`, or `codex` (env: `T3_TELEMETRY_OFFLINE=1`). |
 | `--sync` | Sync the store once, print counts, and exit. |

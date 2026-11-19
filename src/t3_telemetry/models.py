@@ -74,6 +74,7 @@ class ModelStep:
     model: str | None = None
     provider: str | None = None
     turn_key: str | None = None
+    user_turn_index: int | None = None
 
     @property
     def kind(self) -> str:
@@ -181,6 +182,20 @@ class ConversationTelemetry:
             return 0
         last = self.steps[-1]
         return last.input_tokens + last.cache_read_tokens + last.output_tokens
+
+
+@dataclass(slots=True)
+class ProviderRunRecord:
+    """A single run recorded in orchestration_v2_projection_runs."""
+
+    run_id: str
+    thread_id: str
+    provider_thread_id: str | None
+    ordinal: int
+    requested_at: str | None
+    completed_at: str | None
+    model: str | None = None
+    thinking_level: str | None = None
 
 
 @dataclass(slots=True)

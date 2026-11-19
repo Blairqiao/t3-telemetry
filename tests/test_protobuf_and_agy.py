@@ -665,3 +665,25 @@ def test_malformed_result_line_consumes_its_slot(tmp_path: Path):
     tel = read_agy_conversation(conv_id, tmp_path)
     assert tel.child_native_ids == []
     assert tel.launches == []
+
+
+@pytest.mark.parametrize(("user_indices", "expected"), [
+    ([0, 10], [1, 1, 2, 2]),
+    ([2, 10], [0, 1, 2, 2]),
+    ([], [1, 1, 1, 1]),
+])
+def test_read_agy_conversation_groups_inferences_by_user_input(tmp_path, user_indices, expected):
+    native_id = "test-conversation"
+    conv_dir = tmp_path / "conversations"
+    conv_dir.mkdir()
+    conn = sqlite3.connect(conv_dir / f"{native_id}.db")
+    with conn:
+        conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, metadata BLOB)")
+        conn.executemany("INSERT INTO steps VALUES (?, ?, 3, NULL)", [
+            *((index, 14) for index in user_indices), (1, 15), (3, 17), (11, 15), (13, 15),
+        ])
+    conn.close()
+
+    conv = read_agy_conversation(native_id, tmp_path)
+    assert [step.step_index for step in conv.steps] == [1, 3, 11, 13]
+    assert [step.user_turn_index for step in conv.steps] == expected

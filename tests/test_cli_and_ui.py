@@ -2936,3 +2936,80 @@ def test_quota_cli_prints_offline_json(tmp_path, capsys, monkeypatch):
     assert payload["fits"] == payload["collecting"] == payload["headroom"] == []
     assert payload["unmapped_steps"] == 0
     assert not output.err
+
+
+@pytest.fixture
+def reasoning_cli_args(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("reasoning report with --no-store must read the saved steps without syncing or polling")
+
+    monkeypatch.setattr("t3_telemetry.cli.default_poller", unexpected_call)
+    monkeypatch.setattr("t3_telemetry.cli.LimitsReader", unexpected_call)
+    monkeypatch.setattr("t3_telemetry.cli.Collector", unexpected_call)
+    db = tmp_path / "store.db"
+    store = TelemetryStore(db)
+    try:
+        store.upsert_sessions([
+            SessionRecord("codex", "codex", "codex"),
+            SessionRecord("claude", "claude", "claude"),
+        ])
+        now = datetime.now(timezone.utc)
+        recent = utc_iso(now - timedelta(hours=1))
+        older = utc_iso(now - timedelta(days=2))
+        store.upsert_steps([
+            StepRecord("codex", "old", older, "gpt-6.2-sol", reasoning_level="low", turn_id="old"),
+            StepRecord("codex", "low", recent, "gpt-6.2-sol", output_tokens=200,
+                       reasoning_level="low", turn_id="low"),
+            StepRecord("codex", "high", recent, "gpt-6.2-sol", output_tokens=400,
+                       reasoning_level="high", turn_id="high"),
+            StepRecord("claude", "medium", recent, "claude-sonnet-5-5", output_tokens=500,
+                       reasoning_level="medium", turn_id="medium"),
+        ])
+    finally:
+        store.close()
+    return ["--reasoning", "--no-store", "--store", str(db), "--t3-dir", str(tmp_path)]
+
+
+def test_reasoning_cli_renders_text(reasoning_cli_args, capsys):
+    assert main(reasoning_cli_args) == 0
+    output = capsys.readouterr().out
+    assert "baseline: medium = 1.00×" in output
+    assert "Per turn" in output and "Per step" not in output
+    assert "gpt-6.2-sol" in output and "claude-sonnet-5-5" in output
+
+
+def test_reasoning_cli_renders_both_units_with_filters(reasoning_cli_args, capsys):
+    assert main([*reasoning_cli_args, "--unit", "both", "--provider", "codex", "--baseline", "low",
+                 "--days", "1"]) == 0
+    output = capsys.readouterr().out
+    assert "baseline: low = 1.00×" in output and "last 1 days · Codex" in output
+    assert "Per turn" in output and "Per step" in output
+    assert output.count("2.00×") >= 2
+    assert "Claude" not in output
+
+
+def test_reasoning_cli_json_always_contains_both_units(reasoning_cli_args, capsys):
+    assert main([*reasoning_cli_args, "--json", "--unit", "step"]) == 0
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+    assert payload["generated_at"].endswith("Z")
+    assert payload["provider_filter"] == "all" and payload["baseline_level"] == "medium"
+    assert payload["total_steps"] == 4
+    for unit in ("per_turn", "per_step"):
+        assert [model["provider"] for model in payload[unit]] == ["claude", "codex"]
+        assert payload[unit][1]["levels"][0]["output_ratio"] is None
+    assert not output.err
+
+
+def test_reasoning_cli_rejects_nonpositive_days(tmp_path, capsys):
+    db = tmp_path / "store.db"
+    assert main(["--reasoning", "--days", "0", "--json", "--store", str(db)]) == 2
+    output = capsys.readouterr()
+    assert output.err == "t3-top: --days must be a positive integer\n"
+    assert not output.out
+    assert not db.exists()
