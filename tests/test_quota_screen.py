@@ -338,7 +338,13 @@ def test_quota_pool_entries_cluster_by_provider_and_show_idle():
 def test_run_live_loop_home_limits_round_trip(tmp_path: Path):
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
-    quota_cache = QuotaCache(reader=lambda _d: report, background=False)
+    quota_reads = []
+
+    def read_quota(directory):
+        quota_reads.append(directory)
+        return report
+
+    quota_cache = QuotaCache(reader=read_quota, background=False)
     usage_cache = SimpleNamespace(
         report=None,
         built_at=None,
@@ -361,14 +367,19 @@ def test_run_live_loop_home_limits_round_trip(tmp_path: Path):
         def update(self, frame, refresh=True):
             frames.append(frame)
 
-    keys = iter(["4", "L", "ENTER", "TAB", "S", "ESC", "ESC", "q"])
+    keys = iter(["4", "L", "ENTER", "TAB", "S", None, "ESC", "ESC", "q"])
 
     class FakeAdapter(TerminalAdapter):
         def read_key(self, timeout: float):
-            return next(keys, None)
+            key = next(keys)
+            if key is None:
+                self.resized = True
+            return key
+
+        resized = False
 
         def size(self):
-            return (36, 120)
+            return (24, 60) if self.resized else (36, 120)
 
     args = Namespace(
         interval=0.5,
@@ -389,6 +400,7 @@ def test_run_live_loop_home_limits_round_trip(tmp_path: Path):
         _quota_cache=quota_cache,
     )
     assert code == 0
+    assert quota_reads == [tmp_path]
     rendered = [_render(f, 120, 36) for f in frames]
     assert any("Home › Limits ›" in text and "gemini-4-hydrogen" in text for text in rendered)
     assert any("E/Enter quota" in text for text in rendered)
@@ -422,3 +434,23 @@ def test_format_quota_cost():
 
     # r2 <= 0
     assert format_quota_cost(fit_bad_r2, m_valid, 1.0) == "—"
+
+
+def test_narrow_account_keeps_full_model_metrics_reachable():
+    from dataclasses import replace
+
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    report = _sample_report(now)
+    account = "antigravity_gemini_main"
+    fit = next(fit for fit in report.fits if fit.instance_id == account)
+    report = replace(report, fits=[*report.fits, replace(fit, pool="argon", win="weekly")])
+    nav = NavigationState(quota_view=True, quota_account=account, quota_focus="detail",
+                          quota_pool_key=(account, "gemini", "5h"), quota_expanded=True)
+    nav.quota_account_label = account
+    first = _render(_browser_frame([], None, nav, 24, 60, quota=report, now=now), 60, 24)
+    assert "● gemini" in first and "● argon" in first
+    assert "gemini-4-hydrogen" in first and "Tokens/100%" in first
+    assert nav.quota_max_detail_scroll > 0
+    nav.move(nav.quota_max_detail_scroll)
+    last = _render(_browser_frame([], None, nav, 24, 60, quota=report, now=now), 60, 24)
+    assert "Implied $/1M" in last and "Per-token-kind rates" in last
