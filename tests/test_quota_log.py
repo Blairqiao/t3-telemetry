@@ -5,7 +5,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from t3_telemetry.limits import Observation
-from t3_telemetry.quota_log import QuotaReading, ingest_quota_files, readings_from_observation
+from t3_telemetry.quota_log import (
+    QuotaReading, ingest_quota_files, readings_from_observation, record_observation,
+)
 from t3_telemetry.store import TelemetryStore, utc_iso
 
 
@@ -99,4 +101,17 @@ def test_ingest_quota_files_backfills_and_resumes_after_reopen(tmp_path):
     assert ingest_quota_files(store, t3_dir, [codex_dir]) == 2
     assert store.get_quota_file(rollout)[2] == rollout.stat().st_size
     assert len(store.quota_readings()) == 10
+    store.close()
+
+
+def test_record_observation_prefers_attached_buckets(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    bucket = QuotaReading("agy-main", "argon", "weekly", 0.12, WEEKLY_RESET, NOW, "agy_poll", "argon-weekly")
+    obs = Observation(0.8, FIVE_HOUR_RESET, NOW, readings=(bucket,))
+    assert record_observation(store, "agy-main", obs) == 1
+    assert record_observation(store, "codex", Observation(0.24, FIVE_HOUR_RESET, NOW)) == 1
+    assert [(r["instance_id"], r["pool"], r["win"], r["source"], r["bucket_id"]) for r in store.quota_readings()] == [
+        ("agy-main", "argon", "weekly", "agy_poll", "argon-weekly"),
+        ("codex", "all", "5h", "live", None),
+    ]
     store.close()

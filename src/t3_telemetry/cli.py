@@ -30,7 +30,8 @@ from datetime import datetime, timezone, timedelta
 from t3_telemetry.usage import filter_period_stats, period_spark, PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, PERIODS, node_cost, read_store_usage_report, stats_for_node
 from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
-from t3_telemetry.limits import LimitRow, LimitsReader
+from t3_telemetry.limits import LimitRow, LimitsReader, Observation
+from t3_telemetry.quota_log import ingest_quota_files, record_observation
 from t3_telemetry.store import TelemetryStore, session_rows
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state
 from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_thread_node, resolve_thread_node, list_root_nodes
@@ -110,6 +111,7 @@ from t3_telemetry.period_screen import (
 
 
 LIMITS_REFRESH_SECONDS = 15.0
+QUOTA_POLL_SECONDS = 60
 
 
 def validate_positive_interval(value: str) -> float:
@@ -174,6 +176,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sync", action="store_true", help="Sync the telemetry store once and exit.")
     parser.add_argument("--sessions", action="store_true", help="List recent native sessions from the telemetry store and exit.")
     parser.add_argument("--limits", action="store_true", help="Print each provider's current 5-hour and weekly usage windows and exit.")
+    parser.add_argument("--quota-poll", action="store_true",
+                        help="Record 5h and weekly quota readings every 60 seconds until Ctrl-C, without the TUI.")
     parser.add_argument("--offline", action="store_true", help="Make no network requests: no live 5h or weekly limits from agy, claude or codex. Env: T3_TELEMETRY_OFFLINE=1.")
     return parser
 
@@ -282,7 +286,10 @@ def run_live_loop(
     poller = _agy_poller
     # Test-driven loops (_adapter or _max_iterations) never start the real CLIs.
     if poller is None and _adapter is None and _max_iterations is None and not offline_mode(args.offline):
-        poller = default_poller(t3_dir)
+        if args.no_store:
+            poller = default_poller(t3_dir)
+        else:
+            poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
     limits_reader = LimitsReader(t3_dir, agy=poller)
     limits_version = -1
     limits: list[LimitRow] | None = None
@@ -977,12 +984,59 @@ def _assemble_frame(header, body_panel: Panel, footer) -> Layout:
     return layout
 
 
+def run_quota_poll(
+    store: TelemetryStore, poller: AgyQuotaPoller | None, t3_dir: Path, *,
+    sleep: Callable[[float], None] = time.sleep,
+    max_rounds: int | None = None,
+    out: Callable[[str], None] = print,
+) -> int:
+    """Ingest file history and poll the live accounts once per round."""
+    live_inserted = 0
+
+    def on_result(instance: str, obs: Observation) -> None:
+        nonlocal live_inserted
+        live_inserted += record_observation(store, instance, obs)
+
+    if poller is None:
+        poller = default_poller(t3_dir, on_result=on_result)
+        previous_callback = None
+    else:
+        previous_callback = poller.on_result
+        poller.on_result = on_result
+    try:
+        codex_dirs = default_roots(t3_dir).codex_dirs
+        rounds = 0
+        while max_rounds is None or rounds < max_rounds:
+            live_inserted = 0
+            historical_inserted = ingest_quota_files(store, t3_dir, codex_dirs)
+            poller.poll_once()
+            out(f"{datetime.now():%H:%M:%S} recorded {historical_inserted + live_inserted} readings")
+            rounds += 1
+            if max_rounds is None or rounds < max_rounds:
+                sleep(QUOTA_POLL_SECONDS)
+        return 0
+    finally:
+        poller.on_result = previous_callback
+
+
 def main(argv: list[str] | None = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
     t3_dir = paths.t3_dir(args.t3_dir)
+    if args.quota_poll:
+        if offline_mode(args.offline):
+            print("t3-top: --quota-poll needs network access (drop --offline)", file=sys.stderr)
+            return 2
+        store = TelemetryStore(paths.store_path(args.store))
+        try:
+            return run_quota_poll(store, None, t3_dir, out=lambda line: print(line, flush=True))
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            store.close()
+
     console = Console()
     problem = t3_state_problem(t3_dir)
     if problem and not args.json:
@@ -990,16 +1044,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.limits:
         now = datetime.now().astimezone()
-        poller = None if offline_mode(args.offline) else default_poller(t3_dir)
-        if poller is not None:
-            poller.poll_once()
-        rows = LimitsReader(t3_dir, agy=poller).read(now)
-        if args.json:
-            print(json.dumps([r.to_dict(now) for r in rows], indent=2))
-        else:
-            for line in limit_lines(rows, now, console.width):
-                console.print(line)
-        return 0
+        offline = offline_mode(args.offline)
+        store = None if offline or args.no_store else TelemetryStore(paths.store_path(args.store))
+        try:
+            poller = None
+            if store is not None:
+                poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
+            elif not offline:
+                poller = default_poller(t3_dir)
+            if poller is not None:
+                poller.poll_once()
+            rows = LimitsReader(t3_dir, agy=poller).read(now)
+            if args.json:
+                print(json.dumps([r.to_dict(now) for r in rows], indent=2))
+            else:
+                for line in limit_lines(rows, now, console.width):
+                    console.print(line)
+            return 0
+        finally:
+            if store is not None:
+                store.close()
 
     if args.sessions or args.sync or args.list or args.json or args.once:
         store, snapshot = _synced_store(args, t3_dir)
