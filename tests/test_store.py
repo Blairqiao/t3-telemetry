@@ -170,7 +170,7 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store = TelemetryStore(path)
     assert "turn_id" in {row[1] for row in store.conn.execute("PRAGMA table_info(steps)")}
     assert store.conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
-    assert store.get_meta("schema_version") == "6"
+    assert store.get_meta("schema_version") == "7"
     store.set_file(tmp_path / "new", "claude", 1, 2, 3, None)
     store.close()
     store = TelemetryStore(path)
@@ -178,7 +178,7 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store.close()
 
 
-def test_v3_migration_drops_antigravity_files(tmp_path):
+def test_v3_migration_through_v7_clears_file_checkpoints(tmp_path):
     path = tmp_path / "v3.sqlite"
     store = TelemetryStore(path)
     store.set_file(tmp_path / "agy.db", "antigravity", 10, 20, 0, "antigravity:1")
@@ -189,8 +189,8 @@ def test_v3_migration_drops_antigravity_files(tmp_path):
 
     store = TelemetryStore(path)
     assert store.get_file(tmp_path / "agy.db") is None
-    assert store.get_file(tmp_path / "codex.jsonl") == (10, 20, 0)
-    assert store.get_meta("schema_version") == "6"
+    assert store.get_file(tmp_path / "codex.jsonl") is None
+    assert store.get_meta("schema_version") == "7"
     store.close()
 
 
@@ -217,7 +217,7 @@ def test_v4_migration_cleans_claude_and_synthetic(tmp_path):
     remaining_steps = store.steps_for(["claude:s1"])
     assert len(remaining_steps) == 1
     assert remaining_steps[0]["model"] == "claude-opus-5-5"
-    assert store.get_meta("schema_version") == "6"
+    assert store.get_meta("schema_version") == "7"
     store.close()
 
 
@@ -330,4 +330,66 @@ def test_quota_files_and_session_files_are_independent(tmp_path):
     store.set_quota_file(first, 12, 30, 10)
     assert store.get_quota_file(first) == (12, 30, 10)
     assert store.get_file(first) == (10, 20, 10)
+    store.close()
+
+
+def test_v6_migration_backfills_suffixes_and_preserves_history(tmp_path):
+    path = tmp_path / "v6.sqlite"
+    source = tmp_path / "old.db"
+    store = TelemetryStore(path)
+    key = "antigravity:1"
+    store.upsert_sessions([SessionRecord(key, "antigravity", "1")])
+    store.upsert_steps([
+        StepRecord(key, "suffix", "2026-11-01", model="gemini-3.8-flash-high", turn_id="step:1"),
+        StepRecord(key, "plain", "2026-11-02", model="gemini-4-hydrogen", input_tokens=8),
+    ])
+    store.set_file(source, "antigravity", 6, 12, 0, key)
+    with store.conn:
+        store.conn.execute("ALTER TABLE sessions DROP COLUMN reasoning_level")
+        store.conn.execute("ALTER TABLE steps DROP COLUMN reasoning_level")
+        store.conn.execute("ALTER TABLE steps DROP COLUMN user_turn_id")
+        store.conn.execute("UPDATE meta SET value='6' WHERE key='schema_version'")
+    store.close()
+
+    store = TelemetryStore(path)
+    assert store.get_meta("schema_version") == "7"
+    assert store.get_file(source) is None
+    session, = store.sessions()
+    assert (session.session_key, session.reasoning_level) == (key, None)
+    rows = store.all_steps()
+    assert [(row["event_id"], row["model"], row["reasoning_level"], row["user_turn_id"]) for row in rows] == [
+        ("suffix", "gemini-3.8-flash-high", "high", None),
+        ("plain", "gemini-4-hydrogen", None, None),
+    ]
+    assert rows[0]["turn_id"] == "step:1"
+    assert rows[1]["input_tokens"] == 8
+    store.close()
+
+
+def test_reasoning_fields_merge_and_backfill(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    key = "codex:1"
+    store.upsert_sessions([SessionRecord(key, "codex", "1", reasoning_level="low")])
+    store.upsert_sessions([SessionRecord(key, "codex", "1")])
+    assert store.sessions()[0].reasoning_level == "low"
+    store.upsert_sessions([SessionRecord(key, "codex", "1", reasoning_level="high")])
+    assert store.sessions()[0].reasoning_level == "high"
+
+    store.upsert_steps([StepRecord(key, "labeled", "2026-11-01", reasoning_level="low", user_turn_id="turn:1")])
+    store.upsert_steps([StepRecord(key, "labeled", "2026-11-01")])
+    row, = store.all_steps()
+    assert (row["reasoning_level"], row["user_turn_id"]) == ("low", "turn:1")
+    store.upsert_steps([
+        StepRecord(key, "labeled", "2026-11-01", reasoning_level="high", user_turn_id="turn:2"),
+        StepRecord(key, "bound", "2026-11-02"),
+        StepRecord("codex:unbound", "unbound", "2026-11-03"),
+    ])
+    store.replace_t3_graph([], [{"session_key": key, "thread_id": "thread"}])
+
+    assert [tuple(row) for row in store.null_reasoning_steps()] == [(key, "bound", "2026-11-02", "thread")]
+    assert store.backfill_step_reasoning([("medium", key, "bound"), ("medium", key, "labeled")]) == 1
+    assert store.null_reasoning_steps() == []
+    assert [(row["reasoning_level"], row["user_turn_id"]) for row in store.all_steps()] == [
+        ("high", "turn:2"), ("medium", None),
+    ]
     store.close()
