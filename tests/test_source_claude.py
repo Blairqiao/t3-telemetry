@@ -178,3 +178,41 @@ def test_api_request_and_synthetic_handling(tmp_path):
     assert result.steps[0].model == "claude-opus-5-5"
     assert result.sessions[0].model == "claude-opus-5-5"
 
+
+
+def test_reasoning_priority_and_duplicate_chunks_for_subagent(tmp_path):
+    path = tmp_path / "parent" / "subagents" / "agent-child.jsonl"
+    path.parent.mkdir(parents=True)
+    ts = "2026-11-03T22:08:01Z"
+    path.write_bytes(b"".join(line(entry) for entry in [
+        assistant("a", ts, {"input_tokens": 1}, [], perTurnEffort=" Med ", effort="high"),
+        assistant("a", ts, {"output_tokens": 2}, []),
+        assistant("b", ts, {"input_tokens": 3}, [], perTurnEffort=" ", effort="very_high"),
+        assistant("c", ts, {"input_tokens": 4}, [], perTurnEffort="low", effort=None),
+    ]))
+
+    result = parse_claude_file(path)
+    assert [(step.event_id, step.reasoning_level) for step in result.steps] == [
+        ("a", "medium"), ("b", "xhigh"), ("c", "low"),
+    ]
+    assert result.sessions[0].reasoning_level == "low"
+
+
+@pytest.mark.parametrize(("params", "level"), [
+    ({"output_config": {"effort": "HIGH"}, "effort": "low", "thinking": {"type": "disabled"}}, "high"),
+    ({"output_config": {"effort": " "}, "effort": "med"}, "medium"),
+    ({"output_config": False, "thinking": {"type": "disabled"}}, "none"),
+])
+def test_api_request_reasoning_and_resume(tmp_path, params, level):
+    path = tmp_path / "session.jsonl"
+    ts = "2026-11-03T22:08:01Z"
+    path.write_bytes(line({"type": "api-request", "params": params}))
+    first = parse_claude_file(path)
+    assert first.sessions[0].reasoning_level == level
+
+    with path.open("ab") as stream:
+        stream.write(line(assistant("a", ts, {"output_tokens": 2}, [])))
+    full = parse_claude_file(path)
+    resumed = parse_claude_file(path, first.offset, reasoning_level=level)
+    assert full.steps == resumed.steps
+    assert resumed.steps[0].reasoning_level == resumed.sessions[0].reasoning_level == level

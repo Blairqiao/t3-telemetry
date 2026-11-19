@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from t3_telemetry.reasoning import normalize_reasoning_level
 from t3_telemetry.sources._jsonl import read_jsonl
 from t3_telemetry.store import (
     MAX_ITEM_CHARS, MAX_TEXT_CHARS, ItemRecord, ParseResult, SessionRecord,
@@ -46,7 +47,9 @@ def _tool_item(name: str, inputs: object) -> tuple[str, str]:
     return kind, value if isinstance(value, str) else ""
 
 
-def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None) -> ParseResult:
+def parse_claude_file(
+    path: Path, offset: int = 0, *, turn_id: str | None = None, reasoning_level: str | None = None,
+) -> ParseResult:
     path = Path(path)
     subagent = path.parent.name == "subagents" and path.stem.startswith("agent-")
     native_id = f"{path.parent.parent.name}/{path.stem}" if subagent else path.stem
@@ -75,6 +78,7 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
     current_turn = turn_id
     seq_base = offset * 1000
     api_model: str | None = None
+    api_reasoning = normalize_reasoning_level(reasoning_level)
     for offset, entry in read_jsonl(path, offset):
         if entry is None:
             continue
@@ -105,14 +109,22 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
 
         message = entry.get("message")
         entry_type = entry.get("type")
-        if entry_type == "api-request":
-            params = entry.get("params")
-            if isinstance(params, dict) and isinstance(params.get("model"), str) and params["model"]:
-                m = params["model"]
-                if not m.startswith("<"):
-                    api_model = m
-                    if not session.model or session.model.startswith("<"):
-                        session.model = m
+        params = entry.get("params")
+        if entry_type == "api-request" and isinstance(params, dict):
+            m = params.get("model")
+            if isinstance(m, str) and m and not m.startswith("<"):
+                api_model = m
+                if not session.model or session.model.startswith("<"):
+                    session.model = m
+
+            output_config = params.get("output_config")
+            level = normalize_reasoning_level(output_config.get("effort")) if isinstance(output_config, dict) else None
+            level = level or normalize_reasoning_level(params.get("effort"))
+            thinking = params.get("thinking")
+            if level is None and isinstance(thinking, dict) and thinking.get("type") == "disabled":
+                level = "none"
+            if level is not None:
+                api_reasoning = session.reasoning_level = level
 
         content = message.get("content") if isinstance(message, dict) else None
         if entry_type == "user" and not entry.get("isMeta"):
@@ -157,7 +169,8 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
         event_id = message.get("id")
         if not isinstance(usage, dict) or not isinstance(event_id, str) or ts is None:
             continue
-        tools = list(steps[event_id].tool_names) if event_id in steps else []
+        previous_step = steps.get(event_id)
+        tools = list(previous_step.tool_names) if previous_step else []
         content = message.get("content")
         if isinstance(content, list):
             for block in content:
@@ -181,6 +194,12 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
         if (msg_model is None or msg_model.startswith("<")) and in_tok == 0 and out_tok == 0 and read_tok == 0 and create_tok == 0 and not tools:
             continue
 
+        step_level = (
+            normalize_reasoning_level(entry.get("perTurnEffort"))
+            or normalize_reasoning_level(entry.get("effort"))
+            or api_reasoning
+            or (previous_step.reasoning_level if previous_step else None)
+        )
         step = StepRecord(
             session_key=session_key, event_id=event_id, ts=ts,
             model=step_model,
@@ -189,9 +208,11 @@ def parse_claude_file(path: Path, offset: int = 0, *, turn_id: str | None = None
             cache_creation_tokens=create_tok,
             output_tokens=out_tok,
             thinking_tokens=think_tok,
-            tool_names=tools, turn_id=current_turn,
+            tool_names=tools, turn_id=current_turn, reasoning_level=step_level,
         )
         steps[event_id] = step
+        if step_level is not None:
+            session.reasoning_level = step_level
         if step_model and not step_model.startswith("<"):
             session.model = step_model
 
