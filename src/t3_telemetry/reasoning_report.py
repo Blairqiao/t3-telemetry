@@ -246,59 +246,79 @@ def _metric(value: str, ratio: float | None, *, baseline: bool, compact: bool) -
     return cell
 
 
+def _row_cells(
+    model: ModelReasoningComparison, index: int, stats: LevelStats,
+    *, show_steps: bool, show_median: bool, compact: bool,
+) -> list[Text]:
+    baseline = stats.level == model.baseline_level
+    label = Text(stats.level, style="bold cyan" if baseline else "")
+    if baseline:
+        label.append(" (base)", style="dim")
+    count = Text(f"{stats.samples:,}")
+    if stats.samples < LOW_SAMPLE_THRESHOLD:
+        count.append("*", style="dim")
+
+    cells = [Text(model.model if index == 0 else ""), label, count]
+    if show_steps:
+        cells.append(Text(f"{stats.avg_steps_per_sample:.1f}"))
+    metrics = [
+        (format_tokens(stats.mean_thinking), stats.thinking_ratio),
+        (format_tokens(stats.mean_output), stats.output_ratio),
+    ]
+    if show_median:
+        metrics.append((format_tokens(stats.median_output), stats.median_output_ratio))
+    cost = stats.mean_cost
+    cost_text = f"${cost:.2g}" if 0 < cost < 0.01 else format_usd(cost)
+    metrics.extend([
+        (format_tokens(stats.mean_total), stats.total_ratio),
+        (cost_text, stats.cost_ratio),
+    ])
+    cells.extend(_metric(value, ratio, baseline=baseline, compact=compact) for value, ratio in metrics)
+    return cells
+
+
 def _provider_table(
     family: str, models: list[ModelReasoningComparison], width: int, *, per_turn: bool,
 ) -> Table:
-    show_steps = per_turn and width >= 92
-    show_median = width >= 115
-    title = Text(family, style=PROVIDER_STYLES[family])
-    table = Table(title=title, title_justify="left", box=box.SIMPLE,
-                  padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
-    model_width = min(max(len(model.model) for model in models), width // 4, 28)
+    model_width = max(5, min(max(len(model.model) for model in models), width // 4, 28))
     level_width = max(
         len(stats.level) + (len(" (base)") if stats.level == model.baseline_level else 0)
         for model in models for stats in model.levels
     )
-    table.add_column("Model", width=max(5, model_width), overflow="fold")
-    table.add_column("Level", width=max(5, min(level_width, width // 5, 20)), overflow="fold")
-    table.add_column("Turns" if per_turn else "Steps", justify="right")
-    if show_steps:
-        table.add_column("Steps/t", justify="right")
-    table.add_column("Think", justify="right")
-    table.add_column("Output", justify="right")
-    if show_median:
-        table.add_column("Med. Out", justify="right")
-    table.add_column("Total", justify="right")
-    table.add_column("Est. $", justify="right")
+    level_width = max(5, min(level_width, width // 5, 20))
+    count_header = "Turns" if per_turn else "Steps"
 
-    for model in models:
-        for index, stats in enumerate(model.levels):
-            baseline = stats.level == model.baseline_level
-            label = Text(stats.level, style="bold cyan" if baseline else "")
-            if baseline:
-                label.append(" (base)", style="dim")
-            count = Text(f"{stats.samples:,}")
-            if stats.samples < LOW_SAMPLE_THRESHOLD:
-                count.append("*", style="dim")
+    # Width caps from the spec, then drop the redundant percent first, then the
+    # median and steps columns, until every row fits on one line.
+    layouts = dict.fromkeys(
+        (show_steps and per_turn and width >= 92, show_median and width >= 115, compact or width < 100)
+        for show_steps, show_median, compact in (
+            (True, True, False), (True, True, True), (True, False, True), (False, False, True),
+        )
+    )
+    for show_steps, show_median, compact in layouts:
+        headers = [count_header] + (["Steps/t"] if show_steps else []) + ["Think", "Output"]
+        headers += (["Med. Out"] if show_median else []) + ["Total", "Est. $"]
+        rows = [
+            _row_cells(model, index, stats, show_steps=show_steps, show_median=show_median, compact=compact)
+            for model in models for index, stats in enumerate(model.levels)
+        ]
+        widths = [
+            max(len(header), *(row[column].cell_len for row in rows))
+            for column, header in enumerate(headers, start=2)
+        ]
+        if model_width + level_width + sum(widths) + len(headers) + 1 <= width:
+            break
 
-            cells = [Text(model.model if index == 0 else ""), label, count]
-            if show_steps:
-                cells.append(Text(f"{stats.avg_steps_per_sample:.1f}"))
-            metrics = [
-                (format_tokens(stats.mean_thinking), stats.thinking_ratio),
-                (format_tokens(stats.mean_output), stats.output_ratio),
-            ]
-            if show_median:
-                metrics.append((format_tokens(stats.median_output), stats.median_output_ratio))
-            cost = stats.mean_cost
-            cost_text = f"${cost:.2g}" if 0 < cost < 0.01 else format_usd(cost)
-            metrics.extend([
-                (format_tokens(stats.mean_total), stats.total_ratio),
-                (cost_text, stats.cost_ratio),
-            ])
-            cells.extend(_metric(value, ratio, baseline=baseline, compact=width < 100)
-                         for value, ratio in metrics)
-            table.add_row(*cells)
+    title = Text(family, style=PROVIDER_STYLES[family])
+    table = Table(title=title, title_justify="left", box=box.SIMPLE,
+                  padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
+    table.add_column("Model", width=model_width, overflow="fold")
+    table.add_column("Level", width=level_width, overflow="fold")
+    for header in headers:
+        table.add_column(header, justify="right")
+    for row in rows:
+        table.add_row(*row)
     return table
 
 
