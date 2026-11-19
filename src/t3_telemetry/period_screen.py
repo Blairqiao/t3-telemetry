@@ -146,9 +146,10 @@ def period_frame(
     p = usage.period(nav.period, nav.period_offset, nav.home_provider) if usage is not None else None
     window_label = p.window.label if p is not None else PERIOD_LABELS[nav.period]
     panel_title = provider_tabs_title(nav)
-    panel_title.append("· ", style="dim")
-    panel_title.append(window_label, style="bold cyan")
-    panel_title.append(" ")
+    if panel_title.cell_len + len(window_label) + 3 <= width - 6:
+        panel_title.append("· ", style="dim")
+        panel_title.append(window_label, style="bold cyan")
+        panel_title.append(" ")
     body_panel = Panel(
         Group(*_period_body(usage, nav, inner_height, inner_width, today)),
         title=panel_title,

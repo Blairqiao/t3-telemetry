@@ -687,8 +687,6 @@ class TelemetryBrowser:
             nav.history_open = True
             nav.history_scroll = 0
         elif key in HOME_PROVIDER_KEYS and not (nav.stack or nav.quota_view or nav.reasoning_view):
-            nav.quota_view = False
-            nav.reasoning_view = False
             nav.home_provider = HOME_PROVIDER_KEYS[key]
             nav.list_scroll = 0
             nav.selected_id = None

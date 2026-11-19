@@ -489,16 +489,16 @@ def test_home_footer_keys():
 
     # 1. Usage focused at width 140
     nav_usage = NavigationState(home_focus="usage")
-    assert _footer_line(nav_usage, None, 140).plain == "1-4 provider  L limits  Tab chats  A/D period  E/Enter open  $ cost  q quit"
+    assert _footer_line(nav_usage, None, 140).plain == "L limits  Tab chats  E/Enter open  A/D period  1-4 provider  $ cost  q quit"
 
     # 2. Chats focused, T3 at width 140 (shows inspector) and width 90 (omits inspector)
     nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "1-4 provider  L limits  Tab usage  W/S move  E/Enter open  V history  I inspector  $ cost  q quit"
+    assert foot_140 == "L limits  Tab usage  E/Enter open  W/S move  V history  I inspector  1-4 provider  $ cost  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
     assert "I inspector" not in foot_90
-    assert foot_90 == "1-4 provider  L limits  Tab usage  W/S move  E/Enter open  V history  $ cost  q quit"
+    assert foot_90 == "L limits  Tab usage  E/Enter open  W/S move  V history  1-4 provider  $ cost  q quit"
 
 
 
@@ -2633,32 +2633,29 @@ def test_home_header_parts_and_dropping():
 
 
 def test_provider_tabs_title():
-    from t3_telemetry.cli import _provider_tabs_title
+    from t3_telemetry.cli import _footer_line, _provider_tabs_title
     from t3_telemetry.tui import NavigationState
 
     nav_all = NavigationState(home_provider="all")
     title_all = _provider_tabs_title(nav_all)
-    assert title_all.plain == " 1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 Quota │ 6 Reasoning "
+    assert title_all.plain == " 1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity "
 
     nav_claude = NavigationState(home_provider="claude")
     title_claude = _provider_tabs_title(nav_claude)
-    assert title_claude.plain == " 1 All │ 2 ● Claude │ 3 Codex │ 4 Antigravity │ 5 Quota │ 6 Reasoning "
+    assert title_claude.plain == " 1 All │ 2 ● Claude │ 3 Codex │ 4 Antigravity "
 
     nav_codex = NavigationState(home_provider="codex")
     title_codex = _provider_tabs_title(nav_codex)
-    assert title_codex.plain == " 1 All │ 2 Claude │ 3 ● Codex │ 4 Antigravity │ 5 Quota │ 6 Reasoning "
+    assert title_codex.plain == " 1 All │ 2 Claude │ 3 ● Codex │ 4 Antigravity "
 
     nav_agy = NavigationState(home_provider="antigravity")
     title_agy = _provider_tabs_title(nav_agy)
-    assert title_agy.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 ● Antigravity │ 5 Quota │ 6 Reasoning "
+    assert title_agy.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 ● Antigravity "
 
-    nav_quota = NavigationState(home_provider="claude", quota_view=True)
-    title_quota = _provider_tabs_title(nav_quota)
-    assert title_quota.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 ● Quota │ 6 Reasoning "
-
-    nav_reasoning = NavigationState(home_provider="claude", reasoning_view=True)
-    title_reasoning = _provider_tabs_title(nav_reasoning)
-    assert title_reasoning.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 Quota │ 6 ● Reasoning "
+    for nav in (NavigationState(), NavigationState(home_focus="usage")):
+        footer = _footer_line(nav, None, 60).plain
+        assert "L limits" in footer and "E/Enter open" in footer
+    assert "V history" in _footer_line(NavigationState(), None, 60).plain
 
 
 def test_browser_frame_home_header_and_provider_tabs():

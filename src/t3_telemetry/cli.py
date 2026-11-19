@@ -768,18 +768,20 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         details = "M compact" if nav.reasoning_expanded else "M stats"
         keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
     elif nav.period and not nav.stack:
-        models = "M fewer models" if nav.models_expanded else "M models"
+        models = "" if nav.period_focus == "models" else ("M fewer models  " if nav.models_expanded else "M models  ")
+        cycle = "Tab period" if width < 72 else "Tab day/week/month"
         switch = "F threads" if nav.period_focus == "models" else "F models"
         action = "E/Enter effort" if nav.period_focus == "models" else "E/Enter open"
-        keys = f"{switch}  {action}  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  {money}  {models}  G split  q quit"
+        keys = f"{switch}  {action}  W/S move  Esc home  {cycle}  A/D dates  1-4 provider  T now  {money}  {models}G split  q quit"
     elif nav.limits_focus:
-        keys = "E/Enter quota  W/S move  Esc back  L back  1-4 provider"
+        next_focus = "chats" if nav.home_focus == "usage" else "usage"
+        keys = f"E/Enter quota  W/S move  Esc back  Tab {next_focus}  L back  1-4 provider"
     else:
         if nav.home_focus == "usage":
-            keys = f"1-4 provider  L limits  Tab chats  A/D period  E/Enter open  {money}  q quit"
+            keys = f"L limits  Tab chats  E/Enter open  A/D period  1-4 provider  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"1-4 provider  L limits  Tab usage  W/S move  E/Enter open  V history{inspector}  {money}  q quit"
+            keys = f"L limits  Tab usage  E/Enter open  W/S move  V history{inspector}  1-4 provider  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -787,6 +789,8 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
 
     items = keys.split("  ")
     for i, item in enumerate(items):
+        if not nav.stack and foot.cell_len + len(item) + (2 if i else 0) > width:
+            break
         if i > 0:
             foot.append("  ")
         parts = item.split(" ", 1)
@@ -841,9 +845,13 @@ def _home_model_label(chat, width: int | None = None) -> Text:
     model = history.starting_model if has_starter else chat.model
     family = family_label(provider)
     others = [family_label(key) for key in history.providers if key != (provider or "other")] if history else []
+    pill = model_pill(model, family)
     if not others:
-        return _fit(model_pill(model or family, family), width) if width is not None else model_pill(model or family, family)
-    leading = Text(short_model(model) if model else family, style=model_pill(model, family).style)
+        label = pill if model else Text(family, style=pill.style)
+        if width is not None and label.cell_len > width and not model and family == "Antigravity":
+            label = Text("Antig.", style=pill.style)
+        return _fit(label, width) if width is not None else label
+    leading = Text(short_model(model) if model else family, style=pill.style)
     suffix = "+" + "+".join(others)
     if width is not None and leading.cell_len + len(suffix) > width:
         suffix = suffix.replace("Antigravity", "Antig.")
@@ -1020,13 +1028,13 @@ def _limit_summary(account, entries, now, *, report_only):
                 continue
         current.append(reading)
     if not current:
-        return ""
+        return []
     forecast = min((h for h in current if h.blocks_at and now < h.blocks_at < h.resets_at),
                    key=lambda h: h.blocks_at, default=None)
-    windows = " · ".join(f"{h.pool}/{h.win} {max(0, 1 - h.used):.0%} left" for h in current)
+    details = [f"{h.pool}/{h.win} {max(0, 1 - h.used):.0%} left" for h in current]
     if forecast:
-        windows = f"{forecast.pool}/{forecast.win} blocks {forecast.blocks_at.astimezone(now.tzinfo):%a %H:%M} · {windows}"
-    return windows
+        details.insert(0, f"{forecast.pool}/{forecast.win} blocks {forecast.blocks_at.astimezone(now.tzinfo):%a %H:%M}")
+    return details
 
 
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None, quota=None, quota_refreshing=False):
@@ -1046,14 +1054,18 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     accounts = _limit_accounts(limits, quota, nav.home_provider)
     nav.sync_limits([row.instance_id for row in accounts])
     limit_width = inner_width - 4 - (2 if nav.limits_focus else 0)
-    limit_rows = limit_lines(accounts, now, limit_width)
     live_ids = {row.instance_id for row in limits or ()}
-    if quota:
-        for account, row in zip(accounts, limit_rows):
-            summary = _limit_summary(account, quota_pool_entries(quota, instance_id=account.instance_id),
-                                     now, report_only=account.instance_id not in live_ids)
-            if summary and row.cell_len + 3 + len(summary) <= limit_width:
-                row.append(" · " + summary, style="dim")
+    summaries = [
+        _limit_summary(account, quota_pool_entries(quota, instance_id=account.instance_id),
+                       now, report_only=account.instance_id not in live_ids)
+        for account in accounts
+    ] if quota and limit_width >= 88 else []
+    summary_width = min(35, max((len(parts[0]) + 3 for parts in summaries if parts), default=0))
+    limit_rows = limit_lines(accounts, now, limit_width - summary_width)
+    for row, details in zip(limit_rows, summaries):
+        for detail in details:
+            if row.cell_len + 3 + len(detail) <= limit_width:
+                row.append(" · " + detail, style="dim")
     if nav.limits_focus:
         visible = max(1, inner_height - 2)
         index = nav.limit_ids.index(nav.limit_id) if nav.limit_id in nav.limit_ids else 0

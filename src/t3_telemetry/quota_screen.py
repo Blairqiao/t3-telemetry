@@ -1,4 +1,4 @@
-"""Tab 5 (Quota) screen body and frame."""
+"""Account quota report body and frame."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from t3_telemetry.ui import (
     renderable_lines,
     section_rule,
     short_model,
+    wrap_cells,
 )
 
 PoolKey = tuple[str, str, str]
@@ -159,6 +160,8 @@ def _build_pools_table(
     show_header: bool,
     width: int,
     now: datetime,
+    *,
+    account_scoped: bool = False,
 ) -> Table:
     table = Table(
         box=None,
@@ -169,15 +172,16 @@ def _build_pools_table(
         show_edge=False,
         header_style="dim",
     )
-    show_provider = width >= 92
+    show_provider = width >= 92 and not account_scoped
     show_burn = width >= 92
     show_blocks = width >= 76
-    bar_w = 8 if width >= 126 else 6
+    bar_w = 8 if width >= 126 else 4 if account_scoped and width < 66 else 6
     compact_names = width < 130
 
     if show_provider:
         table.add_column("Provider", no_wrap=True)
-    table.add_column("Pool" if show_provider else "", ratio=2, no_wrap=True, overflow="ellipsis")
+    table.add_column("Pool", ratio=2, min_width=10 if account_scoped else None,
+                     no_wrap=True, overflow="ellipsis")
     table.add_column("Win", justify="left", no_wrap=True)
     table.add_column("Used", justify="left", no_wrap=True)
     table.add_column("Resets", justify="right", no_wrap=True)
@@ -203,7 +207,8 @@ def _build_pools_table(
         name = Text(no_wrap=True)
         name.append("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
         name.append("● ", style=dot_style)
-        label = _pool_base_label(entry.instance_id, entry.pool, compact=compact_names, omit_all=show_provider)
+        label = (entry.pool if account_scoped else
+                 _pool_base_label(entry.instance_id, entry.pool, compact=compact_names, omit_all=show_provider))
         name.append(label, style="" if highlighted else ("bold" if entry.fit else "dim"))
 
         win_label = "wk" if entry.win == "weekly" and width < 126 else entry.win
@@ -259,6 +264,8 @@ def _build_pools_table(
         else:
             rows = entry.collecting_rows or 0
             fit_text = "idle (no Δ)" if rows >= 5 else f"collecting ({rows}/5)"
+            if account_scoped and width < 66:
+                fit_text = "idle" if rows >= 5 else f"{rows}/5 rows"
             fit_cell = Text(fit_text, style="" if highlighted else "dim")
 
         cells: list[Text] = (
@@ -380,6 +387,39 @@ def _build_models_table(
     return table
 
 
+def _model_fit_lines(
+    fit: PoolFit, models: list[ModelFit], headroom: Headroom | None,
+    instance: str, width: int, expanded: bool,
+) -> list[Text]:
+    if width >= 66:
+        return renderable_lines(_build_models_table(fit, models, headroom, instance, width, expanded), width)
+    lines = []
+    for model in models:
+        if not expanded and model.confidence not in ("medium", "high"):
+            continue
+        relative = f"{model.relative:.3g}×" if model.relative is not None else "—"
+        lines.append(Text(f"{model.model} · {model.confidence} confidence", style="bold"))
+        metrics = [
+            f"Tokens/1% {format_quota_tokens(fit, model, 0.01)} · Tokens/100% {format_quota_tokens(fit, model, 1.0)}",
+            f"Cost/100% {format_quota_cost(fit, model, 1.0)} · Relative/token {relative}",
+        ]
+        if headroom and model.model in headroom.left:
+            dollars, tokens = headroom.left[model.model]
+            left_tokens = format_tokens(tokens) if tokens is not None else "—"
+            left_cost = f"${dollars:,.2f}" if dollars is not None else "—"
+            metrics.append(f"Est. left {left_tokens} tokens · {left_cost} API")
+        if expanded:
+            rate = model.per_dollar
+            if rate is not None:
+                metrics.append(f"Quota/$1 {_percent(rate.value)} · 10–90% {_percent(rate.low)}–{_percent(rate.high)}")
+            if model.implied_price:
+                prices = " · ".join(f"{kind} ${price:.3g}" for kind, price in model.implied_price.items())
+                metrics.append(f"Implied $/1M {prices}")
+        for metric in metrics:
+            lines.extend(Text(part, style="dim") for part in wrap_cells(metric, width))
+    return lines
+
+
 def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: datetime) -> list[Text]:
     lines: list[Text] = []
     hr = entry.headroom
@@ -396,10 +436,10 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
                 h_line.append(f"  resets {_local_stamp(hr.resets_at, now)} ({countdown})", style="dim")
             else:
                 h_line.append(f"  resets {countdown}", style="dim")
-            if hr.burn_per_hour is not None:
+            if hr.burn_per_hour is not None and width >= 66:
                 h_line.append("  burn ", style="dim")
                 h_line.append(f"{hr.burn_per_hour * 100:.3g}%/h")
-            if hr.blocks_at is not None:
+            if hr.blocks_at is not None and width >= 66:
                 h_line.append("  blocks ", style="dim")
                 h_line.append(_local_stamp(hr.blocks_at, now), style=_blocks_style(hr.blocks_at, now))
             return h_line
@@ -408,6 +448,14 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
         if h_line.cell_len > width:
             h_line = _make_hr(False)
         lines.append(_fit(h_line, width))
+        if width < 66:
+            projection = []
+            if hr.burn_per_hour is not None:
+                projection.append(f"Burn {hr.burn_per_hour:.2%}/h")
+            if hr.blocks_at is not None:
+                projection.append(f"Blocks {_local_stamp(hr.blocks_at, now)}")
+            if projection:
+                lines.extend(Text(part) for part in wrap_cells(" · ".join(projection), width))
     else:
         lines.append(_fit(Text("Headroom  no active quota reading", style="dim"), width))
 
@@ -452,7 +500,10 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
     f_line.append_text(_proportional_text(fit.proportional))
     if fit.reference_per_dollar is not None and width >= 104:
         f_line.append(f" · ref {_percent(fit.reference_per_dollar)}/$1", style="dim")
-    lines.append(_fit(f_line, width))
+    if width < 66:
+        lines.extend(Text(part) for part in wrap_cells(f_line.plain, width))
+    else:
+        lines.append(_fit(f_line, width))
     if fit.r2 <= 0:
         score = "R² < 0" if fit.r2 < 0 else "R² = 0"
         lines.append(
@@ -465,8 +516,7 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
     lines.append(Text())
     has_models = any(expanded or m.confidence in ("medium", "high") for m in fit.models)
     if has_models:
-        table = _build_models_table(fit, fit.models, hr, entry.instance_id, width, expanded)
-        lines.extend(renderable_lines(table, width))
+        lines.extend(_model_fit_lines(fit, fit.models, hr, entry.instance_id, width, expanded))
         lines.append(Text())
         lines.append(
             _fit(
@@ -481,8 +531,7 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
     if has_cross:
         lines.append(Text())
         lines.append(section_rule("Cross-pool check", width))
-        cross_table = _build_models_table(fit, fit.cross, hr, entry.instance_id, width, expanded)
-        lines.extend(renderable_lines(cross_table, width))
+        lines.extend(_model_fit_lines(fit, fit.cross, hr, entry.instance_id, width, expanded))
 
     if expanded and (fit.models or fit.cross):
         lines.append(Text())
@@ -508,7 +557,10 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
                 row.append("  " + " · ".join(parts))
             else:
                 row.append("  no per-kind split", style="dim")
-            lines.append(_fit(row, width))
+            if row.cell_len > width:
+                lines.extend(Text(part) for part in wrap_cells(row.plain, width))
+            else:
+                lines.append(row)
 
     return lines
 
@@ -531,11 +583,9 @@ def _quota_body(
         return result
 
     if report is None:
-        loading = [
-            Text("Building quota efficiency report…", style="italic"),
-            Text("Fitting recent token usage against 5h and weekly quota readings.", style="dim"),
-        ]
-        return finish(boxed(loading, inner_width, title="Quota", focused=True, height=inner_height))
+        message = "Building quota efficiency report…" if refreshing else "Quota report unavailable"
+        return finish(boxed([Text(message, style="italic")], inner_width, title="Quota",
+                            focused=True, height=inner_height))
 
     entries = quota_pool_entries(report, nav.quota_win, instance_id=nav.quota_account)
     if not entries:
@@ -577,6 +627,7 @@ def _quota_body(
         header_rows > 0,
         pools_inner_w,
         now,
+        account_scoped=nav.quota_account is not None,
     )
     pools_lines = renderable_lines(table, pools_inner_w)
 
@@ -608,7 +659,8 @@ def _quota_body(
     nav.quota_detail_scroll = scroll
     visible_detail = detail_all[scroll : scroll + detail_body_h]
 
-    detail_title = _pool_label(selected_entry.instance_id, selected_entry.pool, selected_entry.win)
+    detail_title = (f"{selected_entry.pool} · {selected_entry.win}" if nav.quota_account else
+                    _pool_label(selected_entry.instance_id, selected_entry.pool, selected_entry.win))
     if selected_entry.fit is not None:
         fit = selected_entry.fit
         detail_note = f"lag {fit.lag_seconds:g}s · leak {_percent(fit.leak_per_hour.value)}/h"
