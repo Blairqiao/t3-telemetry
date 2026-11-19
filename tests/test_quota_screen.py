@@ -12,7 +12,7 @@ from rich.console import Console
 
 from t3_telemetry.cli import _browser_frame, _footer_line, run_live_loop
 from t3_telemetry.quota_fit import Estimate, Headroom, ModelFit, PoolFit
-from t3_telemetry.quota_report import QuotaCache, QuotaReport
+from t3_telemetry.quota_report import QuotaCache, QuotaReport, format_quota_cost
 from t3_telemetry.quota_screen import quota_frame, quota_pool_entries
 from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter
 
@@ -246,17 +246,25 @@ def test_quota_frame_renders_fits_headroom_collecting_and_expanded():
     assert "collecting (2/5)" in out
     assert max(len(line) for line in out.splitlines()) <= 120
 
-    # Selecting claudeAgent pool renders its models, tokens used, and headroom
+    # Selecting claudeAgent pool renders its models, Cost / 100%, and headroom
     nav.quota_pool_key = ("claudeAgent", "all", "weekly")
     out_claude = _render(_browser_frame([], None, nav, 36, 120, quota=report, now=now), 120, 36)
     assert "claude-opus-5-5" in out_claude
     assert "claude-fable-5-2" in out_claude
-    assert "tokens used" in out_claude
-    assert "384.2M (78%)" in out_claude
-    assert "$65.8" in out_claude
+    assert "Cost / 100%" in out_claude
+    assert "$299" in out_claude
+    assert "$126" in out_claude
+    assert "108.2M" in out_claude
+    assert "tokens used" not in out_claude
+    assert "solo" not in out_claude
+
+    # Antigravity gemini 5h unexpanded hides low-confidence models (like argon-fast cross-check)
+    nav.quota_pool_key = ("antigravity_gemini_main", "gemini", "5h")
+    out_agy = _render(_browser_frame([], None, nav, 36, 120, quota=report, now=now), 120, 36)
+    assert "gemini-4-hydrogen" in out_agy
+    assert "argon-fast" not in out_agy
 
     # Expanded mode on antigravity pool shows cross-pool, implied $/1M, R² note, ranges, and per-kind rates
-    nav.quota_pool_key = ("antigravity_gemini_main", "gemini", "5h")
     nav.quota_expanded = True
     frame_exp = _browser_frame([], None, nav, 40, 120, quota=report, now=now)
     out_exp = _render(frame_exp, 120, 40)
@@ -270,8 +278,10 @@ def test_quota_frame_renders_fits_headroom_collecting_and_expanded():
     nav_narrow = NavigationState(quota_view=True, quota_pool_key=("claudeAgent", "all", "weekly"))
     frame_80 = _browser_frame([], None, nav_narrow, 24, 80, quota=report, now=now)
     out_80 = _render(frame_80, 80, 24)
-    assert "cur. used" in out_80
-    assert "384.2M (78%)" in out_80
+    assert "Cost / 100%" in out_80
+    assert "$299" in out_80
+    assert "108.2M" in out_80
+    assert "cur. used" not in out_80
     assert "blocks" in out_80
     assert "Esc home" in out_80
     assert "q quit" in out_80
@@ -381,3 +391,31 @@ def test_run_live_loop_tab5_integration(tmp_path: Path):
     assert code == 0
     rendered = [_render(f, 120, 36) for f in frames]
     assert any("5 ● Quota" in text and "gemini-4-hydrogen" in text for text in rendered)
+
+
+def test_format_quota_cost():
+    fit_good = PoolFit("c", "p", "w", 10, False, 0, Estimate(0.0, 0.0, 0.0), None, False, 0.5, [], [])
+    fit_bad_r2 = PoolFit("c", "p", "w", 10, False, 0, Estimate(0.0, 0.0, 0.0), None, False, -0.1, [], [])
+
+    # Valid estimate
+    m_valid = ModelFit("m", Estimate(0.005, 0.004, 0.006), {}, None, None, None, 1, 10, "medium")
+    assert format_quota_cost(fit_good, m_valid, 1.0) == "$200"
+
+    # Large cost (>= 1000)
+    m_large = ModelFit("m", Estimate(0.0005, 0.0004, 0.0006), {}, None, None, None, 1, 10, "medium")
+    assert format_quota_cost(fit_good, m_large, 1.0) == "$2,000"
+
+    # None per_dollar
+    m_none = ModelFit("m", None, {}, None, None, None, 1, 10, "low")
+    assert format_quota_cost(fit_good, m_none, 1.0) == "—"
+
+    # Zero or negative per_dollar value
+    m_zero = ModelFit("m", Estimate(0.0, 0.0, 0.0), {}, None, None, None, 1, 10, "low")
+    assert format_quota_cost(fit_good, m_zero, 1.0) == "—"
+
+    # Low bound <= 0
+    m_cross_zero = ModelFit("m", Estimate(0.005, -0.001, 0.01), {}, None, None, None, 1, 10, "low")
+    assert format_quota_cost(fit_good, m_cross_zero, 1.0) == "—"
+
+    # r2 <= 0
+    assert format_quota_cost(fit_bad_r2, m_valid, 1.0) == "—"
