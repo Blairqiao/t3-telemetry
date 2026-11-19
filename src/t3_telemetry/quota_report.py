@@ -1,0 +1,210 @@
+"""Build and render the subscription quota efficiency report."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from math import fsum
+from pathlib import Path
+
+from rich import box
+from rich.console import RenderableType
+from rich.table import Table
+from rich.text import Text
+
+from t3_telemetry import paths
+from t3_telemetry.agy_quota import load_agy_config
+from t3_telemetry.limits import read_settings_instances
+from t3_telemetry.quota_fit import (
+    Estimate, Headroom, ModelFit, PoolFit, cost_squared_error, fit_pool, headroom, rows_for_fit,
+)
+from t3_telemetry.quota_intervals import Interval, PoolKey, base_model, build_intervals, pool_for, session_accounts
+from t3_telemetry.store import TelemetryStore, utc_iso
+from t3_telemetry.ui import format_tokens
+
+LAG_CANDIDATES = (0, 15, 30, 60, 120, 300)
+AGY_POOLS = (("gemini", "weekly"), ("gemini", "5h"), ("argon", "weekly"), ("3p", "weekly"), ("3p", "5h"))
+
+
+def _json_value(value):
+    if isinstance(value, datetime):
+        return utc_iso(value)
+    if isinstance(value, dict):
+        return {key: _json_value(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaReport:
+    generated_at: datetime
+    days: int
+    fits: list[PoolFit]
+    collecting: list[tuple[str, str, str, int]]
+    headroom: list[Headroom]
+    unmapped_steps: int
+
+    def to_dict(self) -> dict:
+        return _json_value(asdict(self))
+
+
+def _group_intervals(intervals: list[Interval]) -> dict[PoolKey, list[Interval]]:
+    groups = defaultdict(list)
+    for interval in intervals:
+        groups[interval.instance_id, interval.pool, interval.win].append(interval)
+    return groups
+
+
+def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, days: int = 14) -> QuotaReport:
+    since = utc_iso(now - timedelta(days=days))
+    until = utc_iso(now)
+    readings = [row for row in store.quota_readings(since) if row["observed_at"] <= until]
+    steps = store.steps_between(since, until)
+    accounts = session_accounts(store, t3_dir, agy_homes=load_agy_config()[0],
+                                home=Path.home(), cli_dir=paths.antigravity_cli_dir())
+    argon_models = tuple(sorted({
+        base_model(step["model"]) for step in steps if pool_for(step["provider"], step["model"]) == "argon"
+    }))
+    extras = {"gemini": argon_models}
+
+    intervals = build_intervals(readings, steps, accounts, extra_pools=extras)
+    groups = _group_intervals(intervals)
+    lag = 0
+    precise_pools = {key for key, group in groups.items() if group[0].precise}
+    if precise_pools and steps:
+        precise_readings = [row for row in readings if (row["instance_id"], row["pool"], row["win"]) in precise_pools]
+        best_error = fsum(cost_squared_error(rows_for_fit(groups[key])) for key in sorted(precise_pools))
+        for candidate in LAG_CANDIDATES[1:]:
+            shifted = _group_intervals(build_intervals(
+                precise_readings, steps, accounts, lag=timedelta(seconds=candidate), extra_pools=extras,
+            ))
+            error = fsum(cost_squared_error(rows_for_fit(group)) for group in shifted.values())
+            if error < best_error:
+                best_error = error
+                lag = candidate
+                groups.update(shifted)
+                intervals = [interval for group in groups.values() for interval in group]
+
+    keys = {(row["instance_id"], row["pool"], row["win"]) for row in readings}
+    agy_ids = {key for key, config in read_settings_instances(t3_dir).items()
+               if config.get("driver") == "antigravity"}
+    agy_ids.update(row["instance_id"] for row in readings if row["source"] == "agy_poll")
+    for instance in agy_ids - {key[0] for key in keys}:
+        keys.update((instance, pool, win) for pool, win in AGY_POOLS)
+
+    def pool_order(key: PoolKey) -> tuple[int, bool, str, str]:
+        instance, pool, win = key
+        provider = 0 if instance in agy_ids else 1 if instance.startswith("claude") else 2
+        return provider, win != "weekly", instance, pool
+
+    fits = []
+    collecting = []
+    for key in sorted(keys, key=pool_order):
+        instance, pool, win = key
+        group = groups.get(key, [])
+        fit = fit_pool(group, instance_id=instance, pool=pool, win=win, lag_seconds=lag if key in precise_pools else 0,
+                       extra_models=extras.get(pool, ()), now=now)
+        if fit is None:
+            collecting.append((*key, len(rows_for_fit(group))))
+        else:
+            fits.append(fit)
+
+    remaining = headroom(readings, fits, intervals, now)
+    remaining.sort(key=lambda row: pool_order((row.instance_id, row.pool, row.win)))
+    return QuotaReport(now, days, fits, collecting, remaining,
+                       sum(step["session_key"] not in accounts for step in steps))
+
+
+def _percent(fraction: float | None) -> str:
+    return "—" if fraction is None else f"{fraction * 100:.3g}%"
+
+
+def _estimate(value: Estimate | None, confidence: str) -> Text:
+    if value is None:
+        return Text("—")
+    cell = Text(_percent(value.value))
+    if confidence != "high":
+        lower, upper = _percent(value.low), _percent(value.high)
+        separator = "–" if len(lower) + len(upper) <= 12 else "–\n"
+        cell.append(f"\n{lower}{separator}{upper}", style="dim")
+    return cell
+
+
+def _mixed_estimate(model: ModelFit) -> Estimate | None:
+    value = model.per_mtok_mix
+    if value is None:
+        return None
+    per_dollar = model.per_dollar
+    if per_dollar is not None and per_dollar.value > 0:
+        factor = value / per_dollar.value
+        return Estimate(value, per_dollar.low * factor, per_dollar.high * factor)
+    return None
+
+
+def _model_table(models: list[ModelFit], width: int) -> Table:
+    table = Table(box=box.SIMPLE, width=width, padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
+    table.add_column("Model", overflow="fold", width=max(18, width - 62))
+    table.add_column("× per\ntoken", justify="right", width=7)
+    table.add_column("quota/$1", justify="right", width=13, overflow="fold")
+    table.add_column("quota/1M\ntok", justify="right", width=13, overflow="fold")
+    table.add_column("implied\n$/1M\nin/out", justify="right", width=7)
+    table.add_column("solo", justify="right", width=4)
+    table.add_column("conf.", justify="right", width=6)
+    for model in models:
+        price = model.implied_price or {}
+        implied = " / ".join(f"{price[kind]:.3g}" if kind in price else "—" for kind in ("input", "output"))
+        mix_estimate = _mixed_estimate(model)
+        table.add_row(
+            Text(model.model), "—" if model.relative is None else f"{model.relative:.3g}×",
+            _estimate(model.per_dollar, model.confidence),
+            _estimate(mix_estimate, model.confidence) if mix_estimate else _percent(model.per_mtok_mix),
+            implied if price else "—", str(model.solo_rows), model.confidence,
+        )
+    return table
+
+
+def _local_time(stamp: datetime | None) -> str:
+    return "—" if stamp is None else stamp.astimezone().strftime("%m-%d %H:%M")
+
+
+def _headroom_table(rows: list[Headroom], width: int) -> Table:
+    table = Table(title="Headroom", title_justify="left", box=box.SIMPLE, width=width,
+                  padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
+    table.add_column("Pool", overflow="fold", width=18)
+    table.add_column("used", justify="right", width=6)
+    table.add_column("resets", width=11)
+    table.add_column("burn/h", justify="right", width=6)
+    table.add_column("blocks at", width=11)
+    table.add_column("$ left / tokens left", overflow="fold", width=max(18, width - 62))
+    for row in rows:
+        left = Text("\n").join(
+            Text(f"{model}:\n" + (f"${dollars:.3g}" if dollars is not None else "—")
+                 + " · " + (f"{format_tokens(tokens)} tok" if tokens is not None else "—"))
+            for model, (dollars, tokens) in row.left.items()
+        )
+        table.add_row(Text(f"{row.instance_id}\n{row.pool} · {row.win}"), _percent(row.used),
+                      _local_time(row.resets_at), _percent(row.burn_per_hour),
+                      _local_time(row.blocks_at), left or "—")
+    return table
+
+
+def render_quota_report(report: QuotaReport, width: int) -> list[RenderableType]:
+    output = []
+    for fit in report.fits:
+        verdict = "unknown" if fit.proportional is None else "yes" if fit.proportional else "no"
+        output.extend([
+            Text(f"{fit.instance_id} · {fit.pool} · {fit.win} — {fit.rows} rows, lag {fit.lag_seconds:g}s, "
+                 f"leak {_percent(fit.leak_per_hour.value)}/h, R² {fit.r2:.3g}, quota ∝ API price: {verdict}"),
+            _model_table(fit.models, width),
+        ])
+        if fit.cross:
+            output.extend([Text("Also checked against this pool"), _model_table(fit.cross, width)])
+    for instance, pool, win, rows in report.collecting:
+        output.append(Text(f"{instance} · {pool} · {win} — collecting ({rows} rows)", style="dim"))
+    if report.unmapped_steps:
+        output.append(Text(f"Steps without a quota account: {report.unmapped_steps:,}", style="dim"))
+    output.append(_headroom_table(report.headroom, width) if report.headroom
+                  else Text("Headroom — no current quota readings"))
+    return output

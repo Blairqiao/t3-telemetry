@@ -32,6 +32,7 @@ from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.quota_log import ingest_quota_files, record_observation
+from t3_telemetry.quota_report import build_quota_report, render_quota_report
 from t3_telemetry.store import TelemetryStore, session_rows
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state
 from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_thread_node, resolve_thread_node, list_root_nodes
@@ -176,6 +177,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sync", action="store_true", help="Sync the telemetry store once and exit.")
     parser.add_argument("--sessions", action="store_true", help="List recent native sessions from the telemetry store and exit.")
     parser.add_argument("--limits", action="store_true", help="Print each provider's current 5-hour and weekly usage windows and exit.")
+    parser.add_argument("--quota", action="store_true",
+                        help="Print each model's quota cost per token and the remaining headroom, then exit. "
+                             "With --json, print JSON.")
     parser.add_argument("--quota-poll", action="store_true",
                         help="Record 5h and weekly quota readings every 60 seconds until Ctrl-C, without the TUI.")
     parser.add_argument("--offline", action="store_true", help="Make no network requests: no live 5h or weekly limits from agy, claude or codex. Env: T3_TELEMETRY_OFFLINE=1.")
@@ -1070,6 +1074,22 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             if store is not None:
                 store.close()
+
+    if args.quota:
+        store, _ = _synced_store(args, t3_dir)
+        try:
+            if not offline_mode(args.offline):
+                poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
+                poller.poll_once()
+            report = build_quota_report(store, t3_dir, datetime.now(timezone.utc))
+            if args.json:
+                print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
+            else:
+                for renderable in render_quota_report(report, console.width):
+                    console.print(renderable)
+            return 0
+        finally:
+            store.close()
 
     if args.sessions or args.sync or args.list or args.json or args.once:
         store, snapshot = _synced_store(args, t3_dir)
