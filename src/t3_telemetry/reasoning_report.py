@@ -75,12 +75,15 @@ class ModelReasoningComparison:
 
 @dataclass(frozen=True, slots=True)
 class ReasoningScope:
-    """A provider/model selection in a timezone-aware, half-open calendar range."""
+    """A provider/model selection in a timezone-aware, half-open calendar range.
+
+    ``provider="all"`` or ``model=None`` widens the scope to every provider or model.
+    """
 
     start: datetime
     end: datetime
     provider: str
-    model: str
+    model: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,13 +219,14 @@ def build_period_reasoning_report(
     session_models = {session.session_key: session.model for session in store.sessions()}
     return _build_reasoning_report(
         rows, now, days=None, baseline=baseline, provider=scope.provider,
-        model_filter=(scope.provider, scope.model), session_models=session_models,
+        model_filter=(None if scope.provider == "all" else scope.provider, scope.model),
+        session_models=session_models,
     )
 
 
 def _build_reasoning_report(
     rows: list[Row], now: datetime, *, days: int | None, baseline: str, provider: str,
-    model_filter: _ModelKey | None = None, session_models: dict[str, str | None] | None = None,
+    model_filter: tuple[str | None, str | None] | None = None, session_models: dict[str, str | None] | None = None,
 ) -> ReasoningReport:
     baseline = normalize_reasoning_level(baseline) or DEFAULT_BASELINE_LEVEL
     step_buckets: _Buckets = defaultdict(lambda: defaultdict(list))
@@ -235,13 +239,13 @@ def _build_reasoning_report(
             source = raw_provider if raw_provider in PROVIDER_KEYS else "other"
         else:
             source = provider_key(raw_provider) or "other"
-            if source != model_filter[0]:
+            if model_filter[0] is not None and source != model_filter[0]:
                 continue
             model = row["model"]
             if not model and session_models is not None:
                 model = session_models.get(row["session_key"])
             name = model_key(model) or (model if model and not model.startswith("<") else "unknown")
-            if name != model_filter[1]:
+            if model_filter[1] is not None and name != model_filter[1]:
                 continue
 
         total_steps += 1
@@ -249,7 +253,7 @@ def _build_reasoning_report(
         if level is None or not model or not model.strip() or model.lstrip().startswith("<"):
             unlabeled_steps += 1
             continue
-        key = model_filter or (source, model_key(model) or model)
+        key = (source, name) if model_filter is not None else (source, model_key(model) or model)
 
         stamp = datetime.fromisoformat(row["ts"]).astimezone(timezone.utc)
         input_tokens = row["input_tokens"]

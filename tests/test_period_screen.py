@@ -38,11 +38,16 @@ def test_period_boxes_fill_body(period_data, width, height, measure):
     assert all(line.cell_len == width - 4 for line in lines)
     text = "\n".join(line.plain for line in lines)
     assert all(title in text for title in ("Breakdown", "Usage over time", "Providers & models", "Top threads"))
-    breakdown = text.split("Breakdown")[1].split("Usage over time")[0]
-    labels = ("Total", "Cache hit", "Cache write", "Uncached", "Output", "Hit %")
-    indices = [breakdown.index(label) for label in labels]
-    assert indices == sorted(indices)
-    assert "$" in breakdown and "tokens" in breakdown
+    # The summary is one line, with the kind bar right under it.
+    summary, bar = lines[1].plain, lines[2].plain
+    assert summary.count("■") == 4 and "Hit" in summary and not summary.rstrip(" │").endswith("…")
+    assert set(bar.strip("│ ")) == {"█"}
+    assert "Usage over time" in lines[4].plain
+    if width >= 120:
+        labels = ("Cache hit", "Cache write", "Uncached", "Output", "Hit %")
+        indices = [summary.index(label) for label in labels]
+        assert indices == sorted(indices)
+        assert "$" in summary
     assert text.count("Thread ") >= 3
     assert lines[-1].plain.startswith("╰")
 
@@ -87,7 +92,7 @@ def test_summary_styles_and_cache_hit_use_prompt_tokens(period_data, measure):
     stats = report.periods["week"].stats
     stats.add("claude-sonnet-4-5", now, 0, 1_000_000, 200_000, 0, False, family="Claude")
     stats.add("experimental-output-model", now, 0, 0, 0, 800, False, family="Other", thinking=450)
-    lines = _period_body(report, NavigationState(period="week", measure=measure), 20, 56, now)
+    lines = _period_body(report, NavigationState(period="week", measure=measure), 20, 140, now)
     end = next(i for i, line in enumerate(lines) if "Usage over time" in line.plain)
     summary = lines[:end]
     plain = " ".join(line.plain for line in summary)
@@ -115,7 +120,7 @@ def test_output_only_unpriced_summary_and_row(period_data):
     period.by_provider = stats.provider_tokens
     period.cost_by_provider = stats.provider_cost
     nav = NavigationState(period="week", measure="usd")
-    lines = _period_body(report, nav, 20, 56, now)
+    lines = _period_body(report, nav, 20, 120, now)
     plain = "\n".join(line.plain for line in lines)
     assert "Total unpriced" in plain
     assert "750 tokens" in plain and "750 tokens unpriced" in plain

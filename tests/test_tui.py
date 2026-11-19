@@ -2388,7 +2388,7 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 140).plain == "F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  M models  G split  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "L limits  Tab usage  E/Enter open  W/S move  V history  1-4 provider  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  V history  1-4 provider  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")

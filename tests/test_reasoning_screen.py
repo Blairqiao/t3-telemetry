@@ -385,7 +385,10 @@ def test_live_loop_opens_historical_model_effort_and_returns(tmp_path):
                          _usage_cache=usage_cache, _quota_cache=QuotaCache(),
                          _reasoning_cache=reasoning_cache) == 0
     scope = ReasoningScope(window.start, window.end, "codex", "gpt-6.2-sol")
-    assert calls == [(scope, "medium"), (scope, "low"), (scope, "low")]
+    model_calls = [call for call in calls if call[0].model is not None]
+    assert model_calls == [(scope, "medium"), (scope, "low"), (scope, "low")]
+    # The period page asks for every model in its window to fill the Max × column.
+    assert any(call[0].model is None and call[0].provider == "all" for call in calls)
     assert any("Models › Effort" in frame and "gpt-6.2-sol" in frame for frame in frames)
     assert any("No low baseline samples" in frame for frame in frames)
     assert "Historical chat" in frames[-1]

@@ -489,16 +489,16 @@ def test_home_footer_keys():
 
     # 1. Usage focused at width 140
     nav_usage = NavigationState(home_focus="usage")
-    assert _footer_line(nav_usage, None, 140).plain == "L limits  Tab chats  E/Enter open  A/D period  1-4 provider  $ cost  q quit"
+    assert _footer_line(nav_usage, None, 140).plain == "Tab chats  E/Enter open  A/D period  1-4 provider  $ cost  q quit"
 
     # 2. Chats focused, T3 at width 140 (shows inspector) and width 90 (omits inspector)
     nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "L limits  Tab usage  E/Enter open  W/S move  V history  I inspector  1-4 provider  $ cost  q quit"
+    assert foot_140 == "Tab usage  E/Enter open  W/S move  V history  I inspector  1-4 provider  $ cost  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
     assert "I inspector" not in foot_90
-    assert foot_90 == "L limits  Tab usage  E/Enter open  W/S move  V history  1-4 provider  $ cost  q quit"
+    assert foot_90 == "Tab usage  E/Enter open  W/S move  V history  1-4 provider  $ cost  q quit"
 
 
 
@@ -2654,7 +2654,7 @@ def test_provider_tabs_title():
 
     for nav in (NavigationState(), NavigationState(home_focus="usage")):
         footer = _footer_line(nav, None, 60).plain
-        assert "L limits" in footer and "E/Enter open" in footer
+        assert "L limits" not in footer and "E/Enter open" in footer
     assert "V history" in _footer_line(NavigationState(), None, 60).plain
 
 

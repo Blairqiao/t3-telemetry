@@ -1,4 +1,4 @@
-"""Tests for Tab 5 (Quota) screen, QuotaCache, and navigation."""
+"""Tests for the period page quota summary, QuotaCache, and pool merging."""
 
 from __future__ import annotations
 
@@ -10,11 +10,14 @@ from types import SimpleNamespace
 
 from rich.console import Console
 
-from t3_telemetry.cli import _browser_frame, _footer_line, run_live_loop
+from t3_telemetry.cli import run_live_loop
+from t3_telemetry.period_screen import _period_body
 from t3_telemetry.quota_fit import Estimate, Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, format_quota_cost
-from t3_telemetry.quota_screen import quota_frame, quota_pool_entries
+from t3_telemetry.quota_screen import quota_pool_entries, quota_summary_lines
+from t3_telemetry.store import TelemetryStore
 from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter
+from t3_telemetry.usage import build_store_usage_report
 
 
 def _sample_report(now: datetime) -> QuotaReport:
@@ -157,151 +160,100 @@ def test_quota_cache_sync_and_force(tmp_path: Path):
     assert calls == 3
 
 
-def test_home_limits_navigation_keys():
-    nav = NavigationState(home_provider="antigravity", home_focus="usage")
-    nav.reconcile(["thread-1"])
-    nav.sync_limits(["antigravity_main", "antigravity_secondary"])
-    browser = TelemetryBrowser(TerminalAdapter(), nav)
-
-    browser.handle_key("5")
-    assert not nav.quota_view
-    browser.handle_key("L")
-    assert nav.limits_focus
-    browser.handle_key("DOWN")
-    browser.handle_key("ENTER")
-    assert nav.quota_view and nav.quota_account == "antigravity_secondary"
-    assert nav.detail_id is None
-
-    keys = [("antigravity_secondary", "gemini", "5h"), ("antigravity_secondary", "argon", "5h")]
-    nav.sync_quota_pools(keys)
-    browser.handle_key("s")
-    assert nav.quota_pool_key == keys[1]
-    browser.handle_key("w")
-    assert nav.quota_pool_key == keys[0]
-
-    # Tab switches focus between pools and detail
-    browser.handle_key("TAB")
-    assert nav.quota_focus == "detail"
-    nav.quota_max_detail_scroll = 5
-    browser.handle_key("s")
-    assert nav.quota_detail_scroll == 1
-    browser.handle_key("TAB")
-    assert nav.quota_focus == "pools"
-
-    # A/D cycles window filter
-    browser.handle_key("d")
-    assert nav.quota_win == "5h"
-    browser.handle_key("d")
-    assert nav.quota_win == "weekly"
-    browser.handle_key("a")
-    assert nav.quota_win == "5h"
-
-    # M toggles details, R requests refresh
-    browser.handle_key("m")
-    assert nav.quota_expanded is True
-    browser.handle_key("r")
-    assert nav.quota_refresh_requested is True
-
-    browser.handle_key("ESC")
-    assert not nav.quota_view and nav.limits_focus
-    assert nav.limit_id == "antigravity_secondary"
-    browser.handle_key("ESC")
-    assert not nav.limits_focus and nav.home_focus == "usage"
-    assert nav.selected_id == "thread-1"
-    browser.handle_key("L")
-    browser.handle_key("TAB")
-    assert not nav.limits_focus and nav.home_focus == "threads"
-
-
-def test_quota_frame_loading_and_empty():
-    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
-    nav = NavigationState(quota_view=True)
-
-    header, panel = quota_frame(None, nav, 24, 80, now=now, refreshing=True)
-    out = _render(panel, 80, 22)
-    assert "Home › Limits ›" in out
-    assert "Building quota efficiency report" in out
-    assert "building…" in header.plain
-
-    empty = QuotaReport(now, 14, [], [], [], 0)
-    _, panel_empty = quota_frame(empty, nav, 24, 80, now=now)
-    assert "No quota readings recorded yet" in _render(panel_empty, 80, 22)
-
-
-def test_quota_frame_renders_fits_headroom_collecting_and_expanded():
+def test_quota_summary_lists_live_pools_with_forecasts():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
+    lines = [line.plain for line in quota_summary_lines(report, "all", 116, now)]
+    # The codex pool is still collecting and has no reading, so it has no row.
+    assert len(lines) == 2 and not any("codex" in line for line in lines)
+    agy, claude = lines
+    assert "gemini" in agy and "5h" in agy and "12.1%" in agy and "resets 3h 30m" in agy and "blocks" not in agy
+    assert "claudeAgent" in claude and "wk" in claude and "78%" in claude and "4%/h" in claude
+    assert "blocks Wed 17:00" in claude and "~108.2M" in claude
+    # An R² <= 0 fit gives no token estimate.
+    assert "35.0M" not in agy
+    assert all(len(line) <= 116 for line in lines)
 
-    # Default wide view (Antigravity fitted pool sorts first when fitted)
-    nav = NavigationState(quota_view=True)
-    frame = _browser_frame([], None, nav, 36, 120, quota=report, now=now)
-    out = _render(frame, 120, 36)
-    assert "Home › Limits ›" in out
-    assert "2 fitted · 1 collecting" in out
-    assert "17 unmapped" in out
-    assert "antigravity_gemini_main · gemini · 5h" in out
-    assert "gemini-4-hydrogen" in out
-    assert "collecting (2/5)" in out
-    assert max(len(line) for line in out.splitlines()) <= 120
+    only_claude = quota_summary_lines(report, "claude", 116, now)
+    assert len(only_claude) == 1 and "claudeAgent" in only_claude[0].plain
+    assert quota_summary_lines(report, "codex", 116, now) == []
+    assert quota_summary_lines(None, "all", 116, now) == []
 
-    # Selecting claudeAgent pool renders its models, Cost / 100%, and headroom
-    nav.quota_pool_key = ("claudeAgent", "all", "weekly")
-    out_claude = _render(_browser_frame([], None, nav, 36, 120, quota=report, now=now), 120, 36)
-    assert "claude-opus-5-5" in out_claude
-    assert "claude-fable-5-2" in out_claude
-    assert "Cost / 100%" in out_claude
-    assert "$299" in out_claude
-    assert "$126" in out_claude
-    assert "108.2M" in out_claude
-    assert "tokens used" not in out_claude
-    assert "solo" not in out_claude
-
-    # Antigravity gemini 5h unexpanded hides low-confidence models (like argon-fast cross-check)
-    nav.quota_pool_key = ("antigravity_gemini_main", "gemini", "5h")
-    out_agy = _render(_browser_frame([], None, nav, 36, 120, quota=report, now=now), 120, 36)
-    assert "gemini-4-hydrogen" in out_agy
-    assert "argon-fast" not in out_agy
-
-    # Expanded mode on antigravity pool shows cross-pool, implied $/1M, R² note, ranges, and per-kind rates
-    nav.quota_expanded = True
-    frame_exp = _browser_frame([], None, nav, 40, 120, quota=report, now=now)
-    out_exp = _render(frame_exp, 120, 40)
-    assert "Cross-pool check" in out_exp
-    assert "argon-fast" in out_exp
-    assert "1.5 / 7.5" in out_exp
-    assert "R² < 0" in out_exp
-    assert "Per-token-kind rates" in out_exp
-
-    # Narrow 80x24 preserves blocks timestamp and footer Esc back / q quit
-    nav_narrow = NavigationState(quota_view=True, quota_pool_key=("claudeAgent", "all", "weekly"))
-    frame_80 = _browser_frame([], None, nav_narrow, 24, 80, quota=report, now=now)
-    out_80 = _render(frame_80, 80, 24)
-    assert "Cost / 100%" in out_80
-    assert "$299" in out_80
-    assert "108.2M" in out_80
-    assert "cur. used" not in out_80
-    assert "blocks" in out_80
-    assert "Esc back" in out_80
-    assert "q quit" in out_80
-    assert max(len(line) for line in out_80.splitlines()) <= 80
+    narrow = [line.plain for line in quota_summary_lines(report, "all", 56, now)]
+    assert len(narrow) == 2 and all(len(line) <= 56 for line in narrow)
+    assert "78%" in narrow[1] and "resets" in narrow[1] and "~108.2M" not in narrow[1]
 
 
-def test_quota_pool_entries_filter_and_footer():
+def test_period_page_shows_quota_box_and_l_no_longer_opens_limits():
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    usage = build_store_usage_report(TelemetryStore(":memory:"), now)
+    nav = NavigationState(period="week")
+    text = "\n".join(line.plain for line in _period_body(usage, nav, 40, 116, now, _sample_report(now)))
+    assert "Quota" in text and "claudeAgent" in text and "blocks" in text
+    assert text.index("Providers & models") < text.index("Quota") < text.index("Top threads")
+    # Too short for the quota box: Top threads keeps its rows.
+    short = "\n".join(line.plain for line in _period_body(usage, nav, 18, 116, now, _sample_report(now)))
+    assert "Quota" not in short and "Top threads" in short
+
+    home = NavigationState(home_focus="usage")
+    browser = TelemetryBrowser(TerminalAdapter(), home)
+    browser.handle_key("L")
+    assert home.period is None and home.detail_id is None and not hasattr(home, "limits_focus")
+
+
+def test_live_loop_reads_quota_for_the_period_page(tmp_path: Path):
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    usage = build_store_usage_report(TelemetryStore(":memory:"), now)
+    quota_reads = []
+
+    def read_quota(directory):
+        quota_reads.append(directory)
+        return _sample_report(now)
+
+    frames = []
+
+    class FakeLive:
+        def __init__(self, *a, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def update(self, frame, refresh=True):
+            frames.append(_render(frame, 120, 40))
+
+    keys = iter([None, "TAB", "ENTER", None, "q"])
+
+    class FakeAdapter(TerminalAdapter):
+        def read_key(self, timeout: float):
+            return next(keys)
+
+        def size(self):
+            return 40, 120
+
+    args = Namespace(interval=0.5, t3_dir=tmp_path, store=tmp_path / "store.db", no_store=True,
+                     max_steps=20, thread_query=None, offline=True)
+    assert run_live_loop(args, console=Console(file=io.StringIO(), width=120, height=40),
+                         _adapter=FakeAdapter(), _clock=lambda: 0.0, _live_cls=FakeLive,
+                         _usage_cache=SimpleNamespace(get=lambda *a, **kw: usage),
+                         _quota_cache=QuotaCache(reader=read_quota, background=False)) == 0
+    assert quota_reads
+    assert not any("Quota" in frame for frame in frames if "Top threads" not in frame)
+    assert any("Quota" in frame and "claudeAgent" in frame for frame in frames)
+
+
+def test_quota_pool_entries_filter():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
     assert len(quota_pool_entries(report, "all")) == 3
-    assert {e.instance_id for e in quota_pool_entries(report, instance_id="claudeAgent")} == {"claudeAgent"}
-    assert not quota_pool_entries(report, "5h", instance_id="claudeAgent")
     assert [e.win for e in quota_pool_entries(report, "5h")] == ["5h", "5h"]
     assert [e.win for e in quota_pool_entries(report, "weekly")] == ["weekly"]
 
-    nav = NavigationState(quota_view=True, quota_win="5h")
-    assert "A/D win:5h" in _footer_line(nav, None, 120).plain
-    assert "R refresh" in _footer_line(nav, None, 120).plain
-    assert "R refresh" not in _footer_line(nav, None, 80).plain
 
-
-def test_quota_pool_entries_cluster_by_provider_and_show_idle():
+def test_quota_pool_entries_cluster_by_provider():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     base = _sample_report(now)
     extra_fits = [
@@ -318,8 +270,7 @@ def test_quota_pool_entries_cluster_by_provider_and_show_idle():
         headroom=base.headroom,
         unmapped_steps=0,
     )
-    entries = quota_pool_entries(report, "all")
-    assert [e.key for e in entries] == [
+    assert [e.key for e in quota_pool_entries(report, "all")] == [
         ("antigravity_gemini_main", "gemini", "5h"),
         ("antigravity_gemini_main", "gemini", "weekly"),
         ("antigravity_gemini_main", "3p", "5h"),
@@ -328,84 +279,6 @@ def test_quota_pool_entries_cluster_by_provider_and_show_idle():
         ("codex", "all", "5h"),
         ("codex", "all", "weekly"),
     ]
-    nav = NavigationState(quota_view=True, quota_pool_key=("antigravity_gemini_main", "3p", "5h"))
-    out = _render(_browser_frame([], None, nav, 36, 120, quota=report, now=now), 120, 36)
-    assert "idle (no Δ)" in out
-    assert "0% quota change" in out
-    assert "Antigravity" in out and "Claude" in out and "Codex" in out
-
-
-def test_run_live_loop_home_limits_round_trip(tmp_path: Path):
-    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
-    report = _sample_report(now)
-    quota_reads = []
-
-    def read_quota(directory):
-        quota_reads.append(directory)
-        return report
-
-    quota_cache = QuotaCache(reader=read_quota, background=False)
-    usage_cache = SimpleNamespace(
-        report=None,
-        built_at=None,
-        max_age=5.0,
-        clock=lambda: 0.0,
-        get=lambda *a, **kw: None,
-    )
-    frames: list = []
-
-    class FakeLive:
-        def __init__(self, *a, **kw):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def update(self, frame, refresh=True):
-            frames.append(frame)
-
-    keys = iter(["4", "L", "ENTER", "TAB", "S", None, "ESC", "ESC", "q"])
-
-    class FakeAdapter(TerminalAdapter):
-        def read_key(self, timeout: float):
-            key = next(keys)
-            if key is None:
-                self.resized = True
-            return key
-
-        resized = False
-
-        def size(self):
-            return (24, 60) if self.resized else (36, 120)
-
-    args = Namespace(
-        interval=0.5,
-        t3_dir=tmp_path,
-        store=tmp_path / "store.db",
-        no_store=True,
-        max_steps=20,
-        thread_query=None,
-        offline=True,
-    )
-    code = run_live_loop(
-        args,
-        console=Console(file=io.StringIO(), width=120, height=36),
-        _max_iterations=3,
-        _adapter=FakeAdapter(),
-        _live_cls=FakeLive,
-        _usage_cache=usage_cache,
-        _quota_cache=quota_cache,
-    )
-    assert code == 0
-    assert quota_reads == [tmp_path]
-    rendered = [_render(f, 120, 36) for f in frames]
-    assert any("Home › Limits ›" in text and "gemini-4-hydrogen" in text for text in rendered)
-    assert any("E/Enter quota" in text for text in rendered)
-    assert "L limits" in rendered[-1]
-    assert not any("claudeAgent" in text for text in rendered if "Home › Limits ›" in text)
 
 
 def test_format_quota_cost():
@@ -434,23 +307,3 @@ def test_format_quota_cost():
 
     # r2 <= 0
     assert format_quota_cost(fit_bad_r2, m_valid, 1.0) == "—"
-
-
-def test_narrow_account_keeps_full_model_metrics_reachable():
-    from dataclasses import replace
-
-    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
-    report = _sample_report(now)
-    account = "antigravity_gemini_main"
-    fit = next(fit for fit in report.fits if fit.instance_id == account)
-    report = replace(report, fits=[*report.fits, replace(fit, pool="argon", win="weekly")])
-    nav = NavigationState(quota_view=True, quota_account=account, quota_focus="detail",
-                          quota_pool_key=(account, "gemini", "5h"), quota_expanded=True)
-    nav.quota_account_label = account
-    first = _render(_browser_frame([], None, nav, 24, 60, quota=report, now=now), 60, 24)
-    assert "● gemini" in first and "● argon" in first
-    assert "gemini-4-hydrogen" in first and "Tokens/100%" in first
-    assert nav.quota_max_detail_scroll > 0
-    nav.move(nav.quota_max_detail_scroll)
-    last = _render(_browser_frame([], None, nav, 24, 60, quota=report, now=now), 60, 24)
-    assert "Implied $/1M" in last and "Per-token-kind rates" in last
