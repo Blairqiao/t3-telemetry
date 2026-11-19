@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from math import ceil, floor
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from rich import box
 from rich.cells import cell_len
@@ -442,7 +442,8 @@ def format_axis_tokens(value: float) -> str:
 
 KIND_LABELS = {"cache_read": "Cache hit", "cache_write": "Cache write", "input": "Uncached", "output": "Output"}
 KIND_STYLES = {"cache_read": CHART_BLUE, "cache_write": CHART_ORANGE, "output": CHART_AQUA, "input": CHART_YELLOW}
-KIND_GLYPHS = {"cache_read": "█", "cache_write": "▓", "output": "▒", "input": "░"}
+# One solid glyph so every bar segment shows exactly its kind's text color.
+KIND_GLYPHS = dict.fromkeys(("cache_read", "cache_write", "output", "input"), "█")
 KIND_MEANINGS = {
     "cache_read": "context re-read from cache",
     "cache_write": "new context written to cache",
@@ -482,38 +483,65 @@ def _kind_values_of(tokens: TokenBreakdown, cost: CostBreakdown, measure: str) -
             "input": tokens.input_tokens, "output": tokens.output_tokens}
 
 
-def _provider_model_rows(stats: UsageStats, max_rows: int, expanded: bool = False) -> list[tuple[str, str, ModelUsage | None]]:
-    """Plan table rows as (label, style, usage); usage None draws a label-only row.
+@dataclass(frozen=True, slots=True)
+class PeriodModelRow:
+    label: str
+    style: str
+    usage: ModelUsage | None
+    key: tuple[str, str] | None = None
+    provider: str | None = None  # lowercase provider key on provider and model rows
 
-    Collapsed, a provider with several models is one row of totals. Expanded, its
-    row carries only the name and each model gets a row, so no number repeats.
+
+def period_model_rows(stats: UsageStats, *, expanded: bool) -> list[PeriodModelRow]:
+    """Return the full period row sequence with keys for individual models."""
+    return _provider_model_rows(stats, None, expanded)
+
+
+def _provider_model_rows(stats: UsageStats, max_rows: int | None, expanded: bool = False) -> list[PeriodModelRow]:
+    """Group rows by provider, expanding each group that fits the row budget.
+
+    An expanded provider has a label-only row above its individual model totals.
     """
     providers = [p for p in PROVIDER_ORDER if p in stats.provider_tokens and stats.provider_tokens[p].total > 0]
     if not providers:
-        return [("No usage recorded", "dim", None)]
+        return [PeriodModelRow("No usage recorded", "dim", None)]
+    if max_rows is None:
+        max_rows = len(providers) + sum(len(stats.provider_models.get(p, {})) for p in providers)
     if max_rows <= 0:
         return []
+
+    def provider_usage(p: str) -> ModelUsage:
+        return ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()),
+                          thinking_tokens=stats.provider_thinking.get(p, 0))
+
+    def model_key(provider: str, name: str) -> tuple[str, str] | None:
+        return (provider.lower(), name) if name != "unknown" else None
+
     if len(providers) > max_rows:
         visible = providers[:max_rows - 1]
-        return [(p, f"bold {PROVIDER_STYLES[p]}", ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()), thinking_tokens=stats.provider_thinking.get(p, 0))) for p in visible] + [(f"+{len(providers) - len(visible)} more providers", "dim", None)]
+        return [
+            PeriodModelRow(p, f"bold {PROVIDER_STYLES[p]}", provider_usage(p), provider=p.lower()) for p in visible
+        ] + [PeriodModelRow(f"+{len(providers) - len(visible)} more providers", "dim", None)]
     remaining = max_rows - len(providers)
-    rows: list[tuple[str, str, ModelUsage | None]] = []
+    rows: list[PeriodModelRow] = []
     for p in providers:
         models = stats.provider_models.get(p, {})
-        usage = ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()), thinking_tokens=stats.provider_thinking.get(p, 0))
+        usage = provider_usage(p)
         style = f"bold {PROVIDER_STYLES[p]}"
         if len(models) == 1:
-            rows.append((f"{p} · {next(iter(models))}", style, usage))
+            name = next(iter(models))
+            rows.append(PeriodModelRow(f"{p} · {name}", style, usage, model_key(p, name), p.lower()))
         elif expanded and len(models) >= 2 and len(models) <= remaining:
-            rows.append((f"▾ {p} · {len(models)} models", style, None))
+            rows.append(PeriodModelRow(f"▾ {p} · {len(models)} models", style, None))
             ordered = sorted(models.items(), key=lambda item: item[1].tokens.total, reverse=True)
             for i, (name, model) in enumerate(ordered):
-                rows.append((f"  {'└' if i == len(ordered) - 1 else '├'} {name}", "", model))
+                rows.append(PeriodModelRow(f"  {'└' if i == len(ordered) - 1 else '├'} {name}",
+                                           "", model, model_key(p, name), p.lower()))
             remaining -= len(models)
         elif len(models) >= 2:
-            rows.append((f"▸ {p} · {len(models)} models", style, usage))
+            rows.append(PeriodModelRow(f"▸ {p} · {len(models)} models", style, usage, provider=p.lower()))
         else:
-            rows.append((p, style, usage))
+            rows.append(PeriodModelRow(p, style, usage, provider=p.lower()))
     return rows
 
 
@@ -536,7 +564,8 @@ def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, m
         columns = ["Name", "Mix", "Total", "Hit %"]
     for column in columns:
         table.add_column(column, no_wrap=True, overflow="ellipsis", justify="left" if column in ("Name", "Mix") else "right", ratio=1 if column == "Name" else None)
-    for label, style, usage in _provider_model_rows(stats, max_rows, expanded):
+    for row in _provider_model_rows(stats, max_rows, expanded):
+        label, style, usage = row.label, row.style, row.usage
         if usage is None:
             table.add_row(Text(label, style=style))
             continue
@@ -553,6 +582,153 @@ def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, m
                  "Total": cell(total),
                  "Hit %": f"{hit:.0f}%" if hit is not None else "—"}
         table.add_row(*(cells[column] for column in columns))
+    return table
+
+
+_PERIOD_TOTAL_STYLE = "bold bright_white"
+_PERIOD_COST_STYLE = "bold bright_green"
+_PERIOD_HIT_STYLE = "bold bright_cyan"
+
+
+def _period_cost_text(cost: CostBreakdown) -> Text:
+    amount = "unpriced" if cost.unpriced_tokens and not cost.total else format_usd(cost.total)
+    return Text(amount, style=_PERIOD_COST_STYLE)
+
+
+def _period_metric_cells(tokens: TokenBreakdown, cost: CostBreakdown, measure: str) -> dict[str, Text]:
+    values = _kind_values_of(tokens, cost, measure)
+    hit = cache_hit_pct(tokens)
+    return {
+        "Total": _period_cost_text(cost) if measure == "usd" else Text(format_tokens(tokens.total), style=_PERIOD_TOTAL_STYLE),
+        **{KIND_LABELS[kind]: Text(format_measure(values[kind], measure), style=KIND_STYLES[kind]) for kind in KINDS},
+        "Hit %": Text(f"{hit:.0f}%" if hit is not None else "—", style=_PERIOD_HIT_STYLE),
+    }
+
+
+_SHORT_KIND_LABELS = {"cache_read": "Read", "cache_write": "Write", "input": "Uncached", "output": "Out"}
+# (kind labels, total style, separator), richest first. Kind labels: full, short or none.
+_SUMMARY_LEVELS = (
+    ("full", "full", " · "), ("full", "short", "  "), ("short", "short", "  "),
+    ("short", "bare", "  "), ("none", "bare", "  "),
+)
+
+
+def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Text]:
+    """One line: total and cost, each token kind in its bar color, then hit %.
+
+    Labels, separators and extras shrink until the line fits; it never wraps.
+    """
+    values = _kind_values_of(stats.tokens, stats.cost, measure)
+    hit = cache_hit_pct(stats.tokens)
+    cost_is_known = not stats.cost.unpriced_tokens or stats.cost.total > 0
+    tokens_text = Text(format_tokens(stats.tokens.total), style=_PERIOD_TOTAL_STYLE)
+    cost_text = _period_cost_text(stats.cost)
+
+    def build(labels: str, total_style: str, sep: str) -> Text:
+        first, second = (tokens_text, cost_text) if measure == "tokens" else (cost_text, tokens_text)
+        total = Text("Total ", style="dim") if total_style == "full" else Text()
+        total.append_text(first)
+        if total_style == "full":
+            if measure == "tokens":
+                total.append(" tokens / est. " if cost_is_known else " tokens / ", style="dim")
+                total.append_text(second)
+            else:
+                total.append(" est. / " if cost_is_known else " / ", style="dim")
+                total.append_text(second)
+                total.append(" tokens", style="dim")
+        elif total_style == "short":
+            total.append(" / ", style="dim")
+            total.append_text(second)
+        items = [total]
+        for kind in KINDS:
+            item = Text("■ ", style=KIND_STYLES[kind])
+            if labels != "none":
+                item.append((KIND_LABELS if labels == "full" else _SHORT_KIND_LABELS)[kind] + " ", style="dim")
+            item.append(format_measure(values[kind], measure), style=KIND_STYLES[kind])
+            items.append(item)
+        items.append(Text.assemble(("Hit % " if labels == "full" else "Hit ", "dim"),
+                                   (f"{hit:.0f}%" if hit is not None else "—", _PERIOD_HIT_STYLE)))
+        line = Text(no_wrap=True)
+        for i, item in enumerate(items):
+            if i:
+                line.append(sep, style="dim")
+            line.append_text(item)
+        return line
+
+    for level in _SUMMARY_LEVELS:
+        line = build(*level)
+        if line.cell_len <= width:
+            return [line]
+    line.truncate(max(0, width), overflow="ellipsis")
+    return [line]
+
+
+def build_period_model_table(
+    rows: Sequence[PeriodModelRow], measure: str, width: int, *,
+    show_header: bool = True, selected: tuple[str, str] | None = None,
+    effort: Mapping[tuple[str, str], Text] | None = None,
+) -> Table:
+    """Period rows; ``effort`` adds a column with each model's top effort multiplier.
+
+    ``effort`` is keyed by (provider, model); a (provider, None) key covers a collapsed provider row.
+    """
+    table = Table(box=None, expand=True, padding=(0, 1), pad_edge=False,
+                  show_edge=False, header_style="dim", show_header=show_header)
+
+    def effort_key(row: PeriodModelRow):
+        return row.key if row.key is not None else (row.provider, None)
+
+    effort = {effort_key(row): effort[effort_key(row)] for row in rows
+              if row.usage is not None and effort and effort_key(row) in effort}
+    effort_width = max((cell.cell_len for cell in effort.values()), default=0)
+    effort_width = max(effort_width, 5) + 2 if effort else 0
+    kind_labels = [KIND_LABELS[kind] for kind in KINDS]
+    full_metrics = ["Total", *kind_labels, "Hit %"]
+    short_labels = dict(zip(kind_labels, ("Read", "Write", "Input", "Out")))
+    entries = [_period_metric_cells(row.usage.tokens, row.usage.cost, measure) if row.usage else {} for row in rows]
+    marker_width = 2 if selected is not None else 0
+    name_width = min(20, max((cell_len(row.label) + marker_width for row in rows), default=4))
+    value_widths = {
+        label: max((cells[label].cell_len for cells in entries if cells), default=0)
+        for label in full_metrics
+    }
+
+    def metrics_width(labels: dict[str, str], metrics: Sequence[str] = full_metrics) -> int:
+        return sum(max(value_widths[label], len(labels.get(label, label))) + 2 for label in metrics)
+
+    metrics = full_metrics
+    labels: dict[str, str] = {}
+    full_width = name_width + effort_width + metrics_width(labels)
+    show_mix = full_width + 12 <= width
+    if full_width > width:
+        labels = short_labels
+        if name_width + effort_width + metrics_width(labels) > width:
+            metrics = ["Total", "Hit %"]
+    show_effort = bool(effort) and name_width + effort_width + metrics_width(labels, metrics) <= width
+
+    table.add_column("Name", ratio=1, no_wrap=True, overflow="ellipsis")
+    if show_mix:
+        table.add_column("Mix", width=10, no_wrap=True)
+    for label in metrics:
+        table.add_column(labels.get(label, label), justify="right", no_wrap=True)
+    if show_effort:
+        table.add_column("Max ×", justify="right", no_wrap=True)
+
+    for row, cells in zip(rows, entries):
+        is_selected = selected is not None and row.key == selected
+        name = Text(row.label, style=row.style)
+        if selected is not None:
+            name = Text.assemble(("▶ " if is_selected else "  ", "bold cyan"), name)
+        if row.usage is None:
+            table.add_row(name)
+            continue
+        values = [name]
+        if show_mix:
+            values.append(kind_bar_line(_kind_values_of(row.usage.tokens, row.usage.cost, measure), 10))
+        values.extend(cells[label] for label in metrics)
+        if show_effort:
+            values.append(effort.get(effort_key(row), Text("—", style="dim")))
+        table.add_row(*values, style=SELECTED_ROW_STYLE if is_selected else None)
     return table
 
 
@@ -2107,6 +2283,19 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     return boxed(content, width, title="Inspector", note="rollup", height=height)
 
 
+def model_history_lines(history, model: str | None, family: str | None, width: int) -> list[Text]:
+    lines = [Text("Model history", style="bold")]
+    if history and history.providers:
+        for provider in history.providers:
+            models = history.models_by_provider.get(provider, ())
+            label = f"{family_label(provider)}: " + (", ".join(models) if models else "unknown model")
+            lines.extend(Text(part) for part in wrap_cells(label, width))
+    else:
+        label = f"Current: {model or family}" if model or family else "No model history recorded"
+        lines.extend(Text(part, style="dim") for part in wrap_cells(label, width))
+    return lines
+
+
 def inspector_lines(
     *,
     title: str,
@@ -2120,6 +2309,8 @@ def inspector_lines(
     width: int,
     height: int,
     now: datetime,
+    history=None,
+    show_history: bool = False,
 ) -> list[Text]:
     """Thread usage inspector card (boxed to height lines)."""
     iw = max(0, width - 4)
@@ -2161,6 +2352,13 @@ def inspector_lines(
         line3.append(f"{sep}active {ago_str}", style="dim")
     line3.no_wrap = True
     content.append(line3)
+
+    if history is not None or show_history:
+        history_lines = model_history_lines(history, model, family, iw)
+        budget = max(0, height - 2 - len(content) - 2)
+        if len(history_lines) > budget and budget:
+            history_lines = [*history_lines[:budget - 1], Text("… V full history", style="dim")]
+        content.extend(history_lines[:budget])
 
     # 4. A blank line
     content.append(Text(""))

@@ -338,6 +338,14 @@ class UsageStep:
     thinking: int
 
 
+@dataclass(frozen=True, slots=True)
+class ChatModelHistory:
+    starting_provider: str | None
+    starting_model: str | None
+    providers: tuple[str, ...]
+    models_by_provider: dict[str, tuple[str, ...]]
+
+
 @dataclass(slots=True)
 class UsageReport:
     generated_at: datetime
@@ -349,6 +357,7 @@ class UsageReport:
     lifetime_stats: UsageStats = field(default_factory=UsageStats)
     steps: list[UsageStep] = field(default_factory=list)
     _period_cache: dict[tuple[str, int, str], PeriodUsage] = field(default_factory=dict, repr=False, compare=False)
+    chat_history: dict[str, ChatModelHistory] = field(default_factory=dict)
 
     def period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage:
         if offset == 0 and provider == "all" and key in self.periods:
@@ -551,6 +560,27 @@ def build_period(window: PeriodWindow, steps: Sequence[UsageStep], provider: str
     return usage
 
 
+def _chat_model_history(
+    observations: list[tuple[datetime, str, str, str, str | None, bool]],
+) -> ChatModelHistory:
+    starting_provider = starting_model = None
+    models_by_provider: dict[str, dict[str, str]] = {}
+    observations.sort(key=lambda observation: observation[:3])
+    for _, _, _, provider, recorded_model, is_subagent in observations:
+        models = models_by_provider.setdefault(provider, {})
+        model = (recorded_model or "").strip()
+        if not model or model.lower() == "unknown" or model.startswith("<"):
+            model = None
+        if starting_provider is None and not is_subagent:
+            starting_provider, starting_model = provider, model
+        if model is not None:
+            models.setdefault(model_key(model) or model, model)
+    return ChatModelHistory(
+        starting_provider, starting_model, tuple(models_by_provider),
+        {provider: tuple(models.values()) for provider, models in models_by_provider.items()},
+    )
+
+
 def build_store_usage_report(store: TelemetryStore, now: datetime,
                              statuses: dict[str, str] | None = None) -> UsageReport:
     windows = {key: period_window(key, now) for key in PERIODS}
@@ -561,6 +591,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     external = external_chats(sessions, bindings, threads, prompts)
 
     all_time: dict[str, tuple[ThreadUsage, set[str]]] = {}
+    history_observations: dict[str, list[tuple[datetime, str, str, str, str | None, bool]]] = {}
     lifetime_stats = UsageStats()
     start = min(w.start.astimezone(timezone.utc) for w in windows.values())
     end = max(w.end.astimezone(timezone.utc) for w in windows.values())
@@ -571,6 +602,9 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         t = datetime.fromisoformat(step["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
         family = provider_family(step["provider"])
         row_id, is_subagent = attribute_session(step["session_key"], sessions, bindings, threads)
+        history_observations.setdefault(row_id, []).append(
+            (t, step["session_key"], step["event_id"], family.lower(), step["model"], is_subagent)
+        )
         if row_id.startswith("session:"):
             root_key = row_id[len("session:"):]
             title = session_title(sessions[root_key], prompts.get(root_key))
@@ -611,8 +645,10 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     for row_id, (row, families) in all_time.items():
         row.providers = [f for f in PROVIDER_ORDER if f in families]
         lifetime[row_id] = row
+    chat_history = {row_id: _chat_model_history(observations)
+                    for row_id, observations in history_observations.items()}
     return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external,
-                       lifetime_stats=lifetime_stats, steps=steps)
+                       lifetime_stats=lifetime_stats, steps=steps, chat_history=chat_history)
 
 
 def read_store_usage_report(store: TelemetryStore, snapshot: T3StateSnapshot,

@@ -16,22 +16,12 @@ def provider_tabs_title(nav: NavigationState) -> Text:
     for i, provider in enumerate(HOME_PROVIDERS, 1):
         if i > 1:
             title.append(" │ ", style="dim")
-        is_active = (not nav.quota_view) and (not getattr(nav, "reasoning_view", False)) and (provider == nav.home_provider)
+        is_active = provider == nav.home_provider
         name = provider.capitalize()
         if is_active:
             title.append(f"{i} ● {name}", style="bold cyan")
         else:
             title.append(f"{i} {name}", style="dim")
-    title.append(" │ ", style="dim")
-    if nav.quota_view:
-        title.append("5 ● Quota", style="bold cyan")
-    else:
-        title.append("5 Quota", style="dim")
-    title.append(" │ ", style="dim")
-    if getattr(nav, "reasoning_view", False):
-        title.append("6 ● Reasoning", style="bold cyan")
-    else:
-        title.append("6 Reasoning", style="dim")
     title.append(" ")
     return title
 

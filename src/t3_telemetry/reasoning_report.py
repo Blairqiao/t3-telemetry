@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from math import fsum
+from sqlite3 import Row
 from statistics import fmean, median
 import threading
 import time as clock_time
@@ -18,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.prices import model_key, step_cost
-from t3_telemetry.providers import PROVIDER_KEYS, family_label
+from t3_telemetry.providers import PROVIDER_KEYS, family_label, provider_key
 from t3_telemetry.reasoning import (
     DEFAULT_BASELINE_LEVEL,
     extract_model_reasoning_level,
@@ -70,6 +71,19 @@ class ModelReasoningComparison:
     baseline_level: str
     has_baseline: bool
     levels: tuple[LevelStats, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningScope:
+    """A provider/model selection in a timezone-aware, half-open calendar range.
+
+    ``provider="all"`` or ``model=None`` widens the scope to every provider or model.
+    """
+
+    start: datetime
+    end: datetime
+    provider: str
+    model: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,26 +202,58 @@ def build_reasoning_report(
     store: TelemetryStore, now: datetime, *, days: int | None = None,
     baseline: str = DEFAULT_BASELINE_LEVEL, provider: str = "all",
 ) -> ReasoningReport:
-    baseline = normalize_reasoning_level(baseline) or DEFAULT_BASELINE_LEVEL
     if days is None:
         rows = store.all_steps()
     else:
         rows = store.steps_between(utc_iso(now - timedelta(days=days)), utc_iso(now))
     if provider != "all":
         rows = [row for row in rows if row["provider"] == provider]
+    return _build_reasoning_report(rows, now, days=days, baseline=baseline, provider=provider)
 
+
+def build_period_reasoning_report(
+    store: TelemetryStore, now: datetime, scope: ReasoningScope, *,
+    baseline: str = DEFAULT_BASELINE_LEVEL,
+) -> ReasoningReport:
+    rows = store.steps_between(utc_iso(scope.start), utc_iso(scope.end))
+    session_models = {session.session_key: session.model for session in store.sessions()}
+    return _build_reasoning_report(
+        rows, now, days=None, baseline=baseline, provider=scope.provider,
+        model_filter=(None if scope.provider == "all" else scope.provider, scope.model),
+        session_models=session_models,
+    )
+
+
+def _build_reasoning_report(
+    rows: list[Row], now: datetime, *, days: int | None, baseline: str, provider: str,
+    model_filter: tuple[str | None, str | None] | None = None, session_models: dict[str, str | None] | None = None,
+) -> ReasoningReport:
+    baseline = normalize_reasoning_level(baseline) or DEFAULT_BASELINE_LEVEL
     step_buckets: _Buckets = defaultdict(lambda: defaultdict(list))
     turn_accum: dict[tuple[_ModelKey, str, str, str], _Sample] = defaultdict(_Sample)
-    unlabeled_steps = ungrouped_turn_steps = 0
+    total_steps = unlabeled_steps = ungrouped_turn_steps = 0
     for row in rows:
-        model = (row["model"] or "").strip()
+        raw_provider = row["provider"]
+        if model_filter is None:
+            model = (row["model"] or "").strip()
+            source = raw_provider if raw_provider in PROVIDER_KEYS else "other"
+        else:
+            source = provider_key(raw_provider) or "other"
+            if model_filter[0] is not None and source != model_filter[0]:
+                continue
+            model = row["model"]
+            if not model and session_models is not None:
+                model = session_models.get(row["session_key"])
+            name = model_key(model) or (model if model and not model.startswith("<") else "unknown")
+            if model_filter[1] is not None and name != model_filter[1]:
+                continue
+
+        total_steps += 1
         level = normalize_reasoning_level(row["reasoning_level"]) or extract_model_reasoning_level(model)
-        if level is None or not model or model.startswith("<"):
+        if level is None or not model or not model.strip() or model.lstrip().startswith("<"):
             unlabeled_steps += 1
             continue
-        raw_provider = row["provider"]
-        source = raw_provider if raw_provider in PROVIDER_KEYS else "other"
-        key = (source, model_key(model) or model)
+        key = (source, name) if model_filter is not None else (source, model_key(model) or model)
 
         stamp = datetime.fromisoformat(row["ts"]).astimezone(timezone.utc)
         input_tokens = row["input_tokens"]
@@ -240,8 +286,8 @@ def build_reasoning_report(
         days=days,
         provider_filter=provider,
         baseline_level=baseline,
-        total_steps=len(rows),
-        labeled_steps=len(rows) - unlabeled_steps,
+        total_steps=total_steps,
+        labeled_steps=total_steps - unlabeled_steps,
         unlabeled_steps=unlabeled_steps,
         ungrouped_turn_steps=ungrouped_turn_steps,
         per_turn=_compare_models(turn_buckets, baseline),
@@ -388,14 +434,14 @@ class ReasoningCache:
     """Rebuild the reasoning report at most every ``max_age`` seconds or when parameters change.
 
     With ``background=True``, builds run on a daemon thread and ``get`` returns
-    the previous report (or None while building).
+    a previous report only when it matches the requested scope and baseline.
     """
 
     def __init__(
         self,
         max_age: float = 15.0,
         clock: Callable[[], float] = clock_time.monotonic,
-        reader: Callable[[int | None, str, str], ReasoningReport] | None = None,
+        reader: Callable[[ReasoningScope, str], ReasoningReport] | None = None,
         background: bool = False,
     ) -> None:
         self.max_age = max_age
@@ -404,7 +450,8 @@ class ReasoningCache:
         self.background = background
         self.report: ReasoningReport | None = None
         self.built_at: float | None = None
-        self._params: tuple[int | None, str, str] | None = None
+        self._key: tuple[ReasoningScope, str] | None = None
+        self._pending_force: tuple[ReasoningScope, str] | None = None
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
 
@@ -415,43 +462,42 @@ class ReasoningCache:
     def get(
         self,
         *,
-        days: int | None = None,
+        scope: ReasoningScope,
         baseline: str = DEFAULT_BASELINE_LEVEL,
-        provider: str = "all",
         force: bool = False,
     ) -> ReasoningReport | None:
-        params = (days, baseline, provider)
+        key = (scope, baseline)
         with self._lock:
-            now = self.clock()
-            stale = (
-                force
-                or self.report is None
-                or self._params != params
-                or self.built_at is None
-                or now - self.built_at >= self.max_age
-            )
-            if not stale:
-                return self.report
-            if not self.background or self.reader is None:
-                if self.reader is not None:
-                    self.report = self.reader(days, baseline, provider)
-                    self.built_at = now
-                    self._params = params
-                return self.report
+            report = self.report if self._key == key else None
+            if self._pending_force != key:
+                self._pending_force = None
             if self.refreshing:
+                if force:
+                    self._pending_force = key
+                return report
+            now = self.clock()
+            stale = (force or self._pending_force == key or self._key != key or self.built_at is None
+                     or now - self.built_at >= self.max_age)
+            if not stale or self.reader is None:
+                return report
+            self._pending_force = None
+            if not self.background:
+                self.report = self.reader(scope, baseline)
+                self.built_at = now
+                self._key = key
                 return self.report
 
-            def _work() -> None:
+            def work() -> None:
                 try:
-                    res = self.reader(days, baseline, provider)
-                    with self._lock:
-                        self.report = res
-                        self.built_at = self.clock()
-                        self._params = params
+                    result = self.reader(scope, baseline)
                 except Exception:
-                    pass
+                    result = None
+                with self._lock:
+                    if result is not None or self._key != key:
+                        self.report = result
+                    self.built_at = self.clock()
+                    self._key = key
 
-            self._worker = threading.Thread(target=_work, name="reasoning-cache", daemon=True)
+            self._worker = threading.Thread(target=work, name="reasoning-cache", daemon=True)
             self._worker.start()
-            return self.report
-
+            return report
