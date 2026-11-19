@@ -163,7 +163,7 @@ def render(report, width, unit):
 
 
 @pytest.mark.parametrize("unit", ["turn", "step", "both"])
-@pytest.mark.parametrize("width", [80, 100, 140])
+@pytest.mark.parametrize("width", [80, 100, 140, 180])
 def test_reasoning_report_renders_selected_units_and_adapts_columns(store, width, unit):
     store.upsert_steps([
         step("base", "medium", 50, thinking_tokens=10),
@@ -181,12 +181,29 @@ def test_reasoning_report_renders_selected_units_and_adapts_columns(store, width
     assert ("Steps/t" in output) == (width >= 92 and unit in ("turn", "both"))
     assert ("Med. Out" in output) == (width >= 115)
     assert "2.00×" in output
-    assert ("+100%" in output) == (width >= 100)
+    if width >= 180:
+        assert "+100%" in output
+    elif width < 100:
+        assert "+100%" not in output
     assert "(base)" in output and "(—)" in output
     assert output.count(MODEL) == (2 if unit == "both" else 1)
     assert "* fewer than 5 samples (noisy)" in output
     assert "Unlabeled steps excluded: 1" in output
     assert ("Steps without a turn ID excluded from per-turn totals: 1" in output) == (unit != "step")
+
+
+@pytest.mark.parametrize("width", [100, 140])
+def test_reasoning_report_keeps_each_row_on_one_line(store, width):
+    store.upsert_steps([
+        step("base", "medium", 1_200, thinking_tokens=84, input_tokens=70_000),
+        step("high", "high", 46_100, thinking_tokens=19_000, input_tokens=3_400_000),
+        step("low", "low", 13_100, thinking_tokens=3_000, input_tokens=880_000),
+    ])
+    output = render(build_reasoning_report(store, NOW), width, "turn")
+    rows = [line for line in output.splitlines()[1:] if "×" in line or "(base)" in line]
+    assert len(rows) == 3
+    assert all(line.count("×") in (0, 4 if width < 115 else 5) for line in rows)
+    assert ("Steps/t" in output) == (width >= 140)  # dropped at 100 so outlier rows fit
 
 
 def test_reasoning_report_empty_and_ungrouped_messages(store):
