@@ -1,7 +1,7 @@
 # PRICES_CHECKED: 2026-11-13
 # Sources: https://github.com/rsaryev/tokendoctor/blob/main/lib/prices.mjs (lib/prices.mjs; Claude checked
 # 2026-11-10 against https://platform.claude.com/docs/en/about-claude/pricing),
-# https://ai.google.dev/gemini-api/docs/pricing (Gemini checked 2026-11-13),
+# https://ai.google.dev/gemini-api/docs/pricing (Gemini checked 2026-11-13; Neon 2026-11-18),
 # https://aistudio.google.com/docs/pricing, https://openai.com/index/gpt-6-1-sol/,
 # https://aitokenprice.com/pricing/gpt-6 (third-party, verify).
 from dataclasses import dataclass
@@ -58,6 +58,7 @@ _TABLE: dict[str, list[tuple[date | None, Rate]]] = {
     "gpt-6-luna": [(None, Rate(0.1, 0.5, 0.01, 0.125))],  # third-party, verify
     "gemini-4-carbon": [(None, Rate(2, 10, 0.1, 2.5)), (date(2026, 12, 1), Rate(4, 20, 0.2, 5))],
     "gemini-4-argon": [(None, Rate(2, 10, 0.1, 2.5)), (date(2026, 12, 1), Rate(4, 20, 0.2, 5))],
+    "gemini-4-neon": [(None, Rate(3, 15, 0.15, 3.75))],
     "gemini-4-hydrogen": [(None, Rate(1.5, 7.5, 0.075, 1.875))],
     "gemini-3.8-flash": [(None, Rate(0.75, 3.75, 0.075, 0.9375)), (date(2027, 1, 1), Rate(1.5, 7.5, 0.15, 1.875))],
     "gemini-3.6-flash": [(None, Rate(0.75, 3.75, 0.075, 0.9375)), (date(2027, 1, 1), Rate(1.5, 7.5, 0.15, 1.875))],
@@ -93,6 +94,8 @@ _MODEL_ALIASES: dict[str, str] = {
     "carbon": "gemini-4-carbon",
     "gemini-argon": "gemini-4-argon",
     "argon": "gemini-4-argon",
+    "gemini-neon": "gemini-4-neon",
+    "neon": "gemini-4-neon",
     "gemini-hydrogen": "gemini-4-hydrogen",
     "hydrogen": "gemini-4-hydrogen",
     "gemini-flash": "gemini-3.8-flash",
@@ -144,7 +147,7 @@ def model_key(model: str | None) -> str | None:
             if alias in ("sonnet", "opus", "haiku", "fable"):
                 candidate = f"claude-{alias}{suffix}"
                 break
-            if alias in ("argon", "flash", "carbon", "hydrogen", "flash-lite", "pro"):
+            if alias in ("argon", "flash", "carbon", "hydrogen", "neon", "flash-lite", "pro"):
                 candidate = f"gemini-{alias}{suffix}"
                 break
             if alias in ("sol", "terra", "astra", "luna"):
