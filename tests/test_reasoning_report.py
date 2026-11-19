@@ -1,12 +1,19 @@
 from datetime import datetime, timedelta, timezone
 import io
 import json
+from zoneinfo import ZoneInfo
 
 import pytest
 from rich.console import Console
 
-from t3_telemetry.reasoning_report import build_reasoning_report, render_reasoning_report
+from t3_telemetry.reasoning_report import (
+    ReasoningScope,
+    build_period_reasoning_report,
+    build_reasoning_report,
+    render_reasoning_report,
+)
 from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+from t3_telemetry.usage import build_store_usage_report
 
 NOW = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
 MODEL = "gpt-6.2-sol"
@@ -152,6 +159,56 @@ def test_reasoning_report_requires_antigravity_user_turn_and_filters_rows(store)
     assert (per_turn.samples, per_turn.total_steps, per_turn.mean_output) == (1, 2, 20)
     assert (per_step.samples, per_step.total_steps, per_step.mean_output) == (4, 4, 10)
     assert per_turn.output_ratio == per_step.output_ratio == 1
+
+
+def test_period_reasoning_report_matches_historical_model_row_and_clips_crossing_turn(store):
+    now = NOW.astimezone(ZoneInfo("America/Chicago"))
+    start = datetime(2026, 11, 1, tzinfo=now.tzinfo)
+    end = start + timedelta(days=1)
+    last_hour = end - timedelta(minutes=30)
+    model = "gpt-6.1-sol"
+
+    def at(event, when, level, output, *, session="codex", step_model=model, turn="turn:1"):
+        return StepRecord(session, event, utc_iso(when), step_model,
+                          output_tokens=output, reasoning_level=level, turn_id=turn)
+
+    store.upsert_sessions([SessionRecord("alias", "codex-custom", "alias", model="sol-high")])
+    store.upsert_steps([
+        at("before", start - timedelta(microseconds=1), "high", 100),
+        at("start", start, None, 10, step_model="sol-high"),
+        at("late", last_hour, "high", 20),
+        at("end", end, "high", 200),
+        at("today", now, "medium", 100),
+        at("other-provider", start, "medium", 100, session="claude"),
+        at("other-model", start, "medium", 100, step_model="gpt-6.2-astra"),
+        at("unlabeled", start, None, 5),
+        at("ungrouped", start, None, 40, session="alias", step_model=None, turn=None),
+    ])
+    period = build_store_usage_report(store, now).period("today", offset=-18)
+    assert len(period.window.bucket_starts) == 25
+    scope = ReasoningScope(period.window.start, period.window.end, "codex", model)
+    report = build_period_reasoning_report(store, now, scope, baseline=" MED ")
+
+    assert (report.generated_at, report.days, report.provider_filter, report.baseline_level) == (
+        now, None, "codex", "medium",
+    )
+    usage = period.stats.provider_models["Codex"][model]
+    assert report.total_steps == usage.steps == 4
+    assert (report.labeled_steps, report.unlabeled_steps, report.ungrouped_turn_steps) == (3, 1, 1)
+    for models, sample_count, step_count, output in [(report.per_turn, 1, 2, 30), (report.per_step, 3, 3, 70)]:
+        comparison, = models
+        assert (comparison.provider, comparison.model) == ("codex", model)
+        assert not comparison.has_baseline
+        high, = comparison.levels
+        assert (high.level, high.samples, high.total_steps, high.sum_output) == ("high", sample_count, step_count, output)
+        assert high.output_ratio is None
+        assert high.cost_ratio is None
+    assert report.per_step[0].levels[0].sum_output + 5 == usage.tokens.output_tokens
+
+    rolling = build_reasoning_report(store, now, days=30, provider="codex")
+    codex, = [comparison for comparison in rolling.per_step if comparison.model == model]
+    high, = codex.levels
+    assert (rolling.total_steps, rolling.unlabeled_steps, high.sum_output) == (6, 1, 330)
 
 
 def render(report, width, unit):
