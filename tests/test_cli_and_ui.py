@@ -2915,3 +2915,20 @@ def test_limits_records_live_readings_when_store_enabled(tmp_path, monkeypatch, 
             assert conn.execute("SELECT instance_id, used, source FROM quota_readings").fetchall() == [
                 ("codex", 0.42, "live"),
             ]
+
+
+def test_quota_cli_prints_offline_json(tmp_path, capsys, monkeypatch):
+    def unexpected_poll(*args, **kwargs):
+        pytest.fail("offline quota report must not poll")
+
+    monkeypatch.setattr("t3_telemetry.cli.default_poller", unexpected_poll)
+    db = tmp_path / "store.db"
+    assert main(["--quota", "--json", "--no-store", "--offline", "--store", str(db),
+                 "--t3-dir", str(tmp_path)]) == 0
+    output = capsys.readouterr()
+    payload = json.loads(output.out)
+    assert payload["generated_at"].endswith("Z")
+    assert payload["days"] == 14
+    assert payload["fits"] == payload["collecting"] == payload["headroom"] == []
+    assert payload["unmapped_steps"] == 0
+    assert not output.err

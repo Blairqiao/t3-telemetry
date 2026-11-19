@@ -132,6 +132,30 @@ Rows without a reading show an unknown reset time or a short status note:
 - **Claude:** `claude not installed`, `claude timed out`, `claude failed to start`, `not signed in`, `claude failed (exit n)`, or `no 5h window reported`.
 - **Codex:** `codex not installed`, `codex timed out`, `not signed in`, `codex refused the request`, `codex failed to start`, or `no 5h window reported`.
 
+## Quota efficiency
+
+Run `t3-top --quota` to estimate subscription quota used per model, compare it with
+API pricing, and see how much quota is left before a reset. The report uses the last
+14 days of stored telemetry. Add `--json` for per-token-kind estimates and machine-readable
+output, or `--offline` to use stored quota readings and file history.
+
+Antigravity quota history starts when you first run t3-top with live polling enabled.
+Leave the dashboard open or run `t3-top --quota-poll` to keep recording readings
+every minute. Pools display `collecting` until there is enough data for an estimate.
+
+- **× per token** compares models at the pool's observed mix of input, cached, and output
+  tokens. A model at 1.6× uses about 60% more quota per token than the cheapest model
+  with enough evidence for comparison.
+- **quota ∝ API price** says whether the models' fitted quota use per API-equivalent
+  dollar agrees within the fit's tolerance or estimated ranges.
+- **implied $/1M in/out** translates an unpriced model's fitted quota weights into
+  estimated per-million-token prices using the pool's reference quota per dollar.
+- **Headroom** shows the latest quota used, projected block time at the recent burn
+  rate, and how many API-equivalent dollars or tokens would fit if you used one model.
+
+Claude and Codex history is reported in whole percents, so those estimates have lower
+confidence than fits from Antigravity's precise readings.
+
 ## Command-line options
 
 | Flag | What it does |
@@ -143,6 +167,8 @@ Rows without a reading show an unknown reset time or a short status note:
 | `--list` | List recent T3 threads with totals and exit. |
 | `--sessions` | List native sessions in the store (T3, CLI and SDK) and exit. |
 | `--limits` | Print each provider account's current 5-hour and weekly usage windows and exit. Combine with `--json`. |
+| `--quota` | Estimate per-model subscription quota use and show headroom. Combine with `--json`. |
+| `--quota-poll` | Record quota readings every 60 seconds without the dashboard. |
 | `--offline` | Run offline: disable live 5h and weekly limits from `agy`, `claude`, or `codex` (env: `T3_TELEMETRY_OFFLINE=1`). |
 | `--sync` | Sync the store once, print counts, and exit. |
 | `--no-store` | Don't sync; read the store as it is. |
