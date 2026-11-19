@@ -125,3 +125,30 @@ def test_file_change_paths_from_dictionary(tmp_path):
     )
     item, = parse_codex_file(path).items
     assert (item.kind, item.text) == ("edit", "first.py (+1 more)")
+
+
+def test_reasoning_switch_and_resume(tmp_path):
+    path = tmp_path / "rollout-test.jsonl"
+
+    def usage(event_id):
+        return line("token_usage_record", {"response_id": event_id, "usage": {"input_tokens": 7}})
+
+    path.write_bytes(
+        line("session_meta", {"id": "session-id"})
+        + line("turn_context", {"effort": "MED", "collaboration_mode": {"settings": {"reasoning_effort": "low"}}})
+        + usage("medium")
+        + line("turn_context", {"collaboration_mode": {"settings": {"reasoning_effort": "high"}}})
+        + usage("high")
+        + line("turn_context", {"effort": "xhigh"})
+        + line("turn_context", {"effort": {}, "collaboration_mode": {"settings": [1]}})
+        + usage("xhigh")
+    )
+    result = parse_codex_file(path)
+    assert [s.reasoning_level for s in result.steps] == ["medium", "high", "xhigh"]
+    assert result.sessions[0].reasoning_level == "xhigh"
+
+    with path.open("ab") as stream:
+        stream.write(usage("resumed"))
+    resumed = parse_codex_file(path, result.offset, "session-id", reasoning_level=result.sessions[0].reasoning_level)
+    assert [(s.event_id, s.reasoning_level) for s in resumed.steps] == [("resumed", "xhigh")]
+    assert resumed.sessions[0].reasoning_level == "xhigh"
