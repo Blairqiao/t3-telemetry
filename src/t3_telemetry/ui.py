@@ -2234,6 +2234,19 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     return boxed(content, width, title="Inspector", note="rollup", height=height)
 
 
+def model_history_lines(history, model: str | None, family: str | None, width: int) -> list[Text]:
+    lines = [Text("Model history", style="bold")]
+    if history and history.providers:
+        for provider in history.providers:
+            models = history.models_by_provider.get(provider, ())
+            label = f"{family_label(provider)}: " + (", ".join(models) if models else "unknown model")
+            lines.extend(Text(part) for part in wrap_cells(label, width))
+    else:
+        label = f"Current: {model or family}" if model or family else "No model history recorded"
+        lines.extend(Text(part, style="dim") for part in wrap_cells(label, width))
+    return lines
+
+
 def inspector_lines(
     *,
     title: str,
@@ -2247,6 +2260,8 @@ def inspector_lines(
     width: int,
     height: int,
     now: datetime,
+    history=None,
+    show_history: bool = False,
 ) -> list[Text]:
     """Thread usage inspector card (boxed to height lines)."""
     iw = max(0, width - 4)
@@ -2288,6 +2303,13 @@ def inspector_lines(
         line3.append(f"{sep}active {ago_str}", style="dim")
     line3.no_wrap = True
     content.append(line3)
+
+    if history is not None or show_history:
+        history_lines = model_history_lines(history, model, family, iw)
+        budget = max(0, height - 2 - len(content) - 2)
+        if len(history_lines) > budget and budget:
+            history_lines = [*history_lines[:budget - 1], Text("… V full history", style="dim")]
+        content.extend(history_lines[:budget])
 
     # 4. A blank line
     content.append(Text(""))

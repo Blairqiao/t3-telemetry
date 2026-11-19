@@ -84,7 +84,7 @@ from t3_telemetry.ui import (
     boxed, hstack, usage_card_lines, usage_row_line,
     limits_strip,
     format_tokens,
-    magnitude_text, model_pill, inspector_lines,
+    magnitude_text, model_pill, inspector_lines, model_history_lines, short_model,
     get_status_style,
 )
 from t3_telemetry.screen_common import (
@@ -409,7 +409,7 @@ def run_live_loop(
             nav.notice,
             nav.home_focus, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
-            nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
+            nav.measure, nav.graph_split, nav.models_expanded, nav.inspector, nav.history_open, nav.history_scroll,
             nav.quota_view, nav.quota_pool_key, nav.quota_pool_scroll, nav.quota_focus,
             nav.quota_detail_scroll, nav.quota_win, nav.quota_expanded,
             nav.reasoning_view, nav.reasoning_model_key, nav.reasoning_model_scroll, nav.reasoning_focus,
@@ -490,7 +490,7 @@ def run_live_loop(
                         roots.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
                         cached_roots = roots
 
-                        browser.navigation.reconcile_roots(roots, usage.external if usage is not None else ())
+                        browser.navigation.reconcile_roots(roots, usage.external if usage else (), getattr(usage, "chat_history", None))
 
                         if args.thread_query and not query_resolved:
                             chosen_id = resolve_thread_id_in_snapshot(snapshot, args.thread_query)
@@ -759,6 +759,8 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             next_tab = "subagents" if node.subagents else "overview"
             preview = "  I preview" if max(10, width - 4) >= 110 else ""
             keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
+    elif nav.history_open:
+        keys = "W/S scroll  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
         next_focus = "detail" if nav.quota_focus == "pools" else "pools"
         move_verb = "scroll" if nav.quota_focus == "detail" else "move"
@@ -783,7 +785,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = f"1-4 provider  5 quota  Tab chats  A/D period  E/Enter open  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"1-4 provider  5 quota  Tab usage  W/S move  E/Enter open{inspector}  {money}  q quit"
+            keys = f"1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history{inspector}  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -834,8 +836,29 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
     if chat is None:
         right = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=height)
     else:
-        right = inspector_lines(title=chat.title, status=_chat_status(snapshot, chat), model=chat.model, family=family_label(chat.provider), reasoning=chat.reasoning, created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc))
+        right = inspector_lines(title=chat.title, status=_chat_status(snapshot, chat), model=chat.model, family=family_label(chat.provider), reasoning=chat.reasoning, created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc), history=chat.history, show_history=True)
     return hstack([left, right[:height]], [list_w, iw], gap=1)[:height]
+
+
+def _home_model_label(chat, width: int | None = None) -> Text:
+    history = chat.history
+    has_starter = history is not None and history.starting_provider is not None
+    provider = history.starting_provider if has_starter else chat.provider
+    model = history.starting_model if has_starter else chat.model
+    family = family_label(provider)
+    others = [family_label(key) for key in history.providers if key != (provider or "other")] if history else []
+    if not others:
+        return _fit(model_pill(model or family, family), width) if width is not None else model_pill(model or family, family)
+    leading = Text(short_model(model) if model else family, style=model_pill(model, family).style)
+    suffix = "+" + "+".join(others)
+    if width is not None and leading.cell_len + len(suffix) > width:
+        suffix = suffix.replace("Antigravity", "Antig.")
+        while others and len(suffix) >= width:
+            others.pop()
+            suffix = ("+" + "+".join(others)).replace("Antigravity", "Antig.") if others else ""
+        leading = _fit(leading, width - len(suffix))
+    leading.append(suffix)
+    return leading
 
 
 def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False):
@@ -855,8 +878,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         totals.append(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—"))
     token_w = max((len(x) for x in totals), default=0)
 
-    models = [model_pill(root.model, family_label(root.provider)) for root in window]
-    model_w = min(max((m.cell_len for m in models), default=0), max(0, inner_width // 3))
+    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - token_w - 20))
     origin_w = 5
     if inner_width - 2 - origin_w - (2 + model_w) - (2 + token_w) < 14:
         origin_w = 0
@@ -864,7 +886,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         model_w = 0
     title_w = max(1, inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + token_w))
 
-    for root, model_label, total_str in zip(window, models, totals):
+    for root, total_str in zip(window, totals):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
@@ -878,6 +900,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         if origin_w:
             line.append(f"  {root.origin if root.origin in ('T3', 'CLI', 'SDK') else '?':<3}", style="dim")
         if model_w:
+            model_label = _home_model_label(root, model_w)
             line.append("  ")
             line.append_text(_fit(Text(model_label.plain) if is_selected else model_label, model_w))
         line.append(" " * max(0, inner_width - token_w - line.cell_len))
@@ -921,7 +944,7 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     this_hour_seg.append(format_measure(hour_val, nav.measure))
 
     running_count = 0
-    visible = home_roots(home_chats(roots, usage.external if usage is not None else ()), nav.home_provider)
+    visible = home_roots(home_chats(roots, usage.external if usage else (), getattr(usage, "chat_history", None)), nav.home_provider)
     for root in visible:
         if _chat_status(snapshot, root) == "running":
             running_count += 1
@@ -984,8 +1007,18 @@ CHATS_MIN_LINES = 8
 
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
     external = usage.external if usage is not None else []
-    nav.reconcile_roots(roots, external)
-    chats = home_roots(home_chats(roots, external), nav.home_provider)
+    history = getattr(usage, "chat_history", None)
+    nav.reconcile_roots(roots, external, history)
+    chats = home_roots(home_chats(roots, external, history), nav.home_provider)
+    if nav.history_open:
+        chat = next((chat for chat in chats if chat.thread_id == nav.selected_id), None)
+        if chat:
+            lines = model_history_lines(chat.history, chat.model, family_label(chat.provider) if chat.provider else None, inner_width - 4)
+            rows = max(1, inner_height - 2)
+            nav.history_max_scroll = max(0, len(lines) - rows)
+            nav.history_scroll = min(nav.history_scroll, nav.history_max_scroll)
+            return boxed(lines[nav.history_scroll:nav.history_scroll + rows], inner_width, title="Inspector", height=inner_height)
+
     if limits is not None and nav.home_provider != "all":
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]
     focused = nav.home_focus == "usage"

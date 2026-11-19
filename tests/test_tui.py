@@ -2388,7 +2388,7 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 140).plain == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
@@ -3240,3 +3240,44 @@ def test_home_keys_unaffected_by_period_navigation():
     browser.handle_key("ENTER")
     assert nav.period == "today"
     assert nav.period_offset == 0
+
+
+def test_home_mixed_chat_survives_filter_refresh_and_history_scroll():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _home_body, _home_model_label
+    from t3_telemetry.tui import home_chats
+    from t3_telemetry.usage import ChatModelHistory
+
+    root = SimpleNamespace(thread_id="mixed", title="日本語 🧪", model="gemini-neon", driver="antigravity")
+    models = ("gemini-4-argon", "gemini-neon", "gemini-flash")
+    history = {"mixed": ChatModelHistory("antigravity", models[0], ("antigravity", "codex", "claude"),
+                                        {"antigravity": models, "codex": ("gpt-5",), "claude": ("claude-opus",)})}
+    chat = home_chats([root], history=history)[0]
+    assert _home_model_label(chat).plain == "argon-4+Codex+Claude"
+    assert _home_model_label(home_chats([root])[0]).plain.endswith("neon")
+    child_only = {"mixed": ChatModelHistory(None, None, ("codex",), {"codex": ("gpt-5",)})}
+    assert _home_model_label(home_chats([root], history=child_only)[0]).plain == "neon+Codex"
+    nav = NavigationState()
+    browser = TelemetryBrowser(None, nav)
+    nav.reconcile_roots([root], history=history)
+    for key in "234":
+        browser.handle_key(key)
+        nav.reconcile_roots([root], history=history)
+        assert nav.ids == ["mixed"]
+        browser.handle_key("ENTER")
+        assert nav.detail_id == "mixed"
+        browser.handle_key("ESC")
+    browser.handle_key("V")
+    usage = SimpleNamespace(external=[], chat_history=history)
+    now = datetime.now(timezone.utc)
+    lines = _home_body([root], usage, nav, None, 4, 56, now)
+    assert "gemini-4-argon" in "\n".join(line.plain for line in lines)
+    browser.handle_key("S")
+    browser.handle_key("S")
+    lines = _home_body([root], usage, nav, None, 4, 56, now)
+    browser.handle_key("S")
+    lines = _home_body([root], usage, nav, None, 4, 56, now)
+    assert "claude-opus" in "\n".join(line.plain for line in lines)
+    browser.handle_key("ESC")
+    assert nav.selected_id == "mixed" and not nav.history_open
