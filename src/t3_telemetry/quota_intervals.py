@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 from pathlib import Path
 import re
+from sqlite3 import Row
 
 from t3_telemetry.limits import read_settings_instances
-from t3_telemetry.quota_log import POOL_ALL
+from t3_telemetry.prices import KINDS, step_cost
+from t3_telemetry.quota_log import POOL_ALL, QuotaReading
 from t3_telemetry.store import TelemetryStore
 
 EFFORT_SUFFIX = re.compile(r"-(minimal|low|medium|high|xhigh|tiered)$")
@@ -101,3 +105,100 @@ class Interval:
     cost: dict[str, float]
     unpriced: frozenset[str]
     precise: bool
+
+
+def _parse_utc(text: str) -> datetime:
+    stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp.astimezone(timezone.utc)
+
+
+def group_readings(readings: list[Row]) -> dict[PoolKey, list[QuotaReading]]:
+    groups = defaultdict(list)
+    for row in readings:
+        key = row["instance_id"], row["pool"], row["win"]
+        groups[key].append(QuotaReading(*key, row["used"], _parse_utc(row["resets_at"]),
+                                        _parse_utc(row["observed_at"]), row["source"]))
+    return groups
+
+
+def unique_observations(readings: list[QuotaReading]) -> list[QuotaReading]:
+    by_time = {}
+    for reading in readings:
+        prior = by_time.get(reading.observed_at)
+        if prior is None or reading.used > prior.used:
+            by_time[reading.observed_at] = reading
+    return sorted(by_time.values(), key=lambda reading: reading.observed_at)
+
+
+@dataclass(frozen=True, slots=True)
+class _Usage:
+    ts: datetime
+    model: str
+    counts: tuple[int, int, int, int]
+    cost: float
+    unpriced: bool
+
+
+def build_intervals(
+    readings: list[Row], steps: list[Row], accounts: dict[str, str], *,
+    lag: timedelta = timedelta(0), min_delta: float = 0.02,
+    extra_pools: dict[str, tuple[str, ...]] | None = None,
+) -> list[Interval]:
+    groups = group_readings(readings)
+    extras_by_model = defaultdict(set)
+    for pool, models in (extra_pools or {}).items():
+        for model in models:
+            extras_by_model[model].add(pool)
+
+    usage = defaultdict(list)
+    for step in steps:
+        account = accounts.get(step["session_key"])
+        model = base_model(step["model"])
+        if account is None or model is None:
+            continue
+        ts = _parse_utc(step["ts"])
+        cache_read = step["cache_read_tokens"]
+        cache_write = step["cache_creation_tokens"]
+        cost = step_cost(model, ts, step["input_tokens"], cache_read, cache_write, step["output_tokens"])
+        counts = (cache_read, cache_write, step["input_tokens"], step["output_tokens"])
+        pools = {pool_for(step["provider"], model)} | extras_by_model[model]
+        for pool in pools:
+            usage[account, pool].append(_Usage(ts, model, counts, cost.total, cost.unpriced_tokens > 0))
+
+    timestamps = {}
+    for key, records in usage.items():
+        records.sort(key=lambda record: record.ts)
+        timestamps[key] = [record.ts for record in records]
+
+    intervals = []
+    for (account, pool, win), group in groups.items():
+        precise = all(row.source == "agy_poll" for row in group)
+        shift = lag if precise else timedelta(0)
+        times = timestamps.get((account, pool), ())
+        records = usage.get((account, pool), ())
+        start, *rest = unique_observations(group)
+        for end in rest:
+            delta = end.used - start.used
+            if abs((end.resets_at - start.resets_at).total_seconds()) > 120 or delta < -1e-9:
+                start = end
+                continue
+            if not precise and delta + 1e-9 < min_delta:
+                continue
+            first = bisect_right(times, start.observed_at - shift)
+            last = bisect_right(times, end.observed_at - shift)
+            tokens = defaultdict(int)
+            costs = defaultdict(float)
+            unpriced = set()
+            for idx in range(first, last):
+                record = records[idx]
+                for kind, count in zip(KINDS, record.counts):
+                    if count:
+                        tokens[record.model, kind] += count
+                if record.unpriced:
+                    unpriced.add(record.model)
+                elif record.cost:
+                    costs[record.model] += record.cost
+            intervals.append(Interval(account, pool, win, start.observed_at, end.observed_at,
+                                      max(0.0, delta), dict(tokens), dict(costs), frozenset(unpriced), precise))
+            start = end
+    return intervals
