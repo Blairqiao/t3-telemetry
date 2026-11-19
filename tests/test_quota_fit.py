@@ -150,3 +150,17 @@ def test_headroom_ignores_expired_windows_and_short_or_stale_burn_samples():
     rows = headroom(readings, [], [], NOW)
     assert {row.pool for row in rows} == {"gemini", "3p"}
     assert all(row.burn_per_hour is None and row.blocks_at is None and row.left == {} for row in rows)
+
+
+def test_headroom_ignores_oscillating_dips_in_active_window():
+    reset = NOW + timedelta(hours=3)
+    readings = [
+        {"instance_id": "agy", "pool": "gemini", "win": "5h", "source": "agy_poll",
+         "used": used, "resets_at": reset.isoformat(),
+         "observed_at": (NOW - timedelta(minutes=minute)).isoformat()}
+        for used, minute in [(0.228, 50), (0.222, 40), (0.228, 20), (0.222, 0)]
+    ]
+    row, = headroom(readings, [], [], NOW)
+    assert row.used == pytest.approx(0.228)
+    assert row.burn_per_hour == pytest.approx(0.0)
+    assert row.blocks_at is None

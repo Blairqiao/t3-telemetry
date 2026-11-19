@@ -180,9 +180,11 @@ def build_intervals(
         records = usage.get((account, pool), ())
         start, *rest = unique_observations(group)
         for end in rest:
-            delta = end.used - start.used
-            if abs(end.resets_at - start.resets_at) > RESET_TOLERANCE or delta < -1e-9:
+            if abs(end.resets_at - start.resets_at) > RESET_TOLERANCE:
                 start = end
+                continue
+            delta = end.used - start.used
+            if delta < -1e-9:
                 continue
             if not precise and delta < min_delta and not isclose(delta, min_delta):
                 continue
