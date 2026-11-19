@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from math import fsum, sqrt
 from random import Random
+from sqlite3 import Row
 from statistics import median
 
 from t3_telemetry.prices import KINDS, rate_for
-from t3_telemetry.quota_intervals import Interval
+from t3_telemetry.quota_intervals import Interval, group_readings, unique_observations
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,3 +261,48 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
                    reference, proportional, r2,
                    [m for m in models if m.model not in extra_models],
                    [m for m in models if m.model in extra_models])
+
+
+@dataclass(frozen=True, slots=True)
+class Headroom:
+    instance_id: str
+    pool: str
+    win: str
+    used: float
+    resets_at: datetime
+    observed_at: datetime
+    burn_per_hour: float | None
+    blocks_at: datetime | None
+    left: dict[str, tuple[float | None, int | None]]
+
+
+def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval],
+             now: datetime) -> list[Headroom]:
+    by_pool = {(fit.instance_id, fit.pool, fit.win): fit for fit in fits}
+    recent_cutoff = now - timedelta(hours=1)
+    result = []
+    for key, group in group_readings(readings).items():
+        observations = unique_observations(group)
+        last = observations[-1]
+        if last.resets_at <= now:
+            continue
+        first = next((row for row in observations
+                      if row.resets_at == last.resets_at and row.observed_at >= recent_cutoff), last)
+        hours = (last.observed_at - first.observed_at).total_seconds() / 3600
+        burn = (last.used - first.used) / hours if hours >= 1 / 6 else None
+        remaining = 1 - last.used
+        blocks_at = None
+        if burn is not None and burn > 0:
+            hours_left = remaining / burn
+            if hours_left < (last.resets_at - now).total_seconds() / 3600:
+                blocks_at = now + timedelta(hours=hours_left)
+
+        left = {}
+        fit = by_pool.get(key)
+        for model in fit.models if fit is not None else ():
+            per_dollar = model.per_dollar.value if model.per_dollar is not None else 0
+            per_mtok = model.per_mtok_mix or 0
+            left[model.model] = (remaining / per_dollar if per_dollar > 0 else None,
+                                int(remaining / per_mtok * 1e6) if per_mtok > 0 else None)
+        result.append(Headroom(*key, last.used, last.resets_at, last.observed_at, burn, blocks_at, left))
+    return result

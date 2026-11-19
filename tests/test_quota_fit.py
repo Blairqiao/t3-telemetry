@@ -1,10 +1,11 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from random import Random
 
 import pytest
 
 from t3_telemetry.prices import rate_for, step_cost
-from t3_telemetry.quota_fit import fit_pool, nnls, rows_for_fit
+from t3_telemetry.quota_fit import Estimate, ModelFit, fit_pool, headroom, nnls, rows_for_fit
 from t3_telemetry.quota_intervals import Interval
 
 NOW = datetime(2026, 11, 18, tzinfo=timezone.utc)
@@ -102,3 +103,36 @@ def test_rows_combine_precise_intervals_and_drop_long_gaps():
     assert rows[0].tokens[HYDROGEN, "input"] == 200
     assert rows[0].cost[HYDROGEN] == pytest.approx(0.002)
     assert fit_pool(intervals, instance_id="agy", pool="gemini", win="5h", lag_seconds=0) is None
+
+
+@pytest.mark.parametrize(("reset_hours", "blocks_hours"), [(5, 4), (2, None)])
+def test_headroom_projects_block_and_converts_remaining_quota(reset_hours, blocks_hours):
+    reset = NOW + timedelta(hours=reset_hours)
+    readings = [
+        {"instance_id": "agy", "pool": "gemini", "win": "5h", "source": "agy_poll",
+         "used": used, "resets_at": resets.isoformat(), "observed_at": ts.isoformat()}
+        for used, resets, ts in [(0.9, NOW, NOW - timedelta(minutes=50)),
+                                 (0.5, reset, NOW - timedelta(hours=1)), (0.6, reset, NOW)]
+    ]
+    model = ModelFit(HYDROGEN, Estimate(0.01, 0.01, 0.01), {}, 0.01, 1.0, None, 12, 10000, "high")
+    fit = replace(synthetic_fit(), models=[model])
+    row, = headroom(readings, [fit], [], NOW)
+
+    assert row.used == 0.6
+    assert row.burn_per_hour == pytest.approx(0.1)
+    assert row.blocks_at == (NOW + timedelta(hours=blocks_hours) if blocks_hours is not None else None)
+    assert row.left == {HYDROGEN: (40.0, 40_000_000)}
+
+
+def test_headroom_ignores_expired_windows_and_short_or_stale_burn_samples():
+    readings = []
+    for pool, reset, minutes in [("argon", 0, (60, 0)), ("gemini", 120, (9, 0)), ("3p", 120, (90, 70))]:
+        readings.extend(
+            {"instance_id": "agy", "pool": pool, "win": "weekly", "source": "agy_poll",
+             "used": used, "resets_at": (NOW + timedelta(minutes=reset)).isoformat(),
+             "observed_at": (NOW - timedelta(minutes=minute)).isoformat()}
+            for used, minute in zip((0.5, 0.6), minutes)
+        )
+    rows = headroom(readings, [], [], NOW)
+    assert {row.pool for row in rows} == {"gemini", "3p"}
+    assert all(row.burn_per_hour is None and row.blocks_at is None and row.left == {} for row in rows)
