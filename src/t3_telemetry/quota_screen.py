@@ -171,6 +171,31 @@ def _left_tokens_str(entry: QuotaPoolEntry, model: ModelFit, now: datetime) -> s
     return "—" if tokens is None else format_tokens(tokens)
 
 
+def _find_effort_entry(
+    effort: ReasoningReport | None,
+    provider: str,
+    model_name: str,
+    unit: str = "turn",
+) -> ModelReasoningComparison | None:
+    if effort is None:
+        return None
+    comparisons = effort.per_turn if unit == "turn" else effort.per_step
+    candidates = [
+        c for c in comparisons
+        if (c.model == model_name or c.model.lower() == model_name.lower() or short_model(c.model) == short_model(model_name))
+    ]
+    if not candidates:
+        return None
+    fam_candidates = [c for c in candidates if _provider_family(c.provider) == _provider_family(provider)]
+    for c in fam_candidates:
+        if any(level.level != c.baseline_level and (level.cost_ratio is not None or level.total_ratio is not None) for level in c.levels):
+            return c
+    for c in candidates:
+        if any(level.level != c.baseline_level and (level.cost_ratio is not None or level.total_ratio is not None) for level in c.levels):
+            return c
+    return fam_candidates[0] if fam_candidates else candidates[0]
+
+
 def _model_effort_cell(
     effort: ReasoningReport | None,
     provider: str,
@@ -179,17 +204,7 @@ def _model_effort_cell(
     measure: str = "tokens",
     unit: str = "turn",
 ) -> Text:
-    if effort is None:
-        return Text("—", style="dim")
-    comparisons = effort.per_turn if unit == "turn" else effort.per_step
-    entry = next(
-        (
-            c for c in comparisons
-            if _provider_family(c.provider) == _provider_family(provider)
-            and (c.model == model_name or c.model.lower() == model_name.lower() or short_model(c.model) == short_model(model_name))
-        ),
-        None,
-    )
+    entry = _find_effort_entry(effort, provider, model_name, unit=unit)
     if entry is None:
         return Text("—", style="dim")
     ratios = [
@@ -214,17 +229,7 @@ def _model_effort_levels_text(
     measure: str = "tokens",
     unit: str = "turn",
 ) -> Text | None:
-    if effort is None:
-        return None
-    comparisons = effort.per_turn if unit == "turn" else effort.per_step
-    entry = next(
-        (
-            c for c in comparisons
-            if _provider_family(c.provider) == _provider_family(provider)
-            and (c.model == model_name or c.model.lower() == model_name.lower() or short_model(c.model) == short_model(model_name))
-        ),
-        None,
-    )
+    entry = _find_effort_entry(effort, provider, model_name, unit=unit)
     if entry is None or not entry.levels or len(entry.levels) <= 1:
         return None
     parts = Text("    effort: ", style="dim")
