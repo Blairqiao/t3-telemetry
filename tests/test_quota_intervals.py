@@ -145,3 +145,18 @@ def test_usage_filters_accounts_pools_and_shifted_interval_boundaries():
     assert shifted.cost["gemini-4-hydrogen"] == pytest.approx(
         2 * (100 * 1.5 + 200 * 0.075 + 300 * 1.875 + 400 * 7.5) / 1e6)
     assert not shifted.unpriced
+
+
+def test_transient_upward_spikes_do_not_latch_burn():
+    readings = [
+        quota_row(0, 0.222661),
+        quota_row(1, 0.228484),
+        quota_row(2, 0.222815),
+        quota_row(3, 0.228484),
+        quota_row(4, 0.222892),
+        quota_row(5, 0.228484),
+        quota_row(6, 0.222892),
+    ]
+    intervals = build_intervals(readings, [], {})
+    assert sum(i.delta for i in intervals) == pytest.approx(0.222892 - 0.222661)
+

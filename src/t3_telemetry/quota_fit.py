@@ -182,8 +182,10 @@ def _solo_rows(model: str, rows: list[FitRow], *, priced: bool) -> int:
     return sum(total > 0 and value >= 0.8 * total for value, total in exposures)
 
 
-def _confidence(precise: bool, solo: int, estimate: Estimate | None) -> str:
-    if precise and solo >= 10 and estimate is not None and estimate.high - estimate.low <= 0.3 * estimate.value:
+def _confidence(precise: bool, solo: int, estimate: Estimate | None, tokens: int) -> str:
+    if estimate is None or estimate.value <= 0 or estimate.low <= 0 or tokens < 100_000:
+        return "low"
+    if precise and solo >= 10 and estimate.high - estimate.low <= 0.3 * estimate.value:
         return "high"
     return "medium" if solo >= 3 else "low"
 
@@ -246,8 +248,9 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
             mix_weight = sum(mix[kind] * estimate.value for kind, estimate in per_mtok.items())
         solo = _solo_rows(model, cost_rows if model in priced else rows, priced=model in priced)
         estimate = dollar or max(per_mtok.values(), key=lambda e: e.value, default=None)
+        model_tokens = model_totals[model]
         models.append(ModelFit(model, dollar, per_mtok, mix_weight, None, None, solo,
-                               model_totals[model], _confidence(precise, solo, estimate)))
+                               model_tokens, _confidence(precise, solo, estimate, model_tokens)))
 
     comparable = [m for m in models if m.confidence != "low" and m.model not in extra_models]
     comparable_dollars = [m.per_dollar for m in comparable if m.per_dollar is not None]
