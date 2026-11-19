@@ -231,3 +231,25 @@ def test_stub_reader_two_steps_one_with_two_tool_details(tmp_path: Path):
     assert item1.fields == {"path": "/repo/src/main.py"}
     assert item1.truncated_fields == ["path"]
     assert "/repo/src/main.py" in item1.text
+
+
+def test_reasoning_level_and_user_turns_keep_step_turn_ids(tmp_path):
+    models = ["gemini-3.8-flash-high", None, "gemini-3.8-flash-tiered", "gemini-4-hydrogen"]
+    native_steps = [
+        ModelStep(index, model=model, user_turn_index=user_turn, started_at="2026-11-03T22:08:01Z")
+        for index, model, user_turn in zip((1, 3, 11, 13), models, (1, 1, 2, 2), strict=True)
+    ]
+    conv = ConversationTelemetry("native", steps=native_steps, model_name=models[0])
+    result = parse_antigravity_conversation("native", tmp_path, reader=lambda *_: conv)
+
+    assert [step.model for step in result.steps] == [models[0], models[0], models[2], models[3]]
+    assert [step.reasoning_level for step in result.steps] == ["high", "high", "tiered", None]
+    assert [step.user_turn_id for step in result.steps] == ["turn:1", "turn:1", "turn:2", "turn:2"]
+    assert [step.turn_id for step in result.steps] == [turn.turn_id for turn in result.turns] == [
+        "step:1", "step:3", "step:11", "step:13",
+    ]
+    assert result.sessions[0].reasoning_level == "tiered"
+
+    conv.steps = []
+    empty_result = parse_antigravity_conversation("native", tmp_path, reader=lambda *_: conv)
+    assert empty_result.sessions[0].reasoning_level == "high"
