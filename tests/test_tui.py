@@ -2082,7 +2082,7 @@ def test_period_live_flow_and_frame_size(monkeypatch):
         assert "Breakdown" in output and "Top threads" in output
         assert "█" in output
         if width == 120:
-            assert "Cache hit" in output and "went to subagents" in output
+            assert "Cache hit 2.0k" in output and "Hit % 61%" in output
         nav.measure = "usd"
         output = render(cli._browser_frame([], None, nav, height, width, usage=report, now=now), width, height)
         assert "est. $" in output and "Top threads" in output
@@ -2135,7 +2135,7 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
     assert "Codex · o3" in out40
     for col in ("Cache hit", "Cache write", "Uncached", "Output", "Total", "Hit %"):
         assert col in out40
-    assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out40
+    assert "Thinking" not in out40
 
     frame24 = cli._browser_frame([], None, nav, 24, 80, usage=report, now=now)
     out24 = render(frame24, 80, 24)
@@ -2143,7 +2143,7 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
     assert "Providers & models" in out24
     assert "▸ Claude · 2 models" in out24  # no room to expand at this height
     assert "Codex · o3" in out24
-    assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out24
+    assert "Thinking" not in out24
     thread_rows = [l for l in out24.splitlines() if "Thread " in l]
     assert len(thread_rows) >= 3
 
