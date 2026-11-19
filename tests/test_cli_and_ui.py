@@ -2844,6 +2844,42 @@ def test_run_quota_poll_records_new_rows_per_round(tmp_path, monkeypatch):
     store.close()
 
 
+def test_run_quota_poll_keeps_polling_when_history_ingest_fails(tmp_path, monkeypatch):
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    from t3_telemetry import cli
+    from t3_telemetry.limits import Observation
+    from t3_telemetry.store import TelemetryStore
+
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+
+    def locked(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(cli, "ingest_quota_files", locked)
+
+    class Poller:
+        on_result = None
+        rounds = 0
+
+        def poll_once(self):
+            self.rounds += 1
+            self.on_result("claudeAgent", Observation(
+                0.1 * self.rounds, now + timedelta(hours=5), now + timedelta(minutes=self.rounds),
+            ))
+
+    output = []
+    store = TelemetryStore(tmp_path / "store.db")
+    poller = Poller()
+    assert cli.run_quota_poll(store, poller, tmp_path, sleep=lambda _s: None, max_rounds=2,
+                              out=output.append) == 0
+    assert poller.rounds == 2
+    assert sum("history ingest failed: database is locked" in line for line in output) == 2
+    assert [line.split(" recorded ")[1] for line in output if " recorded " in line] == ["1 readings", "1 readings"]
+    store.close()
+
+
 def test_quota_poll_rejects_offline(tmp_path, capsys):
     db = tmp_path / "store.db"
     assert main(["--quota-poll", "--offline", "--t3-dir", str(tmp_path), "--store", str(db)]) == 2
