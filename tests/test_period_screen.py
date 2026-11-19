@@ -207,11 +207,11 @@ def test_period_screen_footer_line():
 
     nav = NavigationState(period="week")
     foot = _footer_line(nav, None, 140).plain
-    assert foot == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
+    assert foot == "F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ cost  M models  G split  q quit"
 
     nav.measure = "usd"
     foot_usd = _footer_line(nav, None, 140).plain
-    assert "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit" in foot_usd
+    assert "F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  M models  G split  q quit" in foot_usd
 
 
 def test_scope_phrase():
@@ -231,3 +231,27 @@ def test_scope_phrase():
 
 
 
+
+
+@pytest.mark.parametrize("height", [24, 40])
+def test_period_models_scroll_to_selection_and_leave_threads_available(period_data, height):
+    from t3_telemetry.tui import TelemetryBrowser
+
+    report, now = period_data
+    stats = report.periods["week"].stats
+    for i in range(25):
+        stats.add(f"example-{i:02}", now, 1_000, 200, 30, 40, False, family="Other")
+    nav = NavigationState(period="week", selected_top_id="t0")
+    browser = TelemetryBrowser(None, nav)
+    _period_body(report, nav, height - 4, 56, now)
+    browser.handle_key("F")
+    for _ in nav.period_model_keys:
+        browser.handle_key("S")
+    lines = _period_body(report, nav, height - 4, 56, now)
+    assert nav.period_model_scroll > 0
+    assert any("▶" in line.plain and "example-" in line.plain for line in lines)
+    assert any("Thread 0" in line.plain for line in lines)
+    nav.home_provider = "antigravity"
+    lines = _period_body(report, nav, height - 4, 56, now)
+    assert any("No model usage recorded" in line.plain for line in lines)
+    assert nav.period_model_key is None and nav.period_focus == "threads"

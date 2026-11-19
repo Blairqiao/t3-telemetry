@@ -50,39 +50,49 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
     p = usage.period(nav.period, nav.period_offset, nav.home_provider)
     content_width = max(1, inner_width - 4)
     breakdown = period_summary_lines(p.stats, nav.measure, content_width)
+    expanded_rows = period_model_rows(p.stats, expanded=True)
+    nav.sync_period_models([row.key for row in expanded_rows if row.key is not None], p.window)
+    models_focused = nav.period_focus == "models"
     collapsed_rows = period_model_rows(p.stats, expanded=False)
-    # Reserve eight borders and three Top threads rows. Share the remaining
-    # lines between the mix bar, chart, and provider/model table.
+    # Reserve the Top threads list even when Models is focused.
     remaining = inner_height - 8 - len(breakdown) - 3
     if remaining >= 3 + 1 + len(collapsed_rows) + 1:
         breakdown.append(kind_bar_line(kind_values(p.stats, nav.measure), content_width))
         remaining -= 1
 
-    graph_min = min(3, max(1, remaining - len(collapsed_rows)))
-    table_room = max(0, remaining - graph_min)
-    show_header = table_room > len(collapsed_rows)
-    row_budget = max(0, table_room - int(show_header))
-    rows = collapsed_rows
-    if row_budget < len(rows):
-        rows = _provider_model_rows(p.stats, row_budget) if row_budget else []
-    if nav.models_expanded and rows:
-        expanded_budget = max(len(rows), row_budget - 2)
-        rows = _provider_model_rows(p.stats, expanded_budget, expanded=True)
+    if models_focused:
+        selected = next(i for i, row in enumerate(expanded_rows) if row.key == nav.period_model_key)
+        table_room = max(1, remaining - 1)
+        show_header = table_room >= 2
+        row_budget = table_room - int(show_header)
+        start = window_start(len(expanded_rows), selected, nav.period_model_scroll, row_budget)
+        nav.period_model_scroll = start
+        rows = expanded_rows[start:start + row_budget]
+    else:
+        graph_min = min(3, max(1, remaining - len(collapsed_rows)))
+        table_room = max(0, remaining - graph_min)
+        show_header = table_room > len(collapsed_rows)
+        row_budget = max(0, table_room - int(show_header))
+        rows = _provider_model_rows(p.stats, row_budget, expanded=nav.models_expanded) if row_budget else []
     graph_budget = remaining - len(rows) - int(show_header)
     plot_rows = min(8, max(1, graph_budget - 2))
     graph = usage_graph_lines(p, content_width, plot_rows, now, split=nav.graph_split, measure=nav.measure)
     if graph_budget < 3:
         graph = graph[1:1 + max(0, graph_budget)]
-    table = build_period_model_table(rows, nav.measure, content_width, show_header=show_header)
+    table = build_period_model_table(rows, nav.measure, content_width, show_header=show_header,
+                                     selected=nav.period_model_key if models_focused else None)
     table_lines = renderable_lines(table, content_width) if rows else []
 
+    if not nav.period_model_keys and not any(row.usage for row in expanded_rows):
+        table_lines = [Text("No model usage recorded", style="dim italic")]
     top_height = max(2, inner_height - (len(breakdown) + len(graph) + len(table_lines) + 6))
     rows = max(0, top_height - 2)
     threads = p.top(nav.measure)
     ids = [t.thread_id for t in threads]
     selected = ids.index(nav.selected_top_id) if nav.selected_top_id in ids else 0
     start_idx = window_start(len(threads), selected, nav.top_scroll, max(1, rows))
-    nav.top_scroll = start_idx
+    if not models_focused:
+        nav.top_scroll = start_idx
     window = threads[start_idx:start_idx + rows]
     token_labels = [_usage_label(t, nav.measure) for t in window]
     token_w = max((len(x) for x in token_labels), default=0)
@@ -116,8 +126,8 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
     result = []
     result.extend(boxed(breakdown, inner_width, title="Breakdown", note="tokens" if nav.measure == "tokens" else "est. $"))
     result.extend(boxed(graph, inner_width, title="Usage over time", note=nav.graph_split))
-    result.extend(boxed(table_lines, inner_width, title="Providers & models"))
-    result.extend(boxed(thread_lines, inner_width, title="Top threads", note=activity_range_label(start_idx, len(window), len(threads)), focused=True, height=top_height))
+    result.extend(boxed(table_lines, inner_width, title="Providers & models", focused=models_focused))
+    result.extend(boxed(thread_lines, inner_width, title="Top threads", note=activity_range_label(start_idx, len(window), len(threads)), focused=not models_focused, height=top_height))
     return finish(result)
 
 
