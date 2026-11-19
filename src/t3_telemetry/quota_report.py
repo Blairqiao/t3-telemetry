@@ -4,9 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import asdict, dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from math import fsum
 from pathlib import Path
+import sqlite3
+import threading
+import time as clock_time
+from typing import Callable
 
 from rich import box
 from rich.console import RenderableType
@@ -47,7 +51,13 @@ class QuotaReport:
     unmapped_steps: int
 
     def to_dict(self) -> dict:
-        return _json_value(asdict(self))
+        payload = asdict(self)
+        for fit, entry in zip(self.fits, payload["fits"]):
+            for models, entries in ((fit.models, entry["models"]), (fit.cross, entry["cross"])):
+                for model, model_entry in zip(models, entries):
+                    model_entry["tokens_per_1pct"] = fit.tokens_for_quota(model, 0.01)
+                    model_entry["tokens_per_100pct"] = fit.tokens_for_quota(model, 1.0)
+        return _json_value(payload)
 
 
 def _group_intervals(intervals: list[Interval]) -> dict[PoolKey, list[Interval]]:
@@ -94,10 +104,11 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
     for instance in agy_ids - {key[0] for key in keys}:
         keys.update((instance, pool, win) for pool, win in AGY_POOLS)
 
-    def pool_order(key: PoolKey) -> tuple[int, bool, str, str]:
+    def pool_order(key: PoolKey) -> tuple[int, str, int, int, str]:
         instance, pool, win = key
         provider = 0 if instance in agy_ids else 1 if instance.startswith("claude") else 2
-        return provider, win != "weekly", instance, pool
+        pool_rank = {"gemini": 0, "all": 0, "argon": 1, "3p": 2}.get(pool, 3)
+        return provider, instance, pool_rank, 0 if win == "5h" else 1, pool
 
     fits = []
     collecting = []
@@ -132,34 +143,28 @@ def _estimate(value: Estimate | None, confidence: str) -> Text:
     return cell
 
 
-def _mixed_estimate(model: ModelFit) -> Estimate | None:
-    value = model.per_mtok_mix
-    if value is None:
-        return None
-    per_dollar = model.per_dollar
-    if per_dollar is not None and per_dollar.value > 0:
-        factor = value / per_dollar.value
-        return Estimate(value, per_dollar.low * factor, per_dollar.high * factor)
-    return None
+def format_quota_tokens(fit: PoolFit, model: ModelFit, fraction: float) -> str:
+    tokens = fit.tokens_for_quota(model, fraction)
+    return "—" if tokens is None else format_tokens(tokens)
 
 
-def _model_table(models: list[ModelFit], width: int) -> Table:
+def _model_table(fit: PoolFit, models: list[ModelFit], width: int) -> Table:
     table = Table(box=box.SIMPLE, width=width, padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
     table.add_column("Model", overflow="fold", width=max(18, width - 62))
     table.add_column("× per\ntoken", justify="right", width=7)
     table.add_column("quota/$1", justify="right", width=13, overflow="fold")
-    table.add_column("quota/1M\ntok", justify="right", width=13, overflow="fold")
+    table.add_column("Tokens\n/ 1%", justify="right", width=7, overflow="fold")
+    table.add_column("Tokens\n/ 100%", justify="right", width=8, overflow="fold")
     table.add_column("implied\n$/1M\nin/out", justify="right", width=7)
     table.add_column("solo", justify="right", width=4)
     table.add_column("conf.", justify="right", width=6)
     for model in models:
         price = model.implied_price or {}
         implied = " / ".join(f"{price[kind]:.3g}" if kind in price else "—" for kind in ("input", "output"))
-        mix_estimate = _mixed_estimate(model)
         table.add_row(
             Text(model.model), "—" if model.relative is None else f"{model.relative:.3g}×",
             _estimate(model.per_dollar, model.confidence),
-            _estimate(mix_estimate, model.confidence) if mix_estimate else _percent(model.per_mtok_mix),
+            format_quota_tokens(fit, model, 0.01), format_quota_tokens(fit, model, 1.0),
             implied if price else "—", str(model.solo_rows), model.confidence,
         )
     return table
@@ -192,15 +197,19 @@ def _headroom_table(rows: list[Headroom], width: int) -> Table:
 
 def render_quota_report(report: QuotaReport, width: int) -> list[RenderableType]:
     output = []
+    if report.fits:
+        output.append(Text("Token estimates use each window’s observed mix, including cached tokens.", style="dim"))
     for fit in report.fits:
         verdict = "unknown" if fit.proportional is None else "yes" if fit.proportional else "no"
         output.extend([
             Text(f"{fit.instance_id} · {fit.pool} · {fit.win} — {fit.rows} rows, lag {fit.lag_seconds:g}s, "
                  f"leak {_percent(fit.leak_per_hour.value)}/h, R² {fit.r2:.3g}, quota ∝ API price: {verdict}"),
-            _model_table(fit.models, width),
+            _model_table(fit, fit.models, width),
         ])
+        if fit.r2 <= 0:
+            output.append(Text("Token estimates unavailable. Fit performs no better than a flat average.", style="dim"))
         if fit.cross:
-            output.extend([Text("Also checked against this pool"), _model_table(fit.cross, width)])
+            output.extend([Text("Also checked against this pool"), _model_table(fit, fit.cross, width)])
     for instance, pool, win, rows in report.collecting:
         output.append(Text(f"{instance} · {pool} · {win} — collecting ({rows} rows)", style="dim"))
     if report.unmapped_steps:
@@ -208,3 +217,66 @@ def render_quota_report(report: QuotaReport, width: int) -> list[RenderableType]
     output.append(_headroom_table(report.headroom, width) if report.headroom
                   else Text("Headroom — no current quota readings"))
     return output
+
+
+class QuotaCache:
+    """Rebuild the quota report at most every ``max_age`` seconds.
+
+    With ``background=True``, builds (including the first build) run on a daemon
+    thread and ``get`` returns the previous report (or ``None`` while building).
+    """
+
+    def __init__(
+        self,
+        max_age: float = 15.0,
+        clock: Callable[[], float] = clock_time.monotonic,
+        reader: Callable[[Path], QuotaReport] | None = None,
+        background: bool = False,
+    ) -> None:
+        self.max_age = max_age
+        self.clock = clock
+        self.reader = reader
+        self.background = background
+        self.report: QuotaReport | None = None
+        self.built_at: float | None = None
+        self._lock = threading.Lock()
+        self._worker: threading.Thread | None = None
+
+    @property
+    def refreshing(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    def get(self, t3_dir: Path, force: bool = False) -> QuotaReport | None:
+        with self._lock:
+            stale = force or self.built_at is None or self.clock() - self.built_at >= self.max_age
+        if stale:
+            if self.background:
+                self._start_worker(t3_dir)
+            else:
+                self._refresh(t3_dir)
+        with self._lock:
+            return self.report
+
+    def _refresh(self, t3_dir: Path) -> None:
+        try:
+            report = self.reader(t3_dir) if self.reader is not None else None
+        except (sqlite3.Error, OSError):
+            report = None
+        with self._lock:
+            self.built_at = self.clock()
+            if report is not None:
+                self.report = report
+
+    def _start_worker(self, t3_dir: Path) -> None:
+        if self._worker is not None and self._worker.is_alive():
+            return
+
+        def run() -> None:
+            try:
+                self._refresh(t3_dir)
+            except Exception:
+                with self._lock:
+                    self.built_at = self.clock()
+
+        self._worker = threading.Thread(target=run, name="quota-refresh", daemon=True)
+        self._worker.start()

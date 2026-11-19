@@ -128,11 +128,11 @@ def test_period_screen_footer_line():
 
     nav = NavigationState(period="week")
     foot = _footer_line(nav, None, 140).plain
-    assert foot == "1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
+    assert foot == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
 
     nav.measure = "usd"
     foot_usd = _footer_line(nav, None, 140).plain
-    assert "1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit" in foot_usd
+    assert "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit" in foot_usd
 
 
 def test_scope_phrase():

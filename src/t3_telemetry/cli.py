@@ -32,7 +32,8 @@ from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.quota_log import ingest_quota_files, record_observation
-from t3_telemetry.quota_report import build_quota_report, render_quota_report
+from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
+from t3_telemetry.quota_screen import quota_frame
 from t3_telemetry.store import TelemetryStore, session_rows
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state
 from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_thread_node, resolve_thread_node, list_root_nodes
@@ -244,6 +245,7 @@ def run_live_loop(
     _usage_cache: UsageCache | None = None,
     _collector: Collector | None = None,
     _agy_poller: AgyQuotaPoller | None = None,
+    _quota_cache: QuotaCache | None = None,
 ) -> int:
     """Run live watch TUI loop with graceful refresh and error handling."""
     console = console or Console()
@@ -285,6 +287,11 @@ def run_live_loop(
     usage_cache = _usage_cache if _usage_cache is not None else UsageCache(
         background=True, reader=lambda d, s: read_store_usage_report(store, s)
     )
+    quota_cache = _quota_cache if _quota_cache is not None else QuotaCache(
+        max_age=15.0,
+        background=True,
+        reader=lambda d: build_quota_report(store, d, datetime.now(timezone.utc)),
+    )
     sync_worker = None
     last_sync = None
     poller = _agy_poller
@@ -314,6 +321,7 @@ def run_live_loop(
         sync_worker = threading.Thread(target=run, name="telemetry-sync", daemon=True)
         sync_worker.start()
     usage = None
+    quota = None
     last_period = None
     cached_snapshot = None
     cached_roots: list[AppThreadRecord] = []
@@ -378,11 +386,15 @@ def run_live_loop(
             nav.home_focus, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
+            nav.quota_view, nav.quota_pool_key, nav.quota_pool_scroll, nav.quota_focus,
+            nav.quota_detail_scroll, nav.quota_win, nav.quota_expanded,
         )
         return (
             roots_sig,
             usage.generated_at if usage else None,
             len(usage.external) if usage is not None else None,
+            quota.generated_at if quota else None,
+            quota_cache.refreshing,
             nav_sig,
             node_sig,
             size,
@@ -416,6 +428,10 @@ def run_live_loop(
                         else:
                             usage = usage_cache.get(t3_dir, snapshot, force=polls == 1 or browser.navigation.period != last_period)
                         last_period = browser.navigation.period
+                        if browser.navigation.quota_view:
+                            force_q = browser.navigation.quota_refresh_requested
+                            browser.navigation.quota_refresh_requested = False
+                            quota = quota_cache.get(t3_dir, force=force_q)
                         if usage:
                             browser.navigation.sync_period_bounds({k: usage.min_offset(k) for k in PERIODS})
                         if usage and browser.navigation.period:
@@ -520,6 +536,7 @@ def run_live_loop(
                                 args.max_steps,
                                 snapshot,
                                 usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                                quota=quota, quota_refreshing=quota_cache.refreshing,
                             )
                             cached_frame = frame
                             live.update(frame, refresh=True)
@@ -553,6 +570,10 @@ def run_live_loop(
                     if not browser.handle_key(key):
                         break
 
+                    if browser.navigation.quota_view:
+                        force_q = browser.navigation.quota_refresh_requested
+                        browser.navigation.quota_refresh_requested = False
+                        quota = quota_cache.get(t3_dir, force=force_q)
                     if usage:
                         browser.navigation.sync_period_bounds({k: usage.min_offset(k) for k in PERIODS})
                     if usage and browser.navigation.period:
@@ -610,6 +631,7 @@ def run_live_loop(
                         args.max_steps,
                         cached_snapshot,
                         usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                        quota=quota, quota_refreshing=quota_cache.refreshing,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -630,6 +652,7 @@ def run_live_loop(
                         args.max_steps,
                         cached_snapshot,
                         usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                        quota=quota, quota_refreshing=quota_cache.refreshing,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -652,6 +675,8 @@ def run_live_loop(
             if store is not None:
                 if getattr(usage_cache, "_worker", None) is not None:
                     usage_cache._worker.join(timeout=1.0)
+                if getattr(quota_cache, "_worker", None) is not None:
+                    quota_cache._worker.join(timeout=1.0)
                 store.close()
     return 0
 
@@ -682,15 +707,21 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             next_tab = "subagents" if node.subagents else "overview"
             preview = "  I preview" if max(10, width - 4) >= 110 else ""
             keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
+    elif nav.quota_view and not nav.stack:
+        next_focus = "detail" if nav.quota_focus == "pools" else "pools"
+        move_verb = "scroll" if nav.quota_focus == "detail" else "move"
+        details = "M compact" if nav.quota_expanded else "M details"
+        refresh = "  R refresh" if width >= 96 else ""
+        keys = f"1-4 provider  A/D win:{nav.quota_win}  Tab {next_focus}  W/S {move_verb}  {details}{refresh}  Esc home  q quit"
     elif nav.period and not nav.stack:
         models = "M fewer models" if nav.models_expanded else "M models"
-        keys = f"1-4 provider  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  {money}  {models}  G split  Esc home  q quit"
+        keys = f"1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  {money}  {models}  G split  Esc home  q quit"
     else:
         if nav.home_focus == "usage":
-            keys = f"1-4 provider  Tab chats  A/D period  E/Enter open  {money}  q quit"
+            keys = f"1-4 provider  5 quota  Tab chats  A/D period  E/Enter open  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"1-4 provider  Tab usage  W/S move  E/Enter open{inspector}  {money}  q quit"
+            keys = f"1-4 provider  5 quota  Tab usage  W/S move  E/Enter open{inspector}  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -948,6 +979,7 @@ def _browser_frame(
     snapshot=None,
     *, usage: UsageReport | None = None, now: datetime | None = None, syncing: bool = False,
     limits: list[LimitRow] | None = None,
+    quota: QuotaReport | None = None, quota_refreshing: bool = False,
 ) -> Layout:
     """Construct Rich Layout bounded strictly to (height, width).
 
@@ -960,6 +992,10 @@ def _browser_frame(
     if nav.detail_id and node:
         header, body_panel = session_frame(
             node, nav, height, width, max_steps, limits=limits, now=today
+        )
+    elif nav.quota_view:
+        header, body_panel = quota_frame(
+            quota, nav, height, width, now=today, refreshing=quota_refreshing
         )
     elif nav.period:
         header, body_panel = period_frame(

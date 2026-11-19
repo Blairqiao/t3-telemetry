@@ -178,6 +178,16 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store.close()
 
 
+def test_sessions_resilient_to_unknown_columns(tmp_path):
+    store = TelemetryStore(tmp_path / "extra.db")
+    store.conn.execute("ALTER TABLE sessions ADD COLUMN reasoning_level TEXT")
+    store.upsert_sessions([SessionRecord("s1", "antigravity", "n1")])
+    sessions = store.sessions()
+    assert len(sessions) == 1
+    assert sessions[0].session_key == "s1"
+    store.close()
+
+
 def test_v3_migration_drops_antigravity_files(tmp_path):
     path = tmp_path / "v3.sqlite"
     store = TelemetryStore(path)
