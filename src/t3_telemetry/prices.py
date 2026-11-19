@@ -50,7 +50,9 @@ _TABLE: dict[str, list[tuple[date | None, Rate]]] = {
     **{f"claude-sonnet-4-{n}": [(None, Rate(3, 15, 0.3, 3.75))] for n in (5, 6)},
     "claude-haiku-5-5": [(None, Rate(0.1, 0.5, 0.01, 0.125))],
     "claude-haiku-4-5": [(None, Rate(1, 5, 0.1, 1.25))],
+    "gpt-6.2-astra": [(None, Rate(8, 40, 0.4, 10))],
     "gpt-6-astra": [(None, Rate(10, 50, 1, 12.5))],  # third-party, verify
+    "gpt-6.2-sol": [(None, Rate(2, 10, 0.1, 2.5))],
     "gpt-6.1-sol": [(None, Rate(2, 10, 0.1, 2.5))],
     "gpt-6.1-terra": [(None, Rate(1, 5, 0.05, 1.25))],  # third-party, verify
     "gpt-6-luna": [(None, Rate(0.1, 0.5, 0.01, 0.125))],  # third-party, verify
@@ -68,7 +70,9 @@ _TABLE: dict[str, list[tuple[date | None, Rate]]] = {
 }
 _LONG: dict[str, tuple[int, Rate]] = {
     "claude-haiku-5-5": (100_000, Rate(0.5, 2.5, 0.05, 0.625)),
+    "gpt-6.2-astra": (272_000, Rate(16, 60, 0.8, 10)),
     "gpt-6-astra": (272_000, Rate(20, 75, 1, 12.5)),  # third-party, verify
+    "gpt-6.2-sol": (272_000, Rate(4, 15, 0.2, 5)),
     "gpt-6.1-sol": (272_000, Rate(4, 15, 0.2, 5)),
     "gpt-6.1-terra": (272_000, Rate(2, 7.5, 0.05, 1.25)),  # third-party, verify
     "gpt-6-luna": (272_000, Rate(0.2, 0.75, 0.01, 0.125)),  # third-party, verify

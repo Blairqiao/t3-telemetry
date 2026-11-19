@@ -13,6 +13,8 @@ from t3_telemetry.prices import CostBreakdown, model_key, rate_for, step_cost
     ("claude-fable-5-2-20261101", "claude-fable-5-2"),
     ("claude-fable-5-1", "claude-fable-5-1"),
     ("codex-auto-review", None), ("<synthetic>", None), (None, None),
+    ("GPT-6.2-SOL-high", "gpt-6.2-sol"), ("gpt-6.2-astra-high", "gpt-6.2-astra"),
+    ("gpt-6.2-sol", "gpt-6.2-sol"), ("gpt-6.2-astra", "gpt-6.2-astra"),
     ("GPT-6.1-SOL-high", "gpt-6.1-sol"), ("gpt-6-astra-high", "gpt-6-astra"),
     ("gpt-6.1-astra", None), ("gpt-6-sol", None),
     ("claude-sonnet", "claude-sonnet-5-5"),
@@ -86,3 +88,19 @@ def test_step_cost_and_add():
     assert cost.unpriced_tokens == 10
     assert cost.total == pytest.approx(29.2)
     assert CostBreakdown().total == 0
+
+
+def test_gpt_6_2_rates():
+    astra = rate_for("gpt-6.2-astra", None)
+    assert astra is not None
+    assert (astra.input, astra.output, astra.cache_read, astra.cache_write) == (8, 40, 0.4, 10)
+    astra_long = rate_for("gpt-6.2-astra", None, 300_000)
+    assert astra_long is not None
+    assert (astra_long.input, astra_long.output, astra_long.cache_read, astra_long.cache_write) == (16, 60, 0.8, 10)
+
+    sol = rate_for("gpt-6.2-sol", None)
+    assert sol is not None
+    assert (sol.input, sol.output, sol.cache_read, sol.cache_write) == (2, 10, 0.1, 2.5)
+    sol_long = rate_for("gpt-6.2-sol", None, 300_000)
+    assert sol_long is not None
+    assert (sol_long.input, sol_long.output, sol_long.cache_read, sol_long.cache_write) == (4, 15, 0.2, 5)
