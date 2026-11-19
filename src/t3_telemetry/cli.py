@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from rich import box
 from rich.console import Console, Group
@@ -35,7 +35,7 @@ from t3_telemetry.quota_log import ingest_quota_files, record_observation
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
 from t3_telemetry.quota_screen import quota_frame
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
-from t3_telemetry.reasoning_report import ReasoningCache, ReasoningReport, build_reasoning_report, render_reasoning_report
+from t3_telemetry.reasoning_report import ReasoningCache, ReasoningReport, ReasoningScope, build_period_reasoning_report, build_reasoning_report, render_reasoning_report
 from t3_telemetry.reasoning_screen import reasoning_frame
 from t3_telemetry.store import TelemetryStore, session_rows
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state
@@ -84,7 +84,7 @@ from t3_telemetry.ui import (
     boxed, hstack, usage_card_lines, usage_row_line,
     limits_strip,
     format_tokens,
-    magnitude_text, model_pill, inspector_lines,
+    PROVIDER_STYLES, magnitude_text, model_pill, inspector_lines, model_history_lines, short_model, period_model_rows,
     get_status_style,
 )
 from t3_telemetry.screen_common import (
@@ -311,10 +311,12 @@ def run_live_loop(
     reasoning_cache = _reasoning_cache if _reasoning_cache is not None else ReasoningCache(
         max_age=15.0,
         background=True,
-        reader=lambda days, base, prov: build_reasoning_report(
-            store, datetime.now(timezone.utc), days=days, baseline=base, provider=prov,
+        reader=lambda scope, base: build_period_reasoning_report(
+            store, datetime.now(timezone.utc), scope, baseline=base,
         ),
     )
+    # Effort multipliers for every model in the open period, built like the per-model report.
+    effort_cache = ReasoningCache(max_age=15.0, background=_reasoning_cache is None, reader=reasoning_cache.reader)
     sync_worker = None
     last_sync = None
     poller = _agy_poller
@@ -346,6 +348,7 @@ def run_live_loop(
     usage = None
     quota = None
     reasoning = None
+    quota_effort = None
     last_period = None
     cached_snapshot = None
     cached_roots: list[AppThreadRecord] = []
@@ -373,6 +376,34 @@ def run_live_loop(
             tree_node_cache[n.native_id] = n
         for c in n.subagents:
             index_telemetry_tree(c)
+
+    def sync_period_selection(nav):
+        if usage is not None:
+            nav.sync_period_bounds({key: usage.min_offset(key) for key in PERIODS})
+        if usage is None or nav.period is None or nav.reasoning_view:
+            return
+        period = usage.period(nav.period, nav.period_offset, nav.home_provider)
+        nav.sync_top([thread.thread_id for thread in period.top(nav.measure)])
+        nav.sync_period_models([row.key for row in period_model_rows(period.stats, expanded=True)
+                                if row.key is not None], period.window)
+
+    def refresh_reasoning(nav):
+        if nav.reasoning_view and nav.reasoning_scope:
+            force = nav.reasoning_refresh_requested
+            nav.reasoning_refresh_requested = False
+            return reasoning_cache.get(scope=nav.reasoning_scope, baseline=nav.reasoning_baseline, force=force)
+        return None
+
+    def quota_effort_scope(nav):
+        if not nav.quota_view or nav.stack or nav.reasoning_view:
+            return None
+        now = datetime.now().astimezone().replace(second=0, microsecond=0)
+        start = now - timedelta(days=14)
+        return ReasoningScope(start, now, "all", None)
+
+    def refresh_quota_effort(nav, force: bool = False):
+        scope = quota_effort_scope(nav)
+        return effort_cache.get(scope=scope, baseline=nav.reasoning_baseline, force=force) if scope else None
 
     def compute_signature(roots, node, nav, size):
         roots_sig = tuple(
@@ -409,12 +440,11 @@ def run_live_loop(
             nav.notice,
             nav.home_focus, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
-            nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
-            nav.quota_view, nav.quota_pool_key, nav.quota_pool_scroll, nav.quota_focus,
-            nav.quota_detail_scroll, nav.quota_win, nav.quota_expanded,
-            nav.reasoning_view, nav.reasoning_model_key, nav.reasoning_model_scroll, nav.reasoning_focus,
-            nav.reasoning_detail_scroll, nav.reasoning_unit, nav.reasoning_baseline, nav.reasoning_days,
-            nav.reasoning_provider, nav.reasoning_expanded,
+            nav.measure, nav.graph_split, nav.models_expanded, nav.inspector, nav.history_open, nav.history_scroll,
+            nav.period_focus, nav.period_model_key, nav.period_model_scroll,
+            nav.quota_view, nav.quota_win, nav.quota_scroll, nav.quota_expanded,
+            nav.reasoning_scope, nav.reasoning_detail_scroll, nav.reasoning_unit,
+            nav.reasoning_baseline, nav.reasoning_expanded,
         )
         return (
             roots_sig,
@@ -424,6 +454,8 @@ def run_live_loop(
             quota_cache.refreshing,
             reasoning.generated_at if reasoning else None,
             reasoning_cache.refreshing,
+            quota_effort.generated_at if quota_effort else None,
+            effort_cache.refreshing,
             nav_sig,
             node_sig,
             size,
@@ -457,24 +489,13 @@ def run_live_loop(
                         else:
                             usage = usage_cache.get(t3_dir, snapshot, force=polls == 1 or browser.navigation.period != last_period)
                         last_period = browser.navigation.period
-                        if browser.navigation.quota_view:
+                        if browser.navigation.quota_view and not browser.navigation.stack:
                             force_q = browser.navigation.quota_refresh_requested
                             browser.navigation.quota_refresh_requested = False
                             quota = quota_cache.get(t3_dir, force=force_q)
-                        if browser.navigation.reasoning_view:
-                            force_r = browser.navigation.reasoning_refresh_requested
-                            browser.navigation.reasoning_refresh_requested = False
-                            reasoning = reasoning_cache.get(
-                                days=browser.navigation.reasoning_days,
-                                baseline=browser.navigation.reasoning_baseline,
-                                provider=browser.navigation.reasoning_provider,
-                                force=force_r,
-                            )
-                        if usage:
-                            browser.navigation.sync_period_bounds({k: usage.min_offset(k) for k in PERIODS})
-                        if usage and browser.navigation.period:
-                            nav = browser.navigation
-                            browser.navigation.sync_top([t.thread_id for t in usage.period(nav.period, nav.period_offset, nav.home_provider).top(nav.measure)])
+                        reasoning = refresh_reasoning(browser.navigation)
+                        sync_period_selection(browser.navigation)
+                        quota_effort = refresh_quota_effort(browser.navigation)
                         cached_snapshot = snapshot
                         if (last_limits_read is None or now - last_limits_read >= LIMITS_REFRESH_SECONDS
                                 or (poller is not None and poller.version != limits_version)):
@@ -490,7 +511,7 @@ def run_live_loop(
                         roots.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
                         cached_roots = roots
 
-                        browser.navigation.reconcile_roots(roots, usage.external if usage is not None else ())
+                        browser.navigation.reconcile_roots(roots, usage.external if usage else (), getattr(usage, "chat_history", None))
 
                         if args.thread_query and not query_resolved:
                             chosen_id = resolve_thread_id_in_snapshot(snapshot, args.thread_query)
@@ -576,6 +597,7 @@ def run_live_loop(
                                 usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                                 quota=quota, quota_refreshing=quota_cache.refreshing,
                                 reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
+                                quota_effort=quota_effort,
                             )
                             cached_frame = frame
                             live.update(frame, refresh=True)
@@ -606,27 +628,21 @@ def run_live_loop(
                     last_size = now_size
 
                 if key is not None:
+                    nav = browser.navigation
+                    prior_reasoning_key = (nav.reasoning_scope, nav.reasoning_baseline)
                     if not browser.handle_key(key):
                         break
 
-                    if browser.navigation.quota_view:
-                        force_q = browser.navigation.quota_refresh_requested
-                        browser.navigation.quota_refresh_requested = False
+                    if prior_reasoning_key != (nav.reasoning_scope, nav.reasoning_baseline) or nav.reasoning_refresh_requested:
+                        reasoning = refresh_reasoning(nav)
+                    sync_period_selection(nav)
+                    if nav.quota_view and not nav.stack and (quota is None or nav.quota_refresh_requested):
+                        force_q = nav.quota_refresh_requested
+                        nav.quota_refresh_requested = False
                         quota = quota_cache.get(t3_dir, force=force_q)
-                    if browser.navigation.reasoning_view:
-                        force_r = browser.navigation.reasoning_refresh_requested
-                        browser.navigation.reasoning_refresh_requested = False
-                        reasoning = reasoning_cache.get(
-                            days=browser.navigation.reasoning_days,
-                            baseline=browser.navigation.reasoning_baseline,
-                            provider=browser.navigation.reasoning_provider,
-                            force=force_r,
-                        )
-                    if usage:
-                        browser.navigation.sync_period_bounds({k: usage.min_offset(k) for k in PERIODS})
-                    if usage and browser.navigation.period:
-                        nav = browser.navigation
-                        browser.navigation.sync_top([t.thread_id for t in usage.period(nav.period, nav.period_offset, nav.home_provider).top(nav.measure)])
+                        quota_effort = refresh_quota_effort(nav, force=force_q)
+                    else:
+                        quota_effort = refresh_quota_effort(nav)
                     active_id = browser.navigation.detail_id or browser.navigation.selected_id
                     built = (build_node(active_id, cached_snapshot)
                              if active_id and active_id not in tree_node_cache and cached_snapshot else None)
@@ -681,6 +697,7 @@ def run_live_loop(
                         usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
+                        quota_effort=quota_effort,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -703,6 +720,7 @@ def run_live_loop(
                         usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
+                        quota_effort=quota_effort,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -727,8 +745,9 @@ def run_live_loop(
                     usage_cache._worker.join(timeout=1.0)
                 if getattr(quota_cache, "_worker", None) is not None:
                     quota_cache._worker.join(timeout=1.0)
-                if getattr(reasoning_cache, "_worker", None) is not None:
-                    reasoning_cache._worker.join(timeout=1.0)
+                for cache in (reasoning_cache, effort_cache):
+                    if getattr(cache, "_worker", None) is not None:
+                        cache._worker.join(timeout=1.0)
                 store.close()
     return 0
 
@@ -759,31 +778,26 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             next_tab = "subagents" if node.subagents else "overview"
             preview = "  I preview" if max(10, width - 4) >= 110 else ""
             keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
+    elif nav.history_open:
+        keys = "W/S scroll  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
-        next_focus = "detail" if nav.quota_focus == "pools" else "pools"
-        move_verb = "scroll" if nav.quota_focus == "detail" else "move"
-        details = "M compact" if nav.quota_expanded else "M details"
-        refresh = "  R refresh" if width >= 96 else ""
-        keys = f"1-4 provider  A/D win:{nav.quota_win}  Tab {next_focus}  W/S {move_verb}  {details}{refresh}  Esc home  q quit"
-    elif nav.reasoning_view and not nav.stack:
-        next_focus = "detail" if nav.reasoning_focus == "models" else "models"
-        move_verb = "scroll" if nav.reasoning_focus == "detail" else "move"
-        details_part = f"  {'M compact' if nav.reasoning_expanded else 'M details'}" if width >= 86 else ""
-        days_str = f"  A/D days:{nav.reasoning_days}d" if nav.reasoning_days else "  A/D days:all"
-        days_part = days_str if width >= 106 else ""
-        base_part = f"  B base:{nav.reasoning_baseline[:3]}" if width >= 96 else ""
-        prov_part = f"  P {nav.reasoning_provider}" if nav.reasoning_provider != "all" and width >= 116 else ""
-        refresh = "  R refresh" if width >= 122 else ""
-        keys = f"1-4 provider  5 quota  U {nav.reasoning_unit}{base_part}{days_part}  Tab {next_focus}  W/S {move_verb}{details_part}  {money}{prov_part}{refresh}  Esc home  q quit"
+        models = "M confident" if nav.quota_expanded else "M all"
+        keys = f"W/S scroll  Esc home  A/D win:{nav.quota_win}  1-4 provider  U {nav.reasoning_unit}  B base:{nav.reasoning_baseline}  {money}  {models}  R refresh  q quit"
+    elif nav.reasoning_view:
+        details = "M compact" if nav.reasoning_expanded else "M stats"
+        keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
     elif nav.period and not nav.stack:
-        models = "M fewer models" if nav.models_expanded else "M models"
-        keys = f"1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  {money}  {models}  G split  Esc home  q quit"
+        models = "" if nav.period_focus == "models" else ("M fewer models  " if nav.models_expanded else "M models  ")
+        cycle = "Tab period" if width < 72 else "Tab day/week/month"
+        switch = "F threads" if nav.period_focus == "models" else "F models"
+        action = "E/Enter open"
+        keys = f"{switch}  {action}  W/S move  Esc home  {cycle}  A/D dates  1-4 provider  T now  {money}  {models}G split  q quit"
     else:
         if nav.home_focus == "usage":
-            keys = f"1-4 provider  5 quota  Tab chats  A/D period  E/Enter open  {money}  q quit"
+            keys = f"Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"1-4 provider  5 quota  Tab usage  W/S move  E/Enter open{inspector}  {money}  q quit"
+            keys = f"Tab usage  E/Enter open  W/S move  V history{inspector}  5 quota  1-4 provider  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -791,6 +805,8 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
 
     items = keys.split("  ")
     for i, item in enumerate(items):
+        if not nav.stack and foot.cell_len + len(item) + (2 if i else 0) > width:
+            break
         if i > 0:
             foot.append("  ")
         parts = item.split(" ", 1)
@@ -834,8 +850,48 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
     if chat is None:
         right = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=height)
     else:
-        right = inspector_lines(title=chat.title, status=_chat_status(snapshot, chat), model=chat.model, family=family_label(chat.provider), reasoning=chat.reasoning, created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc))
+        right = inspector_lines(title=chat.title, status=_chat_status(snapshot, chat), model=chat.model, family=family_label(chat.provider), reasoning=chat.reasoning, created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc), history=chat.history, show_history=True)
     return hstack([left, right[:height]], [list_w, iw], gap=1)[:height]
+
+
+def _home_model_label(chat, width: int | None = None) -> Text:
+    history = chat.history
+    has_starter = history is not None and history.starting_provider is not None
+    provider = history.starting_provider if has_starter else chat.provider
+    model = history.starting_model if has_starter else chat.model
+    family = family_label(provider)
+    others = [family_label(key) for key in history.providers if key != (provider or "other")] if history else []
+    pill = model_pill(model, family)
+    if not others:
+        label = pill if model else Text(family, style=pill.style)
+        if width is not None and label.cell_len > width and not model and family == "Antigravity":
+            label = Text("Antig.", style=pill.style)
+        return _fit(label, width) if width is not None else label
+    leading = Text(short_model(model) if model else family, style=pill.style)
+    names = others
+
+    def suffix_text(names: list[str], short: bool) -> Text:
+        """``+Codex+Claude`` with each provider in its own color."""
+        text = Text()
+        for name in names:
+            text.append("+", style="dim")
+            text.append("Antig." if short and name == "Antigravity" else name,
+                        style=PROVIDER_STYLES.get(name, "dim"))
+        return text
+
+    suffix = suffix_text(names, False)
+    if width is not None and leading.cell_len + suffix.cell_len > width:
+        if not model and family == "Antigravity":
+            leading = Text("Antig.", style=pill.style)
+        suffix = suffix_text(names, True)
+        # Keep enough of the starting model to identify it before dropping providers.
+        keep = min(leading.cell_len, 4)
+        while names and width - suffix.cell_len < keep:
+            names.pop()
+            suffix = suffix_text(names, True)
+        leading = _fit(leading, width - suffix.cell_len)
+    leading.append_text(suffix)
+    return leading
 
 
 def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False):
@@ -855,8 +911,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         totals.append(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—"))
     token_w = max((len(x) for x in totals), default=0)
 
-    models = [model_pill(root.model, family_label(root.provider)) for root in window]
-    model_w = min(max((m.cell_len for m in models), default=0), max(0, inner_width // 3))
+    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - token_w - 20))
     origin_w = 5
     if inner_width - 2 - origin_w - (2 + model_w) - (2 + token_w) < 14:
         origin_w = 0
@@ -864,7 +919,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         model_w = 0
     title_w = max(1, inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + token_w))
 
-    for root, model_label, total_str in zip(window, models, totals):
+    for root, total_str in zip(window, totals):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
@@ -878,6 +933,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         if origin_w:
             line.append(f"  {root.origin if root.origin in ('T3', 'CLI', 'SDK') else '?':<3}", style="dim")
         if model_w:
+            model_label = _home_model_label(root, model_w)
             line.append("  ")
             line.append_text(_fit(Text(model_label.plain) if is_selected else model_label, model_w))
         line.append(" " * max(0, inner_width - token_w - line.cell_len))
@@ -921,7 +977,7 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     this_hour_seg.append(format_measure(hour_val, nav.measure))
 
     running_count = 0
-    visible = home_roots(home_chats(roots, usage.external if usage is not None else ()), nav.home_provider)
+    visible = home_roots(home_chats(roots, usage.external if usage else (), getattr(usage, "chat_history", None)), nav.home_provider)
     for root in visible:
         if _chat_status(snapshot, root) == "running":
             running_count += 1
@@ -984,8 +1040,18 @@ CHATS_MIN_LINES = 8
 
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
     external = usage.external if usage is not None else []
-    nav.reconcile_roots(roots, external)
-    chats = home_roots(home_chats(roots, external), nav.home_provider)
+    history = getattr(usage, "chat_history", None)
+    nav.reconcile_roots(roots, external, history)
+    chats = home_roots(home_chats(roots, external, history), nav.home_provider)
+    if nav.history_open:
+        chat = next((chat for chat in chats if chat.thread_id == nav.selected_id), None)
+        if chat:
+            lines = model_history_lines(chat.history, chat.model, family_label(chat.provider) if chat.provider else None, inner_width - 4)
+            rows = max(1, inner_height - 2)
+            nav.history_max_scroll = max(0, len(lines) - rows)
+            nav.history_scroll = min(nav.history_scroll, nav.history_max_scroll)
+            return boxed(lines[nav.history_scroll:nav.history_scroll + rows], inner_width, title="Inspector", height=inner_height)
+
     if limits is not None and nav.home_provider != "all":
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]
     focused = nav.home_focus == "usage"
@@ -1022,7 +1088,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     if limits is not None:
         rows = limit_lines(limits, now, inner_width - 4)
         if inner_height - len(usage_lines) - (len(rows) + 2) >= CHATS_MIN_LINES + 4:
-            top.extend(boxed(rows, inner_width, title="Limits", note="5h · week"))
+            top.extend(boxed(rows, inner_width, title="Limits", note="5 quota · 5h · week"))
     top.extend(usage_lines)
     chats_height = max(0, inner_height - len(top))
     chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now)
@@ -1043,6 +1109,9 @@ def _browser_frame(
     limits: list[LimitRow] | None = None,
     quota: QuotaReport | None = None, quota_refreshing: bool = False,
     reasoning: ReasoningReport | None = None, reasoning_refreshing: bool = False,
+    quota_effort: ReasoningReport | None = None,
+    period_effort: ReasoningReport | None = None,
+    **extra: Any,
 ) -> Layout:
     """Construct Rich Layout bounded strictly to (height, width).
 
@@ -1051,22 +1120,23 @@ def _browser_frame(
     inner_height = max(1, height - 4)
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
+    effort = quota_effort if quota_effort is not None else (period_effort if period_effort is not None else extra.get("effort"))
 
     if nav.detail_id and node:
         header, body_panel = session_frame(
             node, nav, height, width, max_steps, limits=limits, now=today
         )
-    elif nav.quota_view:
-        header, body_panel = quota_frame(
-            quota, nav, height, width, now=today, refreshing=quota_refreshing
-        )
     elif nav.reasoning_view:
         header, body_panel = reasoning_frame(
             reasoning, nav, height, width, now=today, refreshing=reasoning_refreshing
         )
+    elif nav.quota_view:
+        header, body_panel = quota_frame(
+            quota, nav, height, width, now=today, refreshing=quota_refreshing, limits=limits, effort=effort,
+        )
     elif nav.period:
         header, body_panel = period_frame(
-            usage, nav, height, width, limits=limits, now=today
+            usage, nav, height, width, limits=limits, now=today, effort=effort,
         )
     else:
         body_panel = Panel(

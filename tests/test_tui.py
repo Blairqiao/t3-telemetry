@@ -2082,7 +2082,7 @@ def test_period_live_flow_and_frame_size(monkeypatch):
         assert "Breakdown" in output and "Top threads" in output
         assert "█" in output
         if width == 120:
-            assert "Cache hit" in output and "went to subagents" in output
+            assert "Cache hit 2.0k" in output and "Hit % 61%" in output
         nav.measure = "usd"
         output = render(cli._browser_frame([], None, nav, height, width, usage=report, now=now), width, height)
         assert "est. $" in output and "Top threads" in output
@@ -2135,7 +2135,7 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
     assert "Codex · o3" in out40
     for col in ("Cache hit", "Cache write", "Uncached", "Output", "Total", "Hit %"):
         assert col in out40
-    assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out40
+    assert "Thinking" not in out40
 
     frame24 = cli._browser_frame([], None, nav, 24, 80, usage=report, now=now)
     out24 = render(frame24, 80, 24)
@@ -2143,7 +2143,7 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
     assert "Providers & models" in out24
     assert "▸ Claude · 2 models" in out24  # no room to expand at this height
     assert "Codex · o3" in out24
-    assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out24
+    assert "Thinking" not in out24
     thread_rows = [l for l in out24.splitlines() if "Thread " in l]
     assert len(thread_rows) >= 3
 
@@ -2384,11 +2384,11 @@ def test_footer_line_cost_and_split():
 
     # Period screen with empty stack
     nav = NavigationState(period="week")
-    assert _footer_line(nav, None, 140).plain == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 140).plain == "F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ cost  M models  G split  q quit"
     nav.measure = "usd"
-    assert _footer_line(nav, None, 140).plain == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 140).plain == "F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  M models  G split  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  V history  5 quota  1-4 provider  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
@@ -3046,7 +3046,7 @@ def test_home_usage_period_navigation_and_clamping():
     assert nav.selected_period == "month"
 
     # Clamping at right end: month
-    for key in ("RIGHT", "d", "D", "l"):
+    for key in ("RIGHT", "d", "D"):
         browser.handle_key(key)
         assert nav.selected_period == "month"
 
@@ -3240,3 +3240,49 @@ def test_home_keys_unaffected_by_period_navigation():
     browser.handle_key("ENTER")
     assert nav.period == "today"
     assert nav.period_offset == 0
+
+
+def test_home_mixed_chat_survives_filter_refresh_and_history_scroll():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _home_body, _home_model_label
+    from t3_telemetry.tui import home_chats
+    from t3_telemetry.usage import ChatModelHistory
+
+    root = SimpleNamespace(thread_id="mixed", title="日本語 🧪", model="gemini-neon", driver="antigravity")
+    models = ("gemini-4-argon", "gemini-neon", "gemini-flash")
+    history = {"mixed": ChatModelHistory("antigravity", models[0], ("antigravity", "codex", "claude"),
+                                        {"antigravity": models, "codex": ("gpt-5",), "claude": ("claude-opus",)})}
+    chat = home_chats([root], history=history)[0]
+    assert _home_model_label(chat).plain == "argon-4+Codex+Claude"
+    assert _home_model_label(home_chats([root])[0]).plain.endswith("neon")
+    child_only = {"mixed": ChatModelHistory(None, None, ("codex",), {"codex": ("gpt-5",)})}
+    assert _home_model_label(home_chats([root], history=child_only)[0]).plain == "neon+Codex"
+    # Narrow rows shorten the starter, then drop providers, but never erase the starter.
+    assert _home_model_label(chat, 14).plain == "argon-4+Codex"
+    assert _home_model_label(chat, 10).plain == "arg…+Codex"
+    unknown = {"mixed": ChatModelHistory("antigravity", None, ("antigravity", "codex"), {"codex": ("gpt-5",)})}
+    assert _home_model_label(home_chats([root], history=unknown)[0], 14).plain == "Antig.+Codex"
+    nav = NavigationState()
+    browser = TelemetryBrowser(None, nav)
+    nav.reconcile_roots([root], history=history)
+    for key in "234":
+        browser.handle_key(key)
+        nav.reconcile_roots([root], history=history)
+        assert nav.ids == ["mixed"]
+        browser.handle_key("ENTER")
+        assert nav.detail_id == "mixed"
+        browser.handle_key("ESC")
+    browser.handle_key("V")
+    usage = SimpleNamespace(external=[], chat_history=history)
+    now = datetime.now(timezone.utc)
+    lines = _home_body([root], usage, nav, None, 4, 56, now)
+    assert "gemini-4-argon" in "\n".join(line.plain for line in lines)
+    browser.handle_key("S")
+    browser.handle_key("S")
+    lines = _home_body([root], usage, nav, None, 4, 56, now)
+    browser.handle_key("S")
+    lines = _home_body([root], usage, nav, None, 4, 56, now)
+    assert "claude-opus" in "\n".join(line.plain for line in lines)
+    browser.handle_key("ESC")
+    assert nav.selected_id == "mixed" and not nav.history_open
