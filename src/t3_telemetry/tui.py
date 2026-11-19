@@ -168,6 +168,12 @@ class NavigationState:
     history_open: bool = False
     history_scroll: int = 0
     history_max_scroll: int = 0
+    quota_view: bool = False
+    quota_win: str = "all"  # "all", "5h", or "weekly"
+    quota_scroll: int = 0
+    quota_max_scroll: int = 0
+    quota_expanded: bool = False
+    quota_refresh_requested: bool = False
     reasoning_view: bool = False
     reasoning_scope: ReasoningScope | None = None
     reasoning_window_label: str = ""
@@ -398,6 +404,8 @@ class NavigationState:
                     screen.selected_child_id = screen.child_ids[new_idx]
         elif self.reasoning_view:
             self.reasoning_detail_scroll = max(0, min(self.reasoning_max_detail_scroll, self.reasoning_detail_scroll + delta))
+        elif self.quota_view:
+            self.quota_scroll = max(0, min(self.quota_max_scroll, self.quota_scroll + delta))
         elif self.period:
             if self.period_focus == "models" and self.period_model_keys:
                 i = self.period_model_keys.index(self.period_model_key)
@@ -413,6 +421,16 @@ class NavigationState:
         elif self.ids:
             i = self.ids.index(self.selected_id) if (self.selected_id and self.selected_id in self.ids) else 0
             self.selected_id = self.ids[max(0, min(len(self.ids) - 1, i + delta))]
+
+    def cycle_quota_win(self, delta: int = 1) -> None:
+        windows = ("all", "5h", "weekly")
+        idx = windows.index(self.quota_win) if self.quota_win in windows else 0
+        self.quota_win = windows[(idx + delta) % len(windows)]
+        self.quota_scroll = 0
+
+    def toggle_quota_expanded(self) -> None:
+        self.quota_expanded = not self.quota_expanded
+        self.quota_scroll = 0
 
     def cycle_reasoning_unit(self) -> None:
         self.reasoning_unit = "step" if self.reasoning_unit == "turn" else "turn"
@@ -462,12 +480,14 @@ class NavigationState:
 
         elif self.reasoning_view:
             return
+        elif self.quota_view:
+            self.cycle_quota_win(-1 if reverse else 1)
         elif not self.period:
             self.home_focus = "threads" if self.home_focus == "usage" else "usage"
 
     def enter(self) -> None:
         if not self.stack:
-            if self.reasoning_view or self.history_open:
+            if self.reasoning_view or self.quota_view or self.history_open:
                 return
             if self.period:
                 if self.period_focus == "models":
@@ -521,6 +541,9 @@ class NavigationState:
             self.reasoning_view = False
             self.reasoning_scope = None
             self.measure = self.reasoning_parent_measure
+        elif self.quota_view:
+            self.quota_view = False
+            self.quota_scroll = 0
         elif self.period:
             self.selected_period = self.period
             self.period_offset = 0
@@ -602,9 +625,12 @@ class TelemetryBrowser:
         nav = self.navigation
         if nav.history_open and key not in ("ESC", chr(27), "UP", "k", "w", "W", "DOWN", "j", "s", "S", "q", chr(3)):
             return True
-        if key in ("v", "V") and not (nav.stack or nav.period or nav.reasoning_view) and nav.home_focus == "threads" and nav.selected_id:
+        if key in ("v", "V") and not (nav.stack or nav.period or nav.quota_view or nav.reasoning_view) and nav.home_focus == "threads" and nav.selected_id:
             nav.history_open = True
             nav.history_scroll = 0
+        elif key == "5" and not (nav.stack or nav.period or nav.reasoning_view):
+            nav.quota_view = not nav.quota_view
+            nav.quota_scroll = 0
         elif key in HOME_PROVIDER_KEYS and not (nav.stack or nav.reasoning_view):
             nav.home_provider = HOME_PROVIDER_KEYS[key]
             nav.list_scroll = 0
@@ -613,6 +639,8 @@ class TelemetryBrowser:
             if nav.period:
                 nav.selected_top_id = None
                 nav.top_scroll = 0
+            if nav.quota_view:
+                nav.quota_scroll = 0
         elif key in ("f", "F") and nav.period and not (nav.stack or nav.reasoning_view):
             if nav.period_model_keys:
                 nav.period_focus = "models" if nav.period_focus == "threads" else "threads"
@@ -629,13 +657,19 @@ class TelemetryBrowser:
         elif nav.stack and not nav.stack[-1].detail_activity_id and key in ("i", "I"):
             nav.toggle_inspector()
         elif not nav.stack and not nav.period and key in ("LEFT", "a", "A", "h"):
-            if nav.home_focus == "usage":
+            if nav.quota_view:
+                nav.cycle_quota_win(-1)
+            elif nav.home_focus == "usage":
                 nav.move(-1)
         elif not nav.stack and not nav.period and key in ("RIGHT", "d", "D", "l"):
-            if nav.home_focus == "usage":
+            if nav.quota_view:
+                nav.cycle_quota_win(1)
+            elif nav.home_focus == "usage":
                 nav.move(1)
-        elif not nav.stack and not nav.period and not nav.reasoning_view and key in ("i", "I"):
+        elif not nav.stack and not nav.period and not nav.quota_view and not nav.reasoning_view and key in ("i", "I"):
             nav.toggle_inspector()
+        elif nav.quota_view and not nav.stack and key in ("r", "R"):
+            nav.quota_refresh_requested = True
         elif nav.reasoning_view and not nav.stack and key in ("r", "R"):
             nav.reasoning_refresh_requested = True
         elif nav.reasoning_view and not nav.stack and key in ("u", "U"):
@@ -669,7 +703,9 @@ class TelemetryBrowser:
         elif key in ("g", "G"):
             self.navigation.toggle_graph_split()
         elif key in ("m", "M"):
-            if nav.reasoning_view and not nav.stack:
+            if nav.quota_view and not nav.stack:
+                nav.toggle_quota_expanded()
+            elif nav.reasoning_view and not nav.stack:
                 nav.toggle_reasoning_expanded()
             elif nav.stack or (nav.period and nav.period_focus == "threads"):
                 self.navigation.toggle_models()

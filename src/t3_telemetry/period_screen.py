@@ -10,8 +10,6 @@ from rich.panel import Panel
 from rich.text import Text
 
 from t3_telemetry.limits import LimitRow
-from t3_telemetry.quota_report import QuotaReport
-from t3_telemetry.quota_screen import quota_summary_lines
 from t3_telemetry.reasoning_report import ReasoningReport
 from t3_telemetry.insights import kind_values
 from t3_telemetry.screen_common import _fit, _usage_label, provider_tabs_title
@@ -69,7 +67,7 @@ def effort_cells(report: ReasoningReport | None, unit: str, measure: str) -> dic
     return cells
 
 
-def _period_body(usage, nav, inner_height, inner_width, now, quota=None, effort=None) -> list[Text]:
+def _period_body(usage, nav, inner_height, inner_width, now, effort=None) -> list[Text]:
     def finish(lines):
         result = list(lines[:inner_height])
         result.extend(Text() for _ in range(max(0, inner_height - len(result))))
@@ -92,13 +90,6 @@ def _period_body(usage, nav, inner_height, inner_width, now, quota=None, effort=
     if remaining >= 2:
         breakdown.append(kind_bar_line(kind_values(p.stats, nav.measure), content_width))
         remaining -= 1
-    # Quota takes what is left after a three-row graph and the collapsed model table,
-    # leaving Top threads at least five rows.
-    quota_lines = quota_summary_lines(quota, nav.home_provider, content_width, now)
-    quota_room = remaining - 2 - (3 + len(collapsed_rows) + 1) - 2
-    quota_lines = quota_lines[:quota_room] if quota_room >= 1 else []
-    if quota_lines:
-        remaining -= len(quota_lines) + 2
 
     if models_focused:
         selected = next(i for i, row in enumerate(expanded_rows) if row.key == nav.period_model_key)
@@ -126,8 +117,7 @@ def _period_body(usage, nav, inner_height, inner_width, now, quota=None, effort=
 
     if not nav.period_model_keys and not any(row.usage for row in expanded_rows):
         table_lines = [Text("No model usage recorded", style="dim italic")]
-    top_height = max(2, inner_height - (len(breakdown) + len(graph) + len(table_lines) + 6)
-                     - (len(quota_lines) + 2 if quota_lines else 0))
+    top_height = max(2, inner_height - (len(breakdown) + len(graph) + len(table_lines) + 6))
     rows = max(0, top_height - 2)
     threads = p.top(nav.measure)
     ids = [t.thread_id for t in threads]
@@ -172,8 +162,6 @@ def _period_body(usage, nav, inner_height, inner_width, now, quota=None, effort=
     result.extend(boxed(breakdown, inner_width, title="Breakdown", note=note))
     result.extend(boxed(graph, inner_width, title="Usage over time", note=nav.graph_split))
     result.extend(boxed(table_lines, inner_width, title="Providers & models", focused=models_focused))
-    if quota_lines:
-        result.extend(boxed(quota_lines, inner_width, title="Quota", note="live · 5h · week"))
     result.extend(boxed(thread_lines, inner_width, title="Top threads", note=activity_range_label(start_idx, len(window), len(threads)), focused=not models_focused, height=top_height))
     return finish(result)
 
@@ -186,7 +174,6 @@ def period_frame(
     *,
     limits: list[LimitRow] | None = None,
     now: datetime | None = None,
-    quota: QuotaReport | None = None,
     effort: ReasoningReport | None = None,
 ) -> tuple[Text, Panel]:
     inner_height = max(1, height - 4)
@@ -200,7 +187,7 @@ def period_frame(
         panel_title.append(window_label, style="bold cyan")
         panel_title.append(" ")
     body_panel = Panel(
-        Group(*_period_body(usage, nav, inner_height, inner_width, today, quota, effort)),
+        Group(*_period_body(usage, nav, inner_height, inner_width, today, effort)),
         title=panel_title,
         title_align="left",
         box=box.ROUNDED,

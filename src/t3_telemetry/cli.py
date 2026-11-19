@@ -33,6 +33,7 @@ from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.quota_log import ingest_quota_files, record_observation
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
+from t3_telemetry.quota_screen import quota_frame
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
 from t3_telemetry.reasoning_report import ReasoningCache, ReasoningReport, ReasoningScope, build_period_reasoning_report, build_reasoning_report, render_reasoning_report
 from t3_telemetry.reasoning_screen import reasoning_frame
@@ -440,6 +441,7 @@ def run_live_loop(
             nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector, nav.history_open, nav.history_scroll,
             nav.period_focus, nav.period_model_key, nav.period_model_scroll,
+            nav.quota_view, nav.quota_win, nav.quota_scroll, nav.quota_expanded,
             nav.reasoning_scope, nav.reasoning_detail_scroll, nav.reasoning_unit,
             nav.reasoning_baseline, nav.reasoning_expanded,
         )
@@ -485,8 +487,10 @@ def run_live_loop(
                         else:
                             usage = usage_cache.get(t3_dir, snapshot, force=polls == 1 or browser.navigation.period != last_period)
                         last_period = browser.navigation.period
-                        if browser.navigation.period and not browser.navigation.stack:
-                            quota = quota_cache.get(t3_dir)
+                        if browser.navigation.quota_view and not browser.navigation.stack:
+                            force_q = browser.navigation.quota_refresh_requested
+                            browser.navigation.quota_refresh_requested = False
+                            quota = quota_cache.get(t3_dir, force=force_q)
                         reasoning = refresh_reasoning(browser.navigation)
                         sync_period_selection(browser.navigation)
                         period_effort = refresh_period_effort(browser.navigation)
@@ -630,8 +634,10 @@ def run_live_loop(
                     if prior_reasoning_key != (nav.reasoning_scope, nav.reasoning_baseline) or nav.reasoning_refresh_requested:
                         reasoning = refresh_reasoning(nav)
                     sync_period_selection(nav)
-                    if nav.period and not nav.stack and quota is None:
-                        quota = quota_cache.get(t3_dir)
+                    if nav.quota_view and not nav.stack and (quota is None or nav.quota_refresh_requested):
+                        force_q = nav.quota_refresh_requested
+                        nav.quota_refresh_requested = False
+                        quota = quota_cache.get(t3_dir, force=force_q)
                     period_effort = refresh_period_effort(nav)
                     active_id = browser.navigation.detail_id or browser.navigation.selected_id
                     built = (build_node(active_id, cached_snapshot)
@@ -770,6 +776,9 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
     elif nav.history_open:
         keys = "W/S scroll  Esc back  q quit"
+    elif nav.quota_view and not nav.stack:
+        models = "M confident" if nav.quota_expanded else "M all"
+        keys = f"W/S scroll  Esc home  A/D win:{nav.quota_win}  1-4 provider  {models}  R refresh  q quit"
     elif nav.reasoning_view:
         details = "M compact" if nav.reasoning_expanded else "M stats"
         keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
@@ -781,10 +790,10 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         keys = f"{switch}  {action}  W/S move  Esc home  {cycle}  A/D dates  1-4 provider  T now  {money}  {models}G split  q quit"
     else:
         if nav.home_focus == "usage":
-            keys = f"Tab chats  E/Enter open  A/D period  1-4 provider  {money}  q quit"
+            keys = f"Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"Tab usage  E/Enter open  W/S move  V history{inspector}  1-4 provider  {money}  q quit"
+            keys = f"Tab usage  E/Enter open  W/S move  V history{inspector}  5 quota  1-4 provider  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -1075,7 +1084,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     if limits is not None:
         rows = limit_lines(limits, now, inner_width - 4)
         if inner_height - len(usage_lines) - (len(rows) + 2) >= CHATS_MIN_LINES + 4:
-            top.extend(boxed(rows, inner_width, title="Limits", note="5h · week"))
+            top.extend(boxed(rows, inner_width, title="Limits", note="5 quota · 5h · week"))
     top.extend(usage_lines)
     chats_height = max(0, inner_height - len(top))
     chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now)
@@ -1110,13 +1119,17 @@ def _browser_frame(
         header, body_panel = session_frame(
             node, nav, height, width, max_steps, limits=limits, now=today
         )
+    elif nav.quota_view:
+        header, body_panel = quota_frame(
+            quota, nav, height, width, now=today, refreshing=quota_refreshing, limits=limits,
+        )
     elif nav.reasoning_view:
         header, body_panel = reasoning_frame(
             reasoning, nav, height, width, now=today, refreshing=reasoning_refreshing
         )
     elif nav.period:
         header, body_panel = period_frame(
-            usage, nav, height, width, limits=limits, now=today, quota=quota, effort=period_effort,
+            usage, nav, height, width, limits=limits, now=today, effort=period_effort,
         )
     else:
         body_panel = Panel(
