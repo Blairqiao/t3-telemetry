@@ -6,6 +6,7 @@ and subagent linkages from transcript.jsonl.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import json
 import re
 import sqlite3
@@ -393,6 +394,13 @@ def read_agy_conversation(
                     "SELECT idx, step_type, status, metadata FROM steps WHERE step_type = 14 ORDER BY idx ASC"
                 )
                 rows = cursor.fetchall()
+            user_input_indices: list[int] = []
+            try:
+                user_input_indices = [row[0] for row in cursor.execute(
+                    "SELECT idx FROM steps WHERE step_type = 14 ORDER BY idx ASC"
+                )]
+            except sqlite3.OperationalError:
+                pass
             conn.close()
 
             steps: list[ModelStep] = []
@@ -438,6 +446,7 @@ def read_agy_conversation(
                     completed_at=meta["completed_at"],
                     duration_seconds=meta["duration_seconds"],
                     model=step_model,
+                    user_turn_index=bisect_right(user_input_indices, idx) if user_input_indices else 1,
                 )
                 steps.append(step)
 
