@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from t3_telemetry.context_history import ContextHistoryStore
 from t3_telemetry.providers import provider_key
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
-from t3_telemetry.usage import PERIODS, offset_for, period_window
+from t3_telemetry.usage import PERIODS, ChatModelHistory, offset_for, period_window
 
 
 HOME_PROVIDERS = ("all", "claude", "codex", "antigravity")
@@ -27,9 +27,19 @@ class HomeChat:
     last_active: str | None   # ISO timestamp, used for sorting
     created_at: str | None = None   # for the inspector
     reasoning: str | None = None    # T3 thinking_level, for the inspector
+    history: ChatModelHistory | None = None
+
+    @property
+    def providers(self) -> tuple[str, ...]:
+        if self.history:
+            if self.history.providers:
+                return self.history.providers
+            if self.history.starting_provider:
+                return (self.history.starting_provider,)
+        return (self.provider or "other",)
 
 
-def home_chats(roots, external=()) -> list[HomeChat]:
+def home_chats(roots, external=(), history: Mapping[str, ChatModelHistory] | None = None) -> list[HomeChat]:
     chats: list[HomeChat] = []
     for r in roots:
         title = getattr(r, "title", None) or r.thread_id
@@ -68,12 +78,15 @@ def home_chats(roots, external=()) -> list[HomeChat]:
         except (AttributeError, ValueError):
             return datetime.min.replace(tzinfo=timezone.utc)
 
+    if history:
+        for chat in chats:
+            chat.history = history.get(chat.thread_id)
     chats.sort(key=lambda c: _ts(c.last_active), reverse=True)
     return chats
 
 
 def home_roots(chats: list[HomeChat], provider: str) -> list[HomeChat]:
-    return [c for c in chats if provider == "all" or c.provider == provider]
+    return [c for c in chats if provider == "all" or provider in c.providers]
 
 
 @dataclass
@@ -144,6 +157,9 @@ class NavigationState:
     graph_split: str = "provider"
     models_expanded: bool = False  # provider/model tables show per-model rows
     inspector: bool = True
+    history_open: bool = False
+    history_scroll: int = 0
+    history_max_scroll: int = 0
     quota_view: bool = False
     quota_pool_keys: list[tuple[str, str, str]] = field(default_factory=list)
     quota_pool_key: tuple[str, str, str] | None = None
@@ -187,8 +203,8 @@ class NavigationState:
     def current_screen(self) -> ScreenState | None:
         return self.stack[-1] if self.stack else None
 
-    def reconcile_roots(self, roots, external=()) -> None:
-        chats = home_chats(roots, external)
+    def reconcile_roots(self, roots, external=(), history: Mapping[str, ChatModelHistory] | None = None) -> None:
+        chats = home_chats(roots, external, history)
         self.provider_ids = {p: [c.thread_id for c in home_roots(chats, p)] for p in HOME_PROVIDERS}
         self.reconcile(self.provider_ids["all"])
 
@@ -206,6 +222,10 @@ class NavigationState:
             self.selected_id = ids[min(old_index, len(ids) - 1)]
         else:
             self.selected_id = None
+
+        if self.selected_id != prior:
+            self.history_open = False
+            self.history_scroll = 0
 
         if self.stack and not self.stack[0].node_id.startswith("session:") and self.stack[0].node_id not in available_ids:
             disappeared = self.stack[0].title or self.stack[0].node_id[:8]
@@ -381,6 +401,8 @@ class NavigationState:
                 if new_key != self.reasoning_model_key:
                     self.reasoning_model_key = new_key
                     self.reasoning_detail_scroll = 0
+        elif self.history_open:
+            self.history_scroll = max(0, min(self.history_max_scroll, self.history_scroll + delta))
         elif self.home_focus == "usage":
             i = PERIODS.index(self.selected_period)
             self.selected_period = PERIODS[max(0, min(len(PERIODS) - 1, i + delta))]
@@ -492,7 +514,7 @@ class NavigationState:
 
     def enter(self) -> None:
         if not self.stack:
-            if self.quota_view or self.reasoning_view:
+            if self.quota_view or self.reasoning_view or self.history_open:
                 return
             if self.period:
                 if self.selected_top_id:
@@ -537,6 +559,8 @@ class NavigationState:
                 self.stack.pop()
                 if self.stack and not self.stack[-1].detail_activity_id:
                     self.stack[-1].focus = "subagents"
+        elif self.history_open:
+            self.history_open = False
         elif self.period:
             self.selected_period = self.period
             self.period_offset = 0
@@ -620,7 +644,12 @@ class TelemetryBrowser:
         if self.navigation.notice:
             self.navigation.notice = None
         nav = self.navigation
-        if key in HOME_PROVIDER_KEYS and not nav.stack:
+        if nav.history_open and key not in ("ESC", chr(27), "UP", "k", "w", "W", "DOWN", "j", "s", "S", "q", chr(3)):
+            return True
+        if key in ("v", "V") and not (nav.stack or nav.period or nav.quota_view or nav.reasoning_view) and nav.home_focus == "threads" and nav.selected_id:
+            nav.history_open = True
+            nav.history_scroll = 0
+        elif key in HOME_PROVIDER_KEYS and not nav.stack:
             nav.quota_view = False
             nav.reasoning_view = False
             nav.home_provider = HOME_PROVIDER_KEYS[key]

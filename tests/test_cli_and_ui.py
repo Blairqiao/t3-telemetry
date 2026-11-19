@@ -494,11 +494,11 @@ def test_home_footer_keys():
     # 2. Chats focused, T3 at width 140 (shows inspector) and width 90 (omits inspector)
     nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  I inspector  $ cost  q quit"
+    assert foot_140 == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history  I inspector  $ cost  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
     assert "I inspector" not in foot_90
-    assert foot_90 == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  $ cost  q quit"
+    assert foot_90 == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history  $ cost  q quit"
 
 
 
