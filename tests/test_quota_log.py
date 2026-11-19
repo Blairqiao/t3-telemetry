@@ -1,10 +1,12 @@
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from t3_telemetry.limits import Observation
-from t3_telemetry.quota_log import QuotaReading, readings_from_observation
+from t3_telemetry.quota_log import QuotaReading, ingest_quota_files, readings_from_observation
+from t3_telemetry.store import TelemetryStore, utc_iso
 
 
 NOW = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
@@ -33,3 +35,68 @@ def test_readings_from_observation_skips_expired_placeholder():
 def test_readings_from_observation_requires_both_weekly_fields(weekly_used, weekly_reset):
     obs = Observation(0.1, FIVE_HOUR_RESET, NOW, weekly_used, weekly_reset)
     assert [r.win for r in readings_from_observation("codex", obs, "live")] == ["5h"]
+
+
+def _claude_line():
+    record = {
+        "providerSessionId": "provider-session:provider-instance:claudeAgent:thread:abc:def",
+        "event": {"payload": {"type": "rate_limit_event", "rate_limit_info": {"unifiedWindows": {
+            "five_hour": {"utilization": 0.04, "resetsAt": FIVE_HOUR_RESET.timestamp()},
+            "seven_day": {"utilization": 0.22, "resetsAt": WEEKLY_RESET.timestamp()},
+        }}}},
+    }
+    return f"[{utc_iso(NOW)}] NTIVE: {json.dumps(record)}\n"
+
+
+def _rollout_line(observed, used=24.0, weekly=13.0):
+    return json.dumps({"timestamp": utc_iso(observed), "type": "event_msg", "payload": {
+        "type": "token_count", "rate_limits": {
+            "primary": {"used_percent": used, "window_minutes": 300, "resets_at": FIVE_HOUR_RESET.timestamp()},
+            "secondary": {"used_percent": weekly, "window_minutes": 10080, "resets_at": WEEKLY_RESET.timestamp()},
+        },
+    }}) + "\n"
+
+
+def test_ingest_quota_files_backfills_and_resumes_after_reopen(tmp_path):
+    t3_dir = tmp_path / "t3"
+    codex_dir = tmp_path / "codex"
+    log = t3_dir / "logs/provider/events.claude.log"
+    rollout = codex_dir / "2026/11/18/rollout-example.jsonl"
+    for path in (log, rollout):
+        path.parent.mkdir(parents=True)
+    log.write_text(_claude_line())
+    invalid = json.loads(_rollout_line(NOW))
+    invalid["timestamp"] = 10 ** 30
+    rollout.write_text(_rollout_line(NOW) + json.dumps(invalid) + "\n"
+                       + _rollout_line(NOW + timedelta(seconds=1)))
+    db_path = tmp_path / "store.db"
+    store = TelemetryStore(db_path)
+    assert ingest_quota_files(store, t3_dir, [codex_dir]) == 6
+    assert [(r["instance_id"], r["pool"], r["win"], r["source"], r["used"]) for r in store.quota_readings()] == [
+        ("claudeAgent", "all", "5h", "t3_log", 0.04),
+        ("claudeAgent", "all", "weekly", "t3_log", 0.22),
+        ("codex", "all", "5h", "codex_rollout", 0.24),
+        ("codex", "all", "5h", "codex_rollout", 0.24),
+        ("codex", "all", "weekly", "codex_rollout", 0.13),
+        ("codex", "all", "weekly", "codex_rollout", 0.13),
+    ]
+    store.close()
+
+    store = TelemetryStore(db_path)
+    assert ingest_quota_files(store, t3_dir, [codex_dir]) == 0
+    offset = rollout.stat().st_size
+    appended = _rollout_line(NOW + timedelta(seconds=2), 25.0)
+    with rollout.open("a") as file:
+        file.write(appended[:-1])
+    assert ingest_quota_files(store, t3_dir, [codex_dir]) == 0
+    assert store.get_quota_file(rollout)[2] == offset
+    with rollout.open("a") as file:
+        file.write("\n")
+    assert ingest_quota_files(store, t3_dir, [codex_dir]) == 2
+    assert store.get_quota_file(rollout)[2] == rollout.stat().st_size
+
+    rollout.write_text(_rollout_line(NOW + timedelta(seconds=3), 26.0))
+    assert ingest_quota_files(store, t3_dir, [codex_dir]) == 2
+    assert store.get_quota_file(rollout)[2] == rollout.stat().st_size
+    assert len(store.quota_readings()) == 10
+    store.close()

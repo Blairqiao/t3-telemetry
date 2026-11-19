@@ -10,6 +10,7 @@ from typing import Callable
 from t3_telemetry import paths
 from t3_telemetry.db_agy import read_agy_cli_names, read_agy_conversation
 from t3_telemetry.db_t3 import T3StateSnapshot
+from t3_telemetry.quota_log import ingest_quota_files
 from t3_telemetry.sources.antigravity import parse_antigravity_conversation
 from t3_telemetry.sources.claude import parse_claude_file
 from t3_telemetry.sources.codex import parse_codex_file
@@ -128,5 +129,9 @@ class Collector:
         self._name_agy_cli_sessions()
         if snapshot is not None:
             mirror_t3_graph(self.store, snapshot)
+        try:
+            ingest_quota_files(self.store, self.roots.t3_dir, self.roots.codex_dirs)
+        except (OSError, sqlite3.Error):
+            stats.errors += 1
         self.store.set_meta("last_sync_at", utc_iso(datetime.now(timezone.utc)))
         return stats

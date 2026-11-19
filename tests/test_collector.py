@@ -195,3 +195,24 @@ def test_untitled_sessions_are_named_by_first_prompt(tmp_path):
     assert title.startswith("Fix the flaky test xxx") and title.endswith("…") and len(title) == 80
     assert report.all_time["session:codex:a"].title == title
     store.close()
+
+
+def test_sync_records_provider_quota_history(tmp_path):
+    log = tmp_path / "logs/provider/events.claude.log"
+    log.parent.mkdir(parents=True)
+    record = {
+        "provider": "claudeAgent",
+        "event": {"payload": {"type": "rate_limit_event", "rate_limit_info": {
+            "rateLimitType": "five_hour", "utilization": 0.43, "resetsAt": "2026-11-18T15:00:00Z",
+        }}},
+    }
+    log.write_text(f"[2026-11-18T12:00:00Z] NTIVE: {line(record)}")
+    store = TelemetryStore(tmp_path / "store.db")
+    collector = Collector(store, SourceRoots(tmp_path / "projects", [], [], tmp_path))
+    assert collector.sync().errors == 0
+    assert collector.sync().errors == 0
+    rows = store.quota_readings()
+    assert [(r["instance_id"], r["source"], r["win"], r["used"]) for r in rows] == [
+        ("claudeAgent", "t3_log", "5h", 0.43),
+    ]
+    store.close()
