@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 from t3_telemetry.context_history import ContextHistoryStore
 from t3_telemetry.providers import provider_key
+from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
 from t3_telemetry.usage import PERIODS, offset_for, period_window
 
 
@@ -153,6 +154,19 @@ class NavigationState:
     quota_win: str = "all"  # "all" | "5h" | "weekly"
     quota_expanded: bool = False
     quota_refresh_requested: bool = False
+    reasoning_view: bool = False
+    reasoning_model_keys: list[tuple[str, str]] = field(default_factory=list)
+    reasoning_model_key: tuple[str, str] | None = None
+    reasoning_model_scroll: int = 0
+    reasoning_focus: str = "models"  # "models" or "detail"
+    reasoning_detail_scroll: int = 0
+    reasoning_max_detail_scroll: int = 0
+    reasoning_unit: str = "turn"  # "turn" or "step"
+    reasoning_baseline: str = DEFAULT_BASELINE_LEVEL
+    reasoning_days: int | None = None  # None (all) | 30 | 14 | 7
+    reasoning_provider: str = "all"  # "all" | "claude" | "codex" | "antigravity"
+    reasoning_expanded: bool = False
+    reasoning_refresh_requested: bool = False
 
     @property
     def detail_id(self) -> str | None:
@@ -358,6 +372,15 @@ class NavigationState:
                 if new_key != self.quota_pool_key:
                     self.quota_pool_key = new_key
                     self.quota_detail_scroll = 0
+        elif self.reasoning_view:
+            if self.reasoning_focus == "detail":
+                self.reasoning_detail_scroll = max(0, min(self.reasoning_max_detail_scroll, self.reasoning_detail_scroll + delta))
+            elif self.reasoning_model_keys:
+                i = self.reasoning_model_keys.index(self.reasoning_model_key) if self.reasoning_model_key in self.reasoning_model_keys else 0
+                new_key = self.reasoning_model_keys[max(0, min(len(self.reasoning_model_keys) - 1, i + delta))]
+                if new_key != self.reasoning_model_key:
+                    self.reasoning_model_key = new_key
+                    self.reasoning_detail_scroll = 0
         elif self.home_focus == "usage":
             i = PERIODS.index(self.selected_period)
             self.selected_period = PERIODS[max(0, min(len(PERIODS) - 1, i + delta))]
@@ -387,6 +410,46 @@ class NavigationState:
     def toggle_quota_expanded(self) -> None:
         self.quota_expanded = not self.quota_expanded
         self.quota_detail_scroll = 0
+
+    def sync_reasoning_models(self, keys: list[tuple[str, str]]) -> None:
+        prior = self.reasoning_model_key
+        old_index = self.reasoning_model_keys.index(prior) if prior in self.reasoning_model_keys else 0
+        self.reasoning_model_keys = list(keys)
+        if prior in keys:
+            self.reasoning_model_key = prior
+        elif keys:
+            self.reasoning_model_key = keys[min(old_index, len(keys) - 1)]
+            self.reasoning_detail_scroll = 0
+        else:
+            self.reasoning_model_key = None
+            self.reasoning_detail_scroll = 0
+
+    def cycle_reasoning_unit(self) -> None:
+        self.reasoning_unit = "step" if self.reasoning_unit == "turn" else "turn"
+        self.reasoning_detail_scroll = 0
+
+    def cycle_reasoning_baseline(self) -> None:
+        baselines = ("medium", "low", "high", "none")
+        idx = baselines.index(self.reasoning_baseline) if self.reasoning_baseline in baselines else 0
+        self.reasoning_baseline = baselines[(idx + 1) % len(baselines)]
+        self.reasoning_detail_scroll = 0
+
+    def cycle_reasoning_days(self, delta: int = 1) -> None:
+        day_options: tuple[int | None, ...] = (None, 30, 14, 7)
+        idx = day_options.index(self.reasoning_days) if self.reasoning_days in day_options else 0
+        self.reasoning_days = day_options[(idx + delta) % len(day_options)]
+        self.reasoning_detail_scroll = 0
+
+    def cycle_reasoning_provider(self, delta: int = 1) -> None:
+        providers = ("all", "claude", "codex", "antigravity")
+        idx = providers.index(self.reasoning_provider) if self.reasoning_provider in providers else 0
+        self.reasoning_provider = providers[(idx + delta) % len(providers)]
+        self.reasoning_model_scroll = 0
+        self.reasoning_detail_scroll = 0
+
+    def toggle_reasoning_expanded(self) -> None:
+        self.reasoning_expanded = not self.reasoning_expanded
+        self.reasoning_detail_scroll = 0
 
     def tab(self, reverse: bool = False) -> None:
         if self.stack:
@@ -422,12 +485,14 @@ class NavigationState:
 
         elif self.quota_view:
             self.quota_focus = "detail" if self.quota_focus == "pools" else "pools"
+        elif self.reasoning_view:
+            self.reasoning_focus = "detail" if self.reasoning_focus == "models" else "models"
         elif not self.period:
             self.home_focus = "threads" if self.home_focus == "usage" else "usage"
 
     def enter(self) -> None:
         if not self.stack:
-            if self.quota_view:
+            if self.quota_view or self.reasoning_view:
                 return
             if self.period:
                 if self.selected_top_id:
@@ -478,6 +543,8 @@ class NavigationState:
             self.period = None
         elif self.quota_view:
             self.quota_view = False
+        elif self.reasoning_view:
+            self.reasoning_view = False
 
     def toggle_prompt(self) -> None:
         screen = self.current_screen
@@ -555,6 +622,7 @@ class TelemetryBrowser:
         nav = self.navigation
         if key in HOME_PROVIDER_KEYS and not nav.stack:
             nav.quota_view = False
+            nav.reasoning_view = False
             nav.home_provider = HOME_PROVIDER_KEYS[key]
             nav.list_scroll = 0
             nav.selected_id = None
@@ -564,6 +632,11 @@ class TelemetryBrowser:
                 nav.top_scroll = 0
         elif key == "5" and not nav.stack:
             nav.quota_view = True
+            nav.reasoning_view = False
+            nav.period = None
+        elif key == "6" and not nav.stack:
+            nav.reasoning_view = True
+            nav.quota_view = False
             nav.period = None
         elif nav.stack and not nav.stack[-1].detail_activity_id and key in ("1", "2", "3"):
             screen = nav.stack[-1]
@@ -580,17 +653,27 @@ class TelemetryBrowser:
         elif not nav.stack and not nav.period and key in ("LEFT", "a", "A", "h"):
             if nav.quota_view:
                 nav.cycle_quota_win(-1)
+            elif nav.reasoning_view:
+                nav.cycle_reasoning_days(-1)
             elif nav.home_focus == "usage":
                 nav.move(-1)
         elif not nav.stack and not nav.period and key in ("RIGHT", "d", "D", "l"):
             if nav.quota_view:
                 nav.cycle_quota_win(1)
+            elif nav.reasoning_view:
+                nav.cycle_reasoning_days(1)
             elif nav.home_focus == "usage":
                 nav.move(1)
-        elif not nav.stack and not nav.period and not nav.quota_view and key in ("i", "I"):
+        elif not nav.stack and not nav.period and not nav.quota_view and not nav.reasoning_view and key in ("i", "I"):
             nav.toggle_inspector()
         elif nav.quota_view and not nav.stack and key in ("r", "R"):
             nav.quota_refresh_requested = True
+        elif nav.reasoning_view and not nav.stack and key in ("r", "R"):
+            nav.reasoning_refresh_requested = True
+        elif nav.reasoning_view and not nav.stack and key in ("u", "U"):
+            nav.cycle_reasoning_unit()
+        elif nav.reasoning_view and not nav.stack and key in ("b", "B"):
+            nav.cycle_reasoning_baseline()
         elif nav.period and not nav.stack and key in ("LEFT", "a", "A", "h"):
             nav.shift_period(-1)
         elif nav.period and not nav.stack and key in ("RIGHT", "d", "D", "l"):
@@ -612,7 +695,10 @@ class TelemetryBrowser:
         elif key in ("ENTER", "e", "E", chr(13), chr(10)):
             self.navigation.enter()
         elif key in ("p", "P"):
-            self.navigation.toggle_prompt()
+            if nav.reasoning_view and not nav.stack:
+                nav.cycle_reasoning_provider()
+            else:
+                self.navigation.toggle_prompt()
         elif key in ("$", "c", "C"):
             self.navigation.toggle_measure()
         elif key in ("g", "G"):
@@ -620,6 +706,8 @@ class TelemetryBrowser:
         elif key in ("m", "M"):
             if nav.quota_view and not nav.stack:
                 nav.toggle_quota_expanded()
+            elif nav.reasoning_view and not nav.stack:
+                nav.toggle_reasoning_expanded()
             elif self.navigation.stack or self.navigation.period:
                 self.navigation.toggle_models()
         elif key in ("ESC", chr(27)):

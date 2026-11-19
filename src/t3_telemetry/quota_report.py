@@ -148,6 +148,17 @@ def format_quota_tokens(fit: PoolFit, model: ModelFit, fraction: float) -> str:
     return "—" if tokens is None else format_tokens(tokens)
 
 
+def format_quota_cost(fit: PoolFit, model: ModelFit, fraction: float = 1.0) -> str:
+    if fit.r2 <= 0 or model.per_dollar is None or model.per_dollar.value <= 0:
+        return "—"
+    if model.per_dollar.low is not None and model.per_dollar.low <= 0:
+        return "—"
+    cost = fraction / model.per_dollar.value
+    if cost >= 1000:
+        return f"${cost:,.0f}"
+    return f"${cost:.3g}"
+
+
 def _model_table(fit: PoolFit, models: list[ModelFit], width: int) -> Table:
     table = Table(box=box.SIMPLE, width=width, padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
     table.add_column("Model", overflow="fold", width=max(18, width - 62))

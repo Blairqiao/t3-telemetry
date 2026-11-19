@@ -8,6 +8,9 @@ from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from math import fsum
 from statistics import fmean, median
+import threading
+import time as clock_time
+from typing import Callable
 
 from rich import box
 from rich.console import RenderableType
@@ -53,6 +56,10 @@ class LevelStats:
     cost_ratio: float | None = None
     median_output_ratio: float | None = None
     median_total_ratio: float | None = None
+    mean_thinking_cost: float = 0.0
+    mean_output_cost: float = 0.0
+    sum_thinking_cost: float = 0.0
+    sum_output_cost: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +102,8 @@ class _Sample:
     total: int = 0
     cost: float = 0.0
     steps: int = 0
+    thinking_cost: float = 0.0
+    output_cost: float = 0.0
 
     def add(self, step: _Sample) -> None:
         self.thinking += step.thinking
@@ -102,6 +111,8 @@ class _Sample:
         self.total += step.total
         self.cost += step.cost
         self.steps += step.steps
+        self.thinking_cost += step.thinking_cost
+        self.output_cost += step.output_cost
 
 
 type _ModelKey = tuple[str, str]
@@ -113,6 +124,8 @@ def _summarize(level: str, samples: list[_Sample]) -> LevelStats:
     output = [sample.output for sample in samples]
     total = [sample.total for sample in samples]
     cost = [sample.cost for sample in samples]
+    th_cost = [sample.thinking_cost for sample in samples]
+    out_cost = [sample.output_cost for sample in samples]
     steps = sum(sample.steps for sample in samples)
 
     return LevelStats(
@@ -132,6 +145,10 @@ def _summarize(level: str, samples: list[_Sample]) -> LevelStats:
         sum_output=sum(output),
         sum_total=sum(total),
         sum_cost=fsum(cost),
+        mean_thinking_cost=fmean(th_cost),
+        mean_output_cost=fmean(out_cost),
+        sum_thinking_cost=fsum(th_cost),
+        sum_output_cost=fsum(out_cost),
     )
 
 
@@ -197,9 +214,12 @@ def build_reasoning_report(
         cache_read = row["cache_read_tokens"]
         cache_creation = row["cache_creation_tokens"]
         output = row["output_tokens"]
-        cost = step_cost(model, stamp, input_tokens, cache_read, cache_creation, output).total
+        cb = step_cost(model, stamp, input_tokens, cache_read, cache_creation, output)
+        cost = cb.total
+        th_cost = (row["thinking_tokens"] / output * cb.output) if output > 0 else 0.0
         sample = _Sample(
             row["thinking_tokens"], output, input_tokens + cache_read + cache_creation + output, cost, 1,
+            th_cost, cb.output,
         )
         step_buckets[key][level].append(sample)
 
@@ -362,3 +382,76 @@ def render_reasoning_report(
         result.append(Text(f"Steps without a turn ID excluded from per-turn totals: {report.ungrouped_turn_steps:,}",
                            style="dim"))
     return result
+
+
+class ReasoningCache:
+    """Rebuild the reasoning report at most every ``max_age`` seconds or when parameters change.
+
+    With ``background=True``, builds run on a daemon thread and ``get`` returns
+    the previous report (or None while building).
+    """
+
+    def __init__(
+        self,
+        max_age: float = 15.0,
+        clock: Callable[[], float] = clock_time.monotonic,
+        reader: Callable[[int | None, str, str], ReasoningReport] | None = None,
+        background: bool = False,
+    ) -> None:
+        self.max_age = max_age
+        self.clock = clock
+        self.reader = reader
+        self.background = background
+        self.report: ReasoningReport | None = None
+        self.built_at: float | None = None
+        self._params: tuple[int | None, str, str] | None = None
+        self._lock = threading.Lock()
+        self._worker: threading.Thread | None = None
+
+    @property
+    def refreshing(self) -> bool:
+        return self._worker is not None and self._worker.is_alive()
+
+    def get(
+        self,
+        *,
+        days: int | None = None,
+        baseline: str = DEFAULT_BASELINE_LEVEL,
+        provider: str = "all",
+        force: bool = False,
+    ) -> ReasoningReport | None:
+        params = (days, baseline, provider)
+        with self._lock:
+            now = self.clock()
+            stale = (
+                force
+                or self.report is None
+                or self._params != params
+                or self.built_at is None
+                or now - self.built_at >= self.max_age
+            )
+            if not stale:
+                return self.report
+            if not self.background or self.reader is None:
+                if self.reader is not None:
+                    self.report = self.reader(days, baseline, provider)
+                    self.built_at = now
+                    self._params = params
+                return self.report
+            if self.refreshing:
+                return self.report
+
+            def _work() -> None:
+                try:
+                    res = self.reader(days, baseline, provider)
+                    with self._lock:
+                        self.report = res
+                        self.built_at = self.clock()
+                        self._params = params
+                except Exception:
+                    pass
+
+            self._worker = threading.Thread(target=_work, name="reasoning-cache", daemon=True)
+            self._worker.start()
+            return self.report
+

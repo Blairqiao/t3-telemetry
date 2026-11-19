@@ -2635,23 +2635,27 @@ def test_provider_tabs_title():
 
     nav_all = NavigationState(home_provider="all")
     title_all = _provider_tabs_title(nav_all)
-    assert title_all.plain == " 1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 Quota "
+    assert title_all.plain == " 1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 Quota │ 6 Reasoning "
 
     nav_claude = NavigationState(home_provider="claude")
     title_claude = _provider_tabs_title(nav_claude)
-    assert title_claude.plain == " 1 All │ 2 ● Claude │ 3 Codex │ 4 Antigravity │ 5 Quota "
+    assert title_claude.plain == " 1 All │ 2 ● Claude │ 3 Codex │ 4 Antigravity │ 5 Quota │ 6 Reasoning "
 
     nav_codex = NavigationState(home_provider="codex")
     title_codex = _provider_tabs_title(nav_codex)
-    assert title_codex.plain == " 1 All │ 2 Claude │ 3 ● Codex │ 4 Antigravity │ 5 Quota "
+    assert title_codex.plain == " 1 All │ 2 Claude │ 3 ● Codex │ 4 Antigravity │ 5 Quota │ 6 Reasoning "
 
     nav_agy = NavigationState(home_provider="antigravity")
     title_agy = _provider_tabs_title(nav_agy)
-    assert title_agy.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 ● Antigravity │ 5 Quota "
+    assert title_agy.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 ● Antigravity │ 5 Quota │ 6 Reasoning "
 
     nav_quota = NavigationState(home_provider="claude", quota_view=True)
     title_quota = _provider_tabs_title(nav_quota)
-    assert title_quota.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 ● Quota "
+    assert title_quota.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 ● Quota │ 6 Reasoning "
+
+    nav_reasoning = NavigationState(home_provider="claude", reasoning_view=True)
+    title_reasoning = _provider_tabs_title(nav_reasoning)
+    assert title_reasoning.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 Antigravity │ 5 Quota │ 6 ● Reasoning "
 
 
 def test_browser_frame_home_header_and_provider_tabs():

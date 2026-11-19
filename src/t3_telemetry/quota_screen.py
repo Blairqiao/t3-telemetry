@@ -12,7 +12,7 @@ from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.quota_fit import Headroom, ModelFit, PoolFit
-from t3_telemetry.quota_report import QuotaReport, format_quota_tokens
+from t3_telemetry.quota_report import QuotaReport, format_quota_cost, format_quota_tokens
 from t3_telemetry.screen_common import _fit, provider_tabs_title
 from t3_telemetry.tui import NavigationState, table_geometry, window_start
 from t3_telemetry.ui import (
@@ -299,8 +299,8 @@ def _build_models_table(
     width: int,
     expanded: bool,
 ) -> Table:
-    show_implied = expanded and any(m.implied_price for m in models)
-    show_solo = width >= 72
+    visible_models = [m for m in models if expanded or m.confidence in ("medium", "high")]
+    show_implied = expanded and any(m.implied_price for m in visible_models)
     use_short_names = width < 82
 
     table = Table(
@@ -315,19 +315,16 @@ def _build_models_table(
     table.add_column("Model", ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column("Tok / 1%", justify="right", no_wrap=True)
     table.add_column("Tok / 100%", justify="right", no_wrap=True)
+    table.add_column("Cost / 100%", justify="right", no_wrap=True)
+    table.add_column("rel/tok", justify="right", no_wrap=True)
     if expanded:
-        table.add_column("rel/tok", justify="right", no_wrap=True)
         table.add_column("quota/$1", justify="right", no_wrap=True)
     if show_implied:
         table.add_column("$/1M in/out", justify="right", no_wrap=True)
-    used_header = "tokens used" if width >= 86 else "cur. used"
-    table.add_column(used_header, justify="right", no_wrap=True)
     table.add_column("est. left", justify="right", no_wrap=True)
-    if show_solo:
-        table.add_column("solo", justify="right", no_wrap=True)
     table.add_column("conf.", justify="right", no_wrap=True)
 
-    for model in models:
+    for model in visible_models:
         fam = _provider_family(instance_id, model.model)
         m_name = Text(no_wrap=True)
         m_name.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
@@ -341,48 +338,40 @@ def _build_models_table(
             _percent(model.per_dollar.value if model.per_dollar else None),
             style="dim" if model.per_dollar is None else "",
         )
-        used_cell = Text("—", style="dim")
-        if headroom is not None:
-            used_tokens = fit.tokens_for_quota(model, headroom.used)
-            if used_tokens is not None:
-                used_cell = Text(no_wrap=True)
-                used_cell.append_text(magnitude_text(format_tokens(used_tokens)))
-                pct_str = f"{headroom.used * 100:.3g}%"
-                used_cell.append(f" ({pct_str})", style="dim")
+        cost_str = format_quota_cost(fit, model, 1.0)
+        cost_cell = Text(cost_str, style="dim" if cost_str == "—" else "")
 
         left_cell = Text("—", style="dim")
         if headroom is not None and model.model in headroom.left:
-            dollars, tokens = headroom.left[model.model]
-            if dollars is not None or tokens is not None:
+            _dollars, tokens = headroom.left[model.model]
+            if tokens is not None:
                 left_cell = Text(no_wrap=True)
-                left_cell.append(f"${dollars:.3g}" if dollars is not None else "—")
-                left_cell.append(" · ", style="dim")
-                if tokens is not None:
-                    left_cell.append_text(magnitude_text(format_tokens(tokens)))
-                else:
-                    left_cell.append("—", style="dim")
+                left_cell.append_text(magnitude_text(format_tokens(tokens)))
 
         row_cells = [
             m_name,
             Text(format_quota_tokens(fit, model, 0.01)),
             Text(format_quota_tokens(fit, model, 1.0)),
+            cost_cell,
+            rel_cell,
         ]
         if expanded:
-            row_cells.extend([rel_cell, per_dollar_cell])
+            row_cells.append(per_dollar_cell)
         if show_implied:
             price = model.implied_price or {}
             imp = " / ".join(f"{price[k]:.3g}" if k in price else "—" for k in ("input", "output")) if price else "—"
             row_cells.append(Text(imp, style="" if price else "dim"))
-        row_cells.append(used_cell)
         row_cells.append(left_cell)
-        if show_solo:
-            row_cells.append(Text(str(model.solo_rows), style="dim" if model.solo_rows == 0 else ""))
         row_cells.append(Text(model.confidence, style=_conf_style(model.confidence)))
         table.add_row(*row_cells)
 
         if expanded and model.confidence != "high" and model.per_dollar is not None:
             table.add_row(
-                Text("  10–90% range", style="dim"), "", "", "",
+                Text("  10–90% range", style="dim"),
+                "",
+                "",
+                "",
+                "",
                 Text(f"{_percent(model.per_dollar.low)}–{_percent(model.per_dollar.high)}", style="dim"),
             )
 
@@ -472,7 +461,8 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
         )
 
     lines.append(Text())
-    if fit.models:
+    has_models = any(expanded or m.confidence in ("medium", "high") for m in fit.models)
+    if has_models:
         table = _build_models_table(fit, fit.models, hr, entry.instance_id, width, expanded)
         lines.extend(renderable_lines(table, width))
         lines.append(Text())
@@ -483,9 +473,10 @@ def _pool_detail_lines(entry: QuotaPoolEntry, width: int, expanded: bool, now: d
             )
         )
     else:
-        lines.append(Text("No model breakdown available.", style="dim italic"))
+        lines.append(Text("No models with medium/high confidence. Press M for details.", style="dim italic"))
 
-    if fit.cross:
+    has_cross = any(expanded or m.confidence in ("medium", "high") for m in fit.cross)
+    if has_cross:
         lines.append(Text())
         lines.append(section_rule("Cross-pool check", width))
         cross_table = _build_models_table(fit, fit.cross, hr, entry.instance_id, width, expanded)

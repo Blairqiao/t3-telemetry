@@ -261,13 +261,27 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
             (reference > 0 and abs(e.value / reference - 1) <= 0.15) or e.low <= reference <= e.high
             for e in comparable_dollars
         )
-    cheapest = min((m.per_mtok_mix for m in comparable if m.per_mtok_mix is not None), default=None)
+    # Preferred baseline models for relative multiplier comparisons
+    preferred = ("gemini-4-hydrogen", "sol", "opus")
+    baseline_mix = None
+    for pref in preferred:
+        matched = [
+            m.per_mtok_mix for m in comparable
+            if m.per_mtok_mix is not None and (pref in m.model.lower() or m.model.lower() == pref)
+        ]
+        if matched:
+            baseline_mix = matched[0]
+            break
+
+    if baseline_mix is None:
+        baseline_mix = min((m.per_mtok_mix for m in comparable if m.per_mtok_mix is not None), default=None)
+
     models = [replace(
         model,
         implied_price={kind: e.value / reference for kind, e in model.per_mtok.items()}
         if model.model not in priced and reference and model.per_mtok else None,
-        relative=model.per_mtok_mix / cheapest
-        if cheapest and model.per_mtok_mix is not None else None,
+        relative=model.per_mtok_mix / baseline_mix
+        if baseline_mix and model.per_mtok_mix is not None else None,
     ) for model in models]
     models.sort(key=lambda m: (m.relative is None, m.relative, m.model))
     return PoolFit(instance_id, pool, win, len(rows), precise, lag_seconds, primary_estimates[-1],

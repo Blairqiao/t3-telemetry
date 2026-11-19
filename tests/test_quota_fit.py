@@ -94,12 +94,16 @@ def test_token_quota_estimates_require_a_supported_positive_rate():
 
 
 def test_argon_cross_check_does_not_change_comparison_baseline():
+    fit_no_cross = synthetic_fit(cross=False)
     fit = synthetic_fit(cross=True)
     argon, = fit.cross
     assert argon.model == ARGON
     assert argon.per_dollar.value < 1e-6
     assert fit.proportional is True
-    assert fit.models[0].relative == pytest.approx(1)
+    hydrogen = next(m for m in fit.models if m.model == HYDROGEN)
+    hydrogen_no_cross = next(m for m in fit_no_cross.models if m.model == HYDROGEN)
+    assert hydrogen.relative == pytest.approx(1)
+    assert hydrogen.relative == pytest.approx(hydrogen_no_cross.relative)
 
 
 def test_rows_combine_precise_intervals_and_drop_long_gaps():
