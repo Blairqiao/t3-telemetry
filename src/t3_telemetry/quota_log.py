@@ -2,8 +2,10 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
-from t3_telemetry.limits import Observation
+from t3_telemetry.limits import Observation, parse_codex_rollout_line, parse_t3_log_line
+from t3_telemetry.store import TelemetryStore
 
 POOL_ALL = "all"
 WINDOWS = ("5h", "weekly")
@@ -33,3 +35,51 @@ def readings_from_observation(instance_id: str, obs: Observation, source: str,
         readings.append(QuotaReading(instance_id, pool, "weekly", obs.weekly_used,
                                      obs.weekly_resets_at.astimezone(timezone.utc), observed_at, source))
     return readings
+
+
+def _ingest_quota_file(store: TelemetryStore, path: Path, source: str) -> int:
+    try:
+        stat = path.stat()
+        size, mtime = stat.st_size, stat.st_mtime_ns
+        previous = store.get_quota_file(path)
+        if previous and previous[:2] == (size, mtime):
+            return 0
+        offset = previous[2] if previous and size >= previous[2] else 0
+        readings = []
+        with path.open("rb") as file:
+            file.seek(offset)
+            while offset < size:
+                raw = file.readline(size - offset)
+                if not raw.endswith(b"\n"):
+                    break
+                offset += len(raw)
+                line = raw.decode("utf-8", errors="replace")
+                try:
+                    if source == "t3_log":
+                        parsed = parse_t3_log_line(line)
+                    else:
+                        obs = parse_codex_rollout_line(line)
+                        parsed = ("codex", obs) if obs is not None else None
+                    if parsed is not None:
+                        instance_id, obs = parsed
+                        readings.extend(readings_from_observation(instance_id, obs, source))
+                except (OSError, OverflowError, ValueError):
+                    # An out-of-range timestamp can fail before the parser returns an observation.
+                    continue
+    except OSError:
+        return 0
+
+    inserted = store.insert_quota_readings(readings, min_gap_seconds=0)
+    # Write the checkpoint after insertion so a retry can safely replay the batch.
+    store.set_quota_file(path, size, mtime, offset)
+    return inserted
+
+
+def ingest_quota_files(store: TelemetryStore, t3_dir: Path, codex_dirs: list[Path]) -> int:
+    """Backfill quota history and resume reading file tails from persisted offsets."""
+    logs = (t3_dir / "logs" / "provider").glob("events.*")
+    inserted = sum(_ingest_quota_file(store, path, "t3_log") for path in logs)
+    for root in codex_dirs:
+        inserted += sum(_ingest_quota_file(store, path, "codex_rollout")
+                        for path in root.rglob("rollout-*.jsonl"))
+    return inserted
