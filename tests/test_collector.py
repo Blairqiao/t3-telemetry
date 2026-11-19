@@ -216,3 +216,43 @@ def test_sync_records_provider_quota_history(tmp_path):
         ("claudeAgent", "t3_log", "5h", 0.43),
     ]
     store.close()
+
+
+def test_sync_resumes_claude_and_codex_reasoning_context(tmp_path):
+    projects = tmp_path / "projects"
+    claude = projects / "project" / "session.jsonl"
+    codex = tmp_path / "codex" / "rollout-example.jsonl"
+    for path in (claude, codex):
+        path.parent.mkdir(parents=True)
+    claude.write_text(
+        line({"type": "api-request", "params": {"output_config": {"effort": "high"}}})
+        + line(assistant("claude-first"))
+    )
+    codex.write_text(
+        line({"type": "session_meta", "payload": {"id": "native"}})
+        + line({"type": "turn_context", "payload": {"model": "gpt-test", "effort": "medium"}})
+    )
+
+    store_path = tmp_path / "store.db"
+    roots = SourceRoots(projects, [codex.parent], [], tmp_path)
+    store = TelemetryStore(store_path)
+    first = Collector(store, roots).sync()
+    assert (first.files_read, first.steps_written, first.errors) == (2, 1, 0)
+    store.close()
+
+    with claude.open("a") as stream:
+        stream.write(line(assistant("claude-appended")))
+    with codex.open("a") as stream:
+        stream.write(line({
+            "type": "token_usage_record",
+            "timestamp": "2026-11-03T12:00:00Z",
+            "payload": {"response_id": "codex-appended", "usage": {"input_tokens": 5}},
+        }))
+
+    store = TelemetryStore(store_path)
+    resumed = Collector(store, roots).sync()
+    assert (resumed.files_read, resumed.steps_written, resumed.errors) == (2, 2, 0)
+    assert {row["event_id"]: row["reasoning_level"] for row in store.all_steps()} == {
+        "claude-first": "high", "claude-appended": "high", "codex-appended": "medium",
+    }
+    store.close()

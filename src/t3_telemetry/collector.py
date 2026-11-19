@@ -73,7 +73,9 @@ class Collector:
              progress: Callable[[int, int], None] | None = None) -> SyncStats:
         """Ingest new or changed session files. ``progress(done, total)`` is called once per file."""
         stats = SyncStats()
-        models = {s.session_key: s.model for s in self.store.sessions()}
+        sessions = self.store.sessions()
+        models = {s.session_key: s.model for s in sessions}
+        reasoning_levels = {s.session_key: s.reasoning_level for s in sessions}
         files = [(p, "claude") for p in self.roots.claude_projects.glob("*/*.jsonl")]
         files.extend((p, "claude") for p in self.roots.claude_projects.glob("*/*/subagents/agent-*.jsonl"))
         for root in self.roots.codex_dirs:
@@ -103,11 +105,16 @@ class Collector:
                 offset = previous[2] if previous and size >= previous[2] else 0
                 if provider == "claude":
                     key = self.store.get_file_session_key(path)
-                    result = parse_claude_file(path, offset, turn_id=self.store.last_turn_id(key) if offset else None)
+                    result = parse_claude_file(
+                        path, offset, turn_id=self.store.last_turn_id(key) if offset else None,
+                        reasoning_level=reasoning_levels.get(key) if offset else None,
+                    )
                 elif provider == "codex":
                     key = self.store.get_file_session_key(path) if offset else None
                     session_id = key.removeprefix("codex:") if key and key.startswith("codex:") else None
-                    result = parse_codex_file(path, offset, session_id, model=models.get(key))
+                    result = parse_codex_file(
+                        path, offset, session_id, model=models.get(key), reasoning_level=reasoning_levels.get(key),
+                    )
                 else:
                     result = parse_antigravity_conversation(path.stem, self.roots.t3_dir, reader=self.reader)
                 self.store.upsert_sessions(result.sessions)
@@ -117,6 +124,9 @@ class Collector:
                 key = result.sessions[0].session_key if result.sessions else None
                 self.store.set_file(path, provider, size, mtime, result.offset, key)
                 models.update((s.session_key, s.model) for s in result.sessions if s.model is not None)
+                reasoning_levels.update(
+                    (s.session_key, s.reasoning_level) for s in result.sessions if s.reasoning_level is not None
+                )
                 stats.files_read += 1
                 stats.steps_written += len(result.steps)
             except (OSError, sqlite3.Error, ValueError, json.JSONDecodeError):
