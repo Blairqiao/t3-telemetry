@@ -149,6 +149,9 @@ every minute. Pools display `collecting` until there is enough data for an estim
   values extrapolate that rate. A dash indicates an unavailable estimate, including
   when the fit performs no better than a flat average or the priced model's fitted
   rate range reaches zero.
+- **tokens used** (or **cur. used** on compact displays) shows the estimated token
+  count consumed so far in the active window alongside the current quota percentage
+  (e.g., `384.2M (78%)`).
 - **× per token** compares models at the pool's observed mix of input, cached, and output
   tokens. A model at 1.6× uses about 60% more quota per token than the cheapest model
   with enough evidence for comparison.

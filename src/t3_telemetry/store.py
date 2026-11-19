@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -193,7 +193,9 @@ class TelemetryStore:
     def upsert_sessions(self, records: list[SessionRecord]) -> None:
         with self.lock, self.conn:
             self.conn.executemany("""
-                INSERT INTO sessions VALUES (:session_key, :provider, :native_id,
+                INSERT INTO sessions (session_key, provider, native_id, parent_session_key,
+                  title, cwd, model, origin_hint, first_ts, last_ts)
+                VALUES (:session_key, :provider, :native_id,
                   :parent_session_key, :title, :cwd, :model, :origin_hint, :first_ts, :last_ts)
                 ON CONFLICT(session_key) DO UPDATE SET
                   provider=COALESCE(excluded.provider, sessions.provider),
@@ -440,8 +442,12 @@ class TelemetryStore:
                 JOIN sessions ON sessions.session_key=steps.session_key ORDER BY steps.ts""").fetchall()
 
     def sessions(self) -> list[SessionRecord]:
+        allowed = {f.name for f in fields(SessionRecord)}
         with self.lock:
-            return [SessionRecord(**dict(row)) for row in self.conn.execute("SELECT * FROM sessions")]
+            return [
+                SessionRecord(**{k: v for k, v in dict(row).items() if k in allowed})
+                for row in self.conn.execute("SELECT * FROM sessions")
+            ]
 
     def bindings(self) -> dict[str, str]:
         with self.lock:
