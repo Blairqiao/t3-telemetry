@@ -834,7 +834,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
             line.append_text(_fit(Text(model_label.plain) if is_selected else model_label, model_w))
         line.append(" " * max(0, inner_width - token_w - line.cell_len))
         line.append(" " * (token_w - len(total_str)))
-        line.append_text(magnitude_text(total_str))
+        line.append_text(magnitude_text(total_str, is_total=True))
         if is_selected:
             line.stylize(SELECTED_ROW_STYLE)
         body.append(_fit(line, inner_width))
@@ -862,7 +862,7 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
             total_str = "…"
     else:
         total_str = "…"
-    today_seg.append_text(magnitude_text(total_str))
+    today_seg.append_text(magnitude_text(total_str, is_total=True))
 
     this_hour_seg = Text()
     this_hour_seg.append("this hour ", style="dim")

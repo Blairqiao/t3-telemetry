@@ -68,8 +68,8 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     show_total = width - tail.cell_len - len(meta_text) - len(total_text) >= min(title.cell_len, 24)
     if show_total:
         tail.append("  ·  ", style="dim")
-        tail.append("Total ", style="dim")
-        tail.append(total, style="bold")
+        tail.append("Total ", style="bold")
+        tail.append_text(magnitude_text(total, is_total=True))
         tail.append(unit, style="dim")
     for m in meta:
         tail.append("  ·  ", style="dim")
