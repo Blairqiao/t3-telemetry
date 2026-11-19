@@ -93,12 +93,22 @@ def step_row(second, *, model="gemini-4-hydrogen-medium", session="ours"):
 
 def test_precise_intervals_deduplicate_and_skip_resets_and_decreases():
     readings = [quota_row(0, 0.04), quota_row(1, 0.05), quota_row(1, 0.045),
-                quota_row(2, 0.05), quota_row(3, 0.06, reset=600),
-                quota_row(4, 0.01, reset=600), quota_row(5, 0.03, reset=600)]
+                quota_row(2, 0.05), quota_row(3, 0.01, reset=600),
+                quota_row(4, 0.03, reset=600), quota_row(5, 0.02, reset=600),
+                quota_row(6, 0.04, reset=600)]
     intervals = build_intervals(readings, [], {})
-    assert [(i.end - START).total_seconds() for i in intervals] == [60, 120, 300]
-    assert [i.delta for i in intervals] == pytest.approx([0.01, 0, 0.02])
+    assert [(i.end - START).total_seconds() for i in intervals] == [60, 120, 240, 360]
+    assert [i.delta for i in intervals] == pytest.approx([0.01, 0, 0.02, 0.01])
     assert all(i.precise for i in intervals)
+
+
+def test_oscillating_readings_do_not_double_count_burn():
+    readings = [
+        quota_row(0, 0.216), quota_row(1, 0.209), quota_row(2, 0.216),
+        quota_row(3, 0.209), quota_row(4, 0.216), quota_row(5, 0.220),
+    ]
+    intervals = build_intervals(readings, [], {})
+    assert sum(i.delta for i in intervals) == pytest.approx(0.004)
 
 
 def test_imprecise_intervals_accumulate_until_minimum_delta():

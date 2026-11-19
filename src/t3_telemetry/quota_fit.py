@@ -286,12 +286,19 @@ def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval]
         last = observations[-1]
         if last.resets_at <= now:
             continue
-        first = next((row for row in observations
-                      if abs(row.resets_at - last.resets_at) <= RESET_TOLERANCE
-                      and row.observed_at >= recent_cutoff), last)
-        hours = (last.observed_at - first.observed_at).total_seconds() / 3600
-        burn = (last.used - first.used) / hours if hours >= 1 / 6 else None
-        remaining = 1 - last.used
+        high = 0.0
+        first_ts: datetime | None = None
+        first_high = 0.0
+        for row in observations:
+            if abs(row.resets_at - last.resets_at) > RESET_TOLERANCE:
+                continue
+            high = max(high, row.used)
+            if first_ts is None and row.observed_at >= recent_cutoff:
+                first_ts = row.observed_at
+                first_high = high
+        hours = (last.observed_at - first_ts).total_seconds() / 3600 if first_ts is not None else 0.0
+        burn = max(0.0, (high - first_high) / hours) if hours >= 1 / 6 else None
+        remaining = max(0.0, 1 - high)
         blocks_at = None
         if burn is not None and burn > 0:
             hours_left = remaining / burn
@@ -305,5 +312,5 @@ def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval]
             per_mtok = model.per_mtok_mix or 0
             left[model.model] = (remaining / per_dollar if per_dollar > 0 else None,
                                 int(remaining / per_mtok * 1e6) if per_mtok > 0 else None)
-        result.append(Headroom(*key, last.used, last.resets_at, last.observed_at, burn, blocks_at, left))
+        result.append(Headroom(*key, high, last.resets_at, last.observed_at, burn, blocks_at, left))
     return result
