@@ -157,27 +157,27 @@ def test_quota_cache_sync_and_force(tmp_path: Path):
     assert calls == 3
 
 
-def test_tab5_navigation_keys():
-    nav = NavigationState(home_provider="claude", period="week")
+def test_home_limits_navigation_keys():
+    nav = NavigationState(home_provider="antigravity", home_focus="usage")
     nav.reconcile(["thread-1"])
+    nav.sync_limits(["antigravity_main", "antigravity_secondary"])
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
-    # Pressing 5 opens Quota tab and clears period
     browser.handle_key("5")
-    assert nav.quota_view is True
-    assert nav.period is None
-
-    # Pressing Enter on Quota tab does not open a hidden home thread
+    assert not nav.quota_view
+    browser.handle_key("L")
+    assert nav.limits_focus
+    browser.handle_key("DOWN")
     browser.handle_key("ENTER")
+    assert nav.quota_view and nav.quota_account == "antigravity_secondary"
     assert nav.detail_id is None
 
-    # Populate pools and move selection
-    nav.sync_quota_pools([("a", "all", "weekly"), ("b", "all", "5h")])
-    assert nav.quota_pool_key == ("a", "all", "weekly")
+    keys = [("antigravity_secondary", "gemini", "5h"), ("antigravity_secondary", "argon", "5h")]
+    nav.sync_quota_pools(keys)
     browser.handle_key("s")
-    assert nav.quota_pool_key == ("b", "all", "5h")
+    assert nav.quota_pool_key == keys[1]
     browser.handle_key("w")
-    assert nav.quota_pool_key == ("a", "all", "weekly")
+    assert nav.quota_pool_key == keys[0]
 
     # Tab switches focus between pools and detail
     browser.handle_key("TAB")
@@ -202,17 +202,15 @@ def test_tab5_navigation_keys():
     browser.handle_key("r")
     assert nav.quota_refresh_requested is True
 
-    # Esc returns to previous provider tab (claude)
     browser.handle_key("ESC")
-    assert nav.quota_view is False
-    assert nav.home_provider == "claude"
-
-    # 5 -> 3 switches directly to codex
-    browser.handle_key("5")
-    assert nav.quota_view is True
-    browser.handle_key("3")
-    assert nav.quota_view is False
-    assert nav.home_provider == "codex"
+    assert not nav.quota_view and nav.limits_focus
+    assert nav.limit_id == "antigravity_secondary"
+    browser.handle_key("ESC")
+    assert not nav.limits_focus and nav.home_focus == "usage"
+    assert nav.selected_id == "thread-1"
+    browser.handle_key("L")
+    browser.handle_key("TAB")
+    assert not nav.limits_focus and nav.home_focus == "threads"
 
 
 def test_quota_frame_loading_and_empty():
@@ -221,7 +219,7 @@ def test_quota_frame_loading_and_empty():
 
     header, panel = quota_frame(None, nav, 24, 80, now=now, refreshing=True)
     out = _render(panel, 80, 22)
-    assert "5 ● Quota" in out
+    assert "Home › Limits ›" in out
     assert "Building quota efficiency report" in out
     assert "building…" in header.plain
 
@@ -238,7 +236,7 @@ def test_quota_frame_renders_fits_headroom_collecting_and_expanded():
     nav = NavigationState(quota_view=True)
     frame = _browser_frame([], None, nav, 36, 120, quota=report, now=now)
     out = _render(frame, 120, 36)
-    assert "5 ● Quota" in out
+    assert "Home › Limits ›" in out
     assert "2 fitted · 1 collecting" in out
     assert "17 unmapped" in out
     assert "antigravity_gemini_main · gemini · 5h" in out
@@ -274,7 +272,7 @@ def test_quota_frame_renders_fits_headroom_collecting_and_expanded():
     assert "R² < 0" in out_exp
     assert "Per-token-kind rates" in out_exp
 
-    # Narrow 80x24 preserves blocks timestamp and footer Esc home / q quit
+    # Narrow 80x24 preserves blocks timestamp and footer Esc back / q quit
     nav_narrow = NavigationState(quota_view=True, quota_pool_key=("claudeAgent", "all", "weekly"))
     frame_80 = _browser_frame([], None, nav_narrow, 24, 80, quota=report, now=now)
     out_80 = _render(frame_80, 80, 24)
@@ -283,7 +281,7 @@ def test_quota_frame_renders_fits_headroom_collecting_and_expanded():
     assert "108.2M" in out_80
     assert "cur. used" not in out_80
     assert "blocks" in out_80
-    assert "Esc home" in out_80
+    assert "Esc back" in out_80
     assert "q quit" in out_80
     assert max(len(line) for line in out_80.splitlines()) <= 80
 
@@ -292,6 +290,8 @@ def test_quota_pool_entries_filter_and_footer():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
     assert len(quota_pool_entries(report, "all")) == 3
+    assert {e.instance_id for e in quota_pool_entries(report, instance_id="claudeAgent")} == {"claudeAgent"}
+    assert not quota_pool_entries(report, "5h", instance_id="claudeAgent")
     assert [e.win for e in quota_pool_entries(report, "5h")] == ["5h", "5h"]
     assert [e.win for e in quota_pool_entries(report, "weekly")] == ["weekly"]
 
@@ -335,7 +335,7 @@ def test_quota_pool_entries_cluster_by_provider_and_show_idle():
     assert "Antigravity" in out and "Claude" in out and "Codex" in out
 
 
-def test_run_live_loop_tab5_integration(tmp_path: Path):
+def test_run_live_loop_home_limits_round_trip(tmp_path: Path):
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
     quota_cache = QuotaCache(reader=lambda _d: report, background=False)
@@ -361,7 +361,7 @@ def test_run_live_loop_tab5_integration(tmp_path: Path):
         def update(self, frame, refresh=True):
             frames.append(frame)
 
-    keys = iter(["5", "q"])
+    keys = iter(["4", "L", "ENTER", "TAB", "S", "ESC", "ESC", "q"])
 
     class FakeAdapter(TerminalAdapter):
         def read_key(self, timeout: float):
@@ -390,7 +390,10 @@ def test_run_live_loop_tab5_integration(tmp_path: Path):
     )
     assert code == 0
     rendered = [_render(f, 120, 36) for f in frames]
-    assert any("5 ● Quota" in text and "gemini-4-hydrogen" in text for text in rendered)
+    assert any("Home › Limits ›" in text and "gemini-4-hydrogen" in text for text in rendered)
+    assert any("E/Enter quota" in text for text in rendered)
+    assert "L limits" in rendered[-1]
+    assert not any("claudeAgent" in text for text in rendered if "Home › Limits ›" in text)
 
 
 def test_format_quota_cost():

@@ -33,7 +33,7 @@ from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.quota_log import ingest_quota_files, record_observation
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
-from t3_telemetry.quota_screen import quota_frame
+from t3_telemetry.quota_screen import quota_frame, quota_pool_entries, _provider_family
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
 from t3_telemetry.reasoning_report import ReasoningCache, ReasoningReport, build_reasoning_report, render_reasoning_report
 from t3_telemetry.reasoning_screen import reasoning_frame
@@ -410,6 +410,7 @@ def run_live_loop(
             nav.home_focus, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector, nav.history_open, nav.history_scroll,
+            nav.limits_focus, nav.limit_id, nav.limit_scroll, nav.quota_account,
             nav.quota_view, nav.quota_pool_key, nav.quota_pool_scroll, nav.quota_focus,
             nav.quota_detail_scroll, nav.quota_win, nav.quota_expanded,
             nav.reasoning_view, nav.reasoning_model_key, nav.reasoning_model_scroll, nav.reasoning_focus,
@@ -457,7 +458,7 @@ def run_live_loop(
                         else:
                             usage = usage_cache.get(t3_dir, snapshot, force=polls == 1 or browser.navigation.period != last_period)
                         last_period = browser.navigation.period
-                        if browser.navigation.quota_view:
+                        if not browser.navigation.stack and not browser.navigation.period:
                             force_q = browser.navigation.quota_refresh_requested
                             browser.navigation.quota_refresh_requested = False
                             quota = quota_cache.get(t3_dir, force=force_q)
@@ -609,7 +610,7 @@ def run_live_loop(
                     if not browser.handle_key(key):
                         break
 
-                    if browser.navigation.quota_view:
+                    if not browser.navigation.stack and not browser.navigation.period:
                         force_q = browser.navigation.quota_refresh_requested
                         browser.navigation.quota_refresh_requested = False
                         quota = quota_cache.get(t3_dir, force=force_q)
@@ -766,7 +767,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         move_verb = "scroll" if nav.quota_focus == "detail" else "move"
         details = "M compact" if nav.quota_expanded else "M details"
         refresh = "  R refresh" if width >= 96 else ""
-        keys = f"1-4 provider  A/D win:{nav.quota_win}  Tab {next_focus}  W/S {move_verb}  {details}{refresh}  Esc home  q quit"
+        keys = f"Tab {next_focus}  W/S {move_verb}  Esc back  A/D win:{nav.quota_win}  {details}{refresh}  q quit"
     elif nav.reasoning_view and not nav.stack:
         next_focus = "detail" if nav.reasoning_focus == "models" else "models"
         move_verb = "scroll" if nav.reasoning_focus == "detail" else "move"
@@ -780,12 +781,14 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
     elif nav.period and not nav.stack:
         models = "M fewer models" if nav.models_expanded else "M models"
         keys = f"1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  {money}  {models}  G split  Esc home  q quit"
+    elif nav.limits_focus:
+        keys = "E/Enter quota  W/S move  Esc back  L back  1-4 provider"
     else:
         if nav.home_focus == "usage":
-            keys = f"1-4 provider  5 quota  Tab chats  A/D period  E/Enter open  {money}  q quit"
+            keys = f"1-4 provider  L limits  Tab chats  A/D period  E/Enter open  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  V history{inspector}  {money}  q quit"
+            keys = f"1-4 provider  L limits  Tab usage  W/S move  E/Enter open  V history{inspector}  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -1005,7 +1008,37 @@ CARDS_MIN_WIDTH = 96
 CHATS_MIN_LINES = 8
 
 
-def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
+def _limit_accounts(limits, quota, provider):
+    accounts = {row.instance_id: row for row in limits or ()}
+    for entry in quota_pool_entries(quota):
+        instance = entry.instance_id
+        accounts.setdefault(instance, LimitRow(instance, _provider_family(instance).lower(), instance))
+    return [row for row in accounts.values() if provider == "all" or row.provider.lower() == provider]
+
+
+def _limit_summary(account, entries, now, *, report_only):
+    current = []
+    for entry in entries:
+        reading = entry.headroom
+        if reading is None or reading.resets_at <= now or entry.fit is None or entry.fit.r2 <= 0:
+            continue
+        if not report_only and entry.pool == "all":
+            used, reset = ((account.used, account.resets_at) if entry.win == "5h"
+                           else (account.weekly_used, account.weekly_resets_at))
+            if account.note or reset != reading.resets_at or used != reading.used:
+                continue
+        current.append(reading)
+    if not current:
+        return ""
+    forecast = min((h for h in current if h.blocks_at and now < h.blocks_at < h.resets_at),
+                   key=lambda h: h.blocks_at, default=None)
+    windows = " · ".join(f"{h.pool}/{h.win} {max(0, 1 - h.used):.0%} left" for h in current)
+    if forecast:
+        windows = f"{forecast.pool}/{forecast.win} blocks {forecast.blocks_at.astimezone(now.tzinfo):%a %H:%M} · {windows}"
+    return windows
+
+
+def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None, quota=None, quota_refreshing=False):
     external = usage.external if usage is not None else []
     history = getattr(usage, "chat_history", None)
     nav.reconcile_roots(roots, external, history)
@@ -1019,8 +1052,32 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
             nav.history_scroll = min(nav.history_scroll, nav.history_max_scroll)
             return boxed(lines[nav.history_scroll:nav.history_scroll + rows], inner_width, title="Inspector", height=inner_height)
 
-    if limits is not None and nav.home_provider != "all":
-        limits = [row for row in limits if row.provider.lower() == nav.home_provider]
+    accounts = _limit_accounts(limits, quota, nav.home_provider)
+    nav.sync_limits([row.instance_id for row in accounts])
+    limit_width = inner_width - 4 - (2 if nav.limits_focus else 0)
+    limit_rows = limit_lines(accounts, now, limit_width)
+    live_ids = {row.instance_id for row in limits or ()}
+    if quota:
+        for account, row in zip(accounts, limit_rows):
+            summary = _limit_summary(account, quota_pool_entries(quota, instance_id=account.instance_id),
+                                     now, report_only=account.instance_id not in live_ids)
+            if summary and row.cell_len + 3 + len(summary) <= limit_width:
+                row.append(" · " + summary, style="dim")
+    if nav.limits_focus:
+        visible = max(1, inner_height - 2)
+        index = nav.limit_ids.index(nav.limit_id) if nav.limit_id in nav.limit_ids else 0
+        start = window_start(len(accounts), index, nav.limit_scroll, visible)
+        nav.limit_scroll = start
+        visible_rows = []
+        for row_index, row in enumerate(limit_rows[start:start + visible], start):
+            pointed = bool(accounts) and row_index == index
+            line = Text("▶ " if pointed else "  ", style="cyan")
+            line.append_text(row)
+            if pointed:
+                line.stylize(SELECTED_ROW_STYLE)
+            visible_rows.append(line)
+        note = "loading quota…" if quota_refreshing and quota is None else "5h · week"
+        return boxed(visible_rows, inner_width, title="Limits", note=note, focused=True, height=inner_height)
     focused = nav.home_focus == "usage"
     unit_note = "est. $" if nav.measure == "usd" else "tokens"
     periods = []
@@ -1052,10 +1109,9 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
         usage_lines = (boxed(rows, inner_width, title="Usage", note=unit_note, focused=focused)
                        if use_box else [section_rule("Usage", inner_width, note=unit_note, focused=focused), *rows])
     top = []
-    if limits is not None:
-        rows = limit_lines(limits, now, inner_width - 4)
-        if inner_height - len(usage_lines) - (len(rows) + 2) >= CHATS_MIN_LINES + 4:
-            top.extend(boxed(rows, inner_width, title="Limits", note="5h · week"))
+    if limits is not None or accounts:
+        if inner_height - len(usage_lines) - (len(limit_rows) + 2) >= CHATS_MIN_LINES + 4:
+            top.extend(boxed(limit_rows, inner_width, title="Limits", note="5h · week"))
     top.extend(usage_lines)
     chats_height = max(0, inner_height - len(top))
     chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now)
@@ -1090,6 +1146,9 @@ def _browser_frame(
             node, nav, height, width, max_steps, limits=limits, now=today
         )
     elif nav.quota_view:
+        account = next((row for row in limits or () if row.instance_id == nav.quota_account), None)
+        if account:
+            nav.quota_account_label = account.label
         header, body_panel = quota_frame(
             quota, nav, height, width, now=today, refreshing=quota_refreshing
         )
@@ -1103,7 +1162,7 @@ def _browser_frame(
         )
     else:
         body_panel = Panel(
-            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits)),
+            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits, quota, quota_refreshing)),
             title=_provider_tabs_title(nav),
             title_align="left",
             box=box.ROUNDED,

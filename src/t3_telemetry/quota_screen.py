@@ -13,7 +13,7 @@ from rich.text import Text
 
 from t3_telemetry.quota_fit import Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaReport, format_quota_cost, format_quota_tokens
-from t3_telemetry.screen_common import _fit, provider_tabs_title
+from t3_telemetry.screen_common import _fit
 from t3_telemetry.tui import NavigationState, table_geometry, window_start
 from t3_telemetry.ui import (
     PROVIDER_STYLES,
@@ -78,7 +78,7 @@ def _pool_label(instance_id: str, pool: str, win: str, compact: bool = False) ->
     return f"{_pool_base_label(instance_id, pool, compact=compact)} · {win}"
 
 
-def quota_pool_entries(report: QuotaReport | None, win_filter: str = "all") -> list[QuotaPoolEntry]:
+def quota_pool_entries(report: QuotaReport | None, win_filter: str = "all", *, instance_id: str | None = None) -> list[QuotaPoolEntry]:
     """Merge fits, collecting pools, and headroom into provider-clustered rows."""
     if report is None:
         return []
@@ -87,6 +87,8 @@ def quota_pool_entries(report: QuotaReport | None, win_filter: str = "all") -> l
     headroom_by_key = {(h.instance_id, h.pool, h.win): h for h in report.headroom}
 
     all_keys = set(fits_by_key) | set(collecting_by_key) | set(headroom_by_key)
+    if instance_id is not None:
+        all_keys = {k for k in all_keys if k[0] == instance_id}
     if win_filter in ("5h", "weekly"):
         all_keys = {k for k in all_keys if k[2] == win_filter}
 
@@ -535,9 +537,9 @@ def _quota_body(
         ]
         return finish(boxed(loading, inner_width, title="Quota", focused=True, height=inner_height))
 
-    entries = quota_pool_entries(report, nav.quota_win)
+    entries = quota_pool_entries(report, nav.quota_win, instance_id=nav.quota_account)
     if not entries:
-        all_entries = quota_pool_entries(report, "all")
+        all_entries = quota_pool_entries(report, "all", instance_id=nav.quota_account)
         if all_entries and nav.quota_win != "all":
             msg = [
                 Text(f"No {nav.quota_win} pools recorded.", style="italic"),
@@ -652,7 +654,7 @@ def quota_frame(
 
     body_panel = Panel(
         Group(*_quota_body(report, nav, inner_height, inner_width, today, refreshing=refreshing)),
-        title=provider_tabs_title(nav),
+        title=Text(f" Home › Limits › {nav.quota_account_label or 'Quota'} ", style="bold cyan"),
         title_align="left",
         box=box.ROUNDED,
         expand=True,
@@ -661,8 +663,9 @@ def quota_frame(
     suffix = f"{today:%a} {today.day} {today:%b}"
     parts: list[Text] = [Text("t3-top", style="bold cyan"), Text("Quota", style="bold")]
     if report is not None:
+        entries = quota_pool_entries(report, instance_id=nav.quota_account)
         parts.append(Text(f"{report.days}d lookback", style="dim"))
-        parts.append(Text(f"{len(report.fits)} fitted · {len(report.collecting)} collecting"))
+        parts.append(Text(f"{sum(e.fit is not None for e in entries)} fitted · {sum(e.fit is None for e in entries)} collecting"))
         if report.unmapped_steps:
             parts.append(Text(f"{report.unmapped_steps:,} unmapped", style="dim"))
         parts.append(Text(f"as of {report.generated_at.astimezone(today.tzinfo):%H:%M:%S}", style="dim"))
