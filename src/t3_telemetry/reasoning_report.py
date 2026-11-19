@@ -430,14 +430,14 @@ class ReasoningCache:
     """Rebuild the reasoning report at most every ``max_age`` seconds or when parameters change.
 
     With ``background=True``, builds run on a daemon thread and ``get`` returns
-    the previous report (or None while building).
+    a previous report only when it matches the requested scope and baseline.
     """
 
     def __init__(
         self,
         max_age: float = 15.0,
         clock: Callable[[], float] = clock_time.monotonic,
-        reader: Callable[[int | None, str, str], ReasoningReport] | None = None,
+        reader: Callable[[ReasoningScope, str], ReasoningReport] | None = None,
         background: bool = False,
     ) -> None:
         self.max_age = max_age
@@ -446,7 +446,8 @@ class ReasoningCache:
         self.background = background
         self.report: ReasoningReport | None = None
         self.built_at: float | None = None
-        self._params: tuple[int | None, str, str] | None = None
+        self._key: tuple[ReasoningScope, str] | None = None
+        self._pending_force: tuple[ReasoningScope, str] | None = None
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
 
@@ -457,43 +458,42 @@ class ReasoningCache:
     def get(
         self,
         *,
-        days: int | None = None,
+        scope: ReasoningScope,
         baseline: str = DEFAULT_BASELINE_LEVEL,
-        provider: str = "all",
         force: bool = False,
     ) -> ReasoningReport | None:
-        params = (days, baseline, provider)
+        key = (scope, baseline)
         with self._lock:
-            now = self.clock()
-            stale = (
-                force
-                or self.report is None
-                or self._params != params
-                or self.built_at is None
-                or now - self.built_at >= self.max_age
-            )
-            if not stale:
-                return self.report
-            if not self.background or self.reader is None:
-                if self.reader is not None:
-                    self.report = self.reader(days, baseline, provider)
-                    self.built_at = now
-                    self._params = params
-                return self.report
+            report = self.report if self._key == key else None
+            if self._pending_force != key:
+                self._pending_force = None
             if self.refreshing:
+                if force:
+                    self._pending_force = key
+                return report
+            now = self.clock()
+            stale = (force or self._pending_force == key or self._key != key or self.built_at is None
+                     or now - self.built_at >= self.max_age)
+            if not stale or self.reader is None:
+                return report
+            self._pending_force = None
+            if not self.background:
+                self.report = self.reader(scope, baseline)
+                self.built_at = now
+                self._key = key
                 return self.report
 
-            def _work() -> None:
+            def work() -> None:
                 try:
-                    res = self.reader(days, baseline, provider)
-                    with self._lock:
-                        self.report = res
-                        self.built_at = self.clock()
-                        self._params = params
+                    result = self.reader(scope, baseline)
                 except Exception:
-                    pass
+                    result = None
+                with self._lock:
+                    if result is not None or self._key != key:
+                        self.report = result
+                    self.built_at = self.clock()
+                    self._key = key
 
-            self._worker = threading.Thread(target=_work, name="reasoning-cache", daemon=True)
+            self._worker = threading.Thread(target=work, name="reasoning-cache", daemon=True)
             self._worker.start()
-            return self.report
-
+            return report
