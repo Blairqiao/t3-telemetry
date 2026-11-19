@@ -16,7 +16,14 @@ from t3_telemetry.limits import LimitRow
 from t3_telemetry.period_screen import _period_body
 from t3_telemetry.quota_fit import Estimate, Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, format_quota_cost
-from t3_telemetry.quota_screen import _quota_body, quota_frame, quota_pool_entries
+from t3_telemetry.quota_screen import (
+    _model_effort_cell,
+    _model_effort_levels_text,
+    _quota_body,
+    quota_frame,
+    quota_pool_entries,
+)
+from t3_telemetry.reasoning_report import LevelStats, ModelReasoningComparison, ReasoningReport
 from t3_telemetry.store import TelemetryStore
 from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter
 from t3_telemetry.usage import build_store_usage_report
@@ -423,3 +430,100 @@ def test_format_quota_cost():
     assert format_quota_cost(fit_good, m_cross_zero, 1.0) == "—"
 
     assert format_quota_cost(fit_bad_r2, m_valid, 1.0) == "—"
+
+
+def _sample_effort_report(now: datetime) -> ReasoningReport:
+    opus_comparison = ModelReasoningComparison(
+        provider="claudeAgent",
+        family="Claude",
+        model="claude-opus-5-5",
+        baseline_level="low",
+        has_baseline=True,
+        levels=(
+            LevelStats(
+                level="low", samples=10, total_steps=20, avg_steps_per_sample=2.0,
+                mean_thinking=100.0, median_thinking=100.0, mean_output=500.0, median_output=500.0,
+                mean_total=1000.0, median_total=1000.0, mean_cost=0.01, median_cost=0.01,
+                sum_thinking=1000, sum_output=5000, sum_total=10000, sum_cost=0.10,
+                thinking_ratio=1.0, output_ratio=1.0, total_ratio=1.0, cost_ratio=1.0,
+            ),
+            LevelStats(
+                level="medium", samples=10, total_steps=25, avg_steps_per_sample=2.5,
+                mean_thinking=300.0, median_thinking=300.0, mean_output=700.0, median_output=700.0,
+                mean_total=1450.0, median_total=1450.0, mean_cost=0.0145, median_cost=0.0145,
+                sum_thinking=3000, sum_output=7000, sum_total=14500, sum_cost=0.145,
+                thinking_ratio=3.0, output_ratio=1.4, total_ratio=1.45, cost_ratio=1.45,
+            ),
+            LevelStats(
+                level="high", samples=8, total_steps=30, avg_steps_per_sample=3.75,
+                mean_thinking=800.0, median_thinking=800.0, mean_output=1100.0, median_output=1100.0,
+                mean_total=2100.0, median_total=2100.0, mean_cost=0.021, median_cost=0.021,
+                sum_thinking=6400, sum_output=8800, sum_total=16800, sum_cost=0.168,
+                thinking_ratio=8.0, output_ratio=2.2, total_ratio=2.10, cost_ratio=2.10,
+            ),
+        ),
+    )
+    return ReasoningReport(
+        generated_at=now,
+        days=14,
+        provider_filter="all",
+        baseline_level="low",
+        total_steps=75,
+        labeled_steps=75,
+        unlabeled_steps=0,
+        ungrouped_turn_steps=0,
+        per_turn=(opus_comparison,),
+        per_step=(opus_comparison,),
+    )
+
+
+def test_quota_effort_helpers():
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    effort = _sample_effort_report(now)
+
+    # Top multiplier vs baseline is max(1.45, 2.10) = 2.10
+    assert _model_effort_cell(effort, "claudeAgent", "claude-opus-5-5").plain == "2.10×"
+    assert _model_effort_cell(effort, "Claude", "claude-opus-5-5").plain == "2.10×"
+    # Fallback when no report or unknown model
+    assert _model_effort_cell(None, "claudeAgent", "claude-opus-5-5").plain == "—"
+    assert _model_effort_cell(effort, "codex", "gpt-6.2").plain == "—"
+
+    # Expanded levels text
+    levels_text = _model_effort_levels_text(effort, "claudeAgent", "claude-opus-5-5")
+    assert levels_text is not None
+    assert "effort:" in levels_text.plain
+    assert "low (base)" in levels_text.plain
+    assert "medium 1.45×" in levels_text.plain
+    assert "high 2.10×" in levels_text.plain
+
+    # None when no effort or single level
+    assert _model_effort_levels_text(None, "claudeAgent", "claude-opus-5-5") is None
+
+
+def test_quota_screen_renders_inline_effort_and_expanded_levels():
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    report = _sample_report(now)
+    effort = _sample_effort_report(now)
+    limits = [
+        LimitRow("claudeAgent", "claude", "Claude"),
+        LimitRow("antigravity_gemini_main", "antigravity", "Gemini - Main"),
+    ]
+
+    # Compact quota view (quota_expanded=False)
+    nav_compact = NavigationState(quota_view=True, quota_expanded=False)
+    body_compact = _quota_body(report, nav_compact, 36, 100, now, limits=limits, effort=effort)
+    text_compact = "\n".join(line.plain for line in body_compact)
+
+    assert "Effort ×" in text_compact
+    assert "2.10×" in text_compact
+    assert "effort: low (base)" not in text_compact
+
+    # Expanded quota view (quota_expanded=True)
+    nav_expanded = NavigationState(quota_view=True, quota_expanded=True)
+    body_expanded = _quota_body(report, nav_expanded, 36, 100, now, limits=limits, effort=effort)
+    text_expanded = "\n".join(line.plain for line in body_expanded)
+
+    assert "Effort ×" in text_expanded
+    assert "2.10×" in text_expanded
+    assert "effort: low (base) · medium 1.45× · high 2.10×" in text_expanded
+

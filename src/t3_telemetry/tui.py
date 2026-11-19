@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from t3_telemetry.context_history import ContextHistoryStore
@@ -330,6 +330,19 @@ class NavigationState:
         self.reasoning_detail_scroll = 0
         self.reasoning_view = True
 
+    def open_quota_reasoning(self, provider: str | None = None, model: str | None = None) -> None:
+        from t3_telemetry.reasoning_report import ReasoningScope
+
+        now = datetime.now().astimezone()
+        start = now - timedelta(days=14)
+        p = provider or (self.home_provider if self.home_provider != "all" else "codex")
+        m = model or "gpt-6.2-sol"
+        self.reasoning_scope = ReasoningScope(start, now, p, m)
+        self.reasoning_window_label = "14d quota"
+        self.reasoning_parent_measure = self.measure
+        self.reasoning_detail_scroll = 0
+        self.reasoning_view = True
+
     def _clamp_offset(self, key: str, offset: int) -> int:
         clamped = min(0, offset)
         min_bound = self.period_min_offsets.get(key)
@@ -490,9 +503,7 @@ class NavigationState:
             if self.reasoning_view or self.quota_view or self.history_open:
                 return
             if self.period:
-                if self.period_focus == "models":
-                    self.open_reasoning()
-                elif self.selected_top_id:
+                if self.selected_top_id:
                     self.stack = [ScreenState(node_id=self.selected_top_id)]
             elif self.home_focus == "usage":
                 self.period_focus = "threads"
@@ -668,14 +679,22 @@ class TelemetryBrowser:
                 nav.move(1)
         elif not nav.stack and not nav.period and not nav.quota_view and not nav.reasoning_view and key in ("i", "I"):
             nav.toggle_inspector()
-        elif nav.quota_view and not nav.stack and key in ("r", "R"):
-            nav.quota_refresh_requested = True
         elif nav.reasoning_view and not nav.stack and key in ("r", "R"):
             nav.reasoning_refresh_requested = True
         elif nav.reasoning_view and not nav.stack and key in ("u", "U"):
             nav.cycle_reasoning_unit()
         elif nav.reasoning_view and not nav.stack and key in ("b", "B"):
             nav.cycle_reasoning_baseline()
+        elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("r", "R"):
+            nav.quota_refresh_requested = True
+        elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("e", "E"):
+            nav.open_quota_reasoning()
+        elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("u", "U"):
+            nav.cycle_reasoning_unit()
+        elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("b", "B"):
+            nav.cycle_reasoning_baseline()
+        elif nav.quota_view and not nav.stack and not nav.reasoning_view and key == "$":
+            nav.toggle_measure()
         elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("LEFT", "a", "A", "h"):
             nav.shift_period(-1)
         elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("RIGHT", "d", "D", "l"):
@@ -703,10 +722,10 @@ class TelemetryBrowser:
         elif key in ("g", "G"):
             self.navigation.toggle_graph_split()
         elif key in ("m", "M"):
-            if nav.quota_view and not nav.stack:
-                nav.toggle_quota_expanded()
-            elif nav.reasoning_view and not nav.stack:
+            if nav.reasoning_view and not nav.stack:
                 nav.toggle_reasoning_expanded()
+            elif nav.quota_view and not nav.stack:
+                nav.toggle_quota_expanded()
             elif nav.stack or (nav.period and nav.period_focus == "threads"):
                 self.navigation.toggle_models()
         elif key in ("ESC", chr(27)):

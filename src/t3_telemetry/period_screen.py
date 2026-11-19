@@ -112,7 +112,7 @@ def _period_body(usage, nav, inner_height, inner_width, now, effort=None) -> lis
         graph = graph[1:1 + max(0, graph_budget)]
     table = build_period_model_table(rows, nav.measure, content_width, show_header=show_header,
                                      selected=nav.period_model_key if models_focused else None,
-                                     effort=effort_cells(effort, nav.reasoning_unit, nav.measure))
+                                     effort=None)
     table_lines = renderable_lines(table, content_width) if rows else []
 
     if not nav.period_model_keys and not any(row.usage for row in expanded_rows):

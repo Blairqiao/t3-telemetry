@@ -202,27 +202,17 @@ def test_reasoning_cache_worker_ignores_reports_for_previous_key():
 
 def test_period_effort_navigation_keys():
     now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
-    window = period_window("week", now, -1)
-    nav = NavigationState(home_provider="codex", period="week", period_offset=-1,
-                          selected_top_id="thread-1", top_scroll=2, graph_split="scope")
-    models = [("codex", "gpt-6.2"), ("codex", "gpt-6.2-sol")]
-    nav.sync_period_models(models, window)
+    nav = NavigationState(quota_view=True, home_provider="codex")
     browser = TelemetryBrowser(TerminalAdapter(), nav)
     browser.handle_key("6")
     assert not nav.reasoning_view
-    browser.handle_key("F")
-    browser.handle_key("S")
-    nav.period_model_scroll = 1
-    browser.handle_key("ENTER")
-    assert nav.reasoning_scope == ReasoningScope(window.start, window.end, *models[1])
-    assert nav.reasoning_window_label == window.label
+    browser.handle_key("E")
+    assert nav.reasoning_view
+    assert nav.reasoning_scope.provider == "codex"
+    assert nav.reasoning_window_label == "14d quota"
     nav.reasoning_max_detail_scroll = 5
     browser.handle_key("S")
     assert nav.reasoning_detail_scroll == 1
-    for key in ("A", "TAB", "1", "G"):
-        browser.handle_key(key)
-    assert nav.period == "week" and nav.period_offset == -1
-    assert nav.home_provider == "codex" and nav.graph_split == "scope"
     browser.handle_key("U")
     assert nav.reasoning_unit == "step"
     browser.handle_key("B")
@@ -234,12 +224,18 @@ def test_period_effort_navigation_keys():
     browser.handle_key("R")
     assert nav.reasoning_refresh_requested
     browser.handle_key("ESC")
-    assert not nav.reasoning_view and nav.measure == "tokens"
-    assert nav.period_model_key == models[1] and nav.period_model_scroll == 1
-    assert nav.selected_top_id == "thread-1" and nav.top_scroll == 2
-    browser.handle_key("F")
-    browser.handle_key("ENTER")
-    assert nav.detail_id == "thread-1"
+    assert not nav.reasoning_view and nav.quota_view is True and nav.measure == "tokens"
+
+    # In period view, F and ENTER on models does NOT open reasoning
+    window = period_window("week", now, -1)
+    nav_p = NavigationState(period="week", period_offset=-1, selected_top_id="thread-1")
+    models = [("codex", "gpt-6.2"), ("codex", "gpt-6.2-sol")]
+    nav_p.sync_period_models(models, window)
+    browser_p = TelemetryBrowser(TerminalAdapter(), nav_p)
+    browser_p.handle_key("F")
+    browser_p.handle_key("ENTER")
+    assert not nav_p.reasoning_view
+    assert nav_p.detail_id == "thread-1"
 
 
 def test_model_detail_lines_compact_and_expanded():
@@ -368,8 +364,8 @@ def test_live_loop_opens_historical_model_effort_and_returns(tmp_path):
         def update(self, frame, refresh=True):
             frames.append(_render(frame, 60, 24))
 
-    keys = iter(["TAB", "D", "ENTER", "A", "F", "ENTER", None, "S", "B", "U",
-                 "M", "$", "R", "ESC", "F", "q"])
+    keys = iter(["5", "E", None, "S", "B", "U",
+                 "M", "$", "R", "ESC", "q"])
 
     class Adapter(TerminalAdapter):
         def read_key(self, timeout):
@@ -384,12 +380,8 @@ def test_live_loop_opens_historical_model_effort_and_returns(tmp_path):
                          _adapter=Adapter(), _clock=lambda: 0.0, _live_cls=lambda **kwargs: CaptureLive(),
                          _usage_cache=usage_cache, _quota_cache=QuotaCache(),
                          _reasoning_cache=reasoning_cache) == 0
-    scope = ReasoningScope(window.start, window.end, "codex", "gpt-6.2-sol")
-    model_calls = [call for call in calls if call[0].model is not None]
-    assert model_calls == [(scope, "medium"), (scope, "low"), (scope, "low")]
-    # The period page asks for every model in its window to fill the Max × column.
-    assert any(call[0].model is None and call[0].provider == "all" for call in calls)
+    # Quota page asks for reasoning report to populate effort column and inline levels
+    assert any(call[0].model is None for call in calls)
     assert any("Models › Effort" in frame and "gpt-6.2-sol" in frame for frame in frames)
     assert any("No low baseline samples" in frame for frame in frames)
-    assert "Historical chat" in frames[-1]
-    assert "F models" in frames[-1]
+    assert "Quota" in frames[-1]
