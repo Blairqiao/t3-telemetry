@@ -124,6 +124,20 @@ def test_headroom_projects_block_and_converts_remaining_quota(reset_hours, block
     assert row.left == {HYDROGEN: (40.0, 40_000_000)}
 
 
+def test_headroom_burn_spans_sources_with_slightly_different_reset_times():
+    reset = NOW + timedelta(hours=3)
+    readings = [
+        {"instance_id": "claudeAgent", "pool": "all", "win": "5h", "source": source,
+         "used": used, "resets_at": resets.isoformat(), "observed_at": ts.isoformat()}
+        for source, used, resets, ts in [
+            ("t3_log", 0.4, reset, NOW - timedelta(minutes=30)),
+            ("live", 0.45, reset + timedelta(seconds=0.27), NOW),
+        ]
+    ]
+    row, = headroom(readings, [], [], NOW)
+    assert row.burn_per_hour == pytest.approx(0.1)
+
+
 def test_headroom_ignores_expired_windows_and_short_or_stale_burn_samples():
     readings = []
     for pool, reset, minutes in [("argon", 0, (60, 0)), ("gemini", 120, (9, 0)), ("3p", 120, (90, 70))]:

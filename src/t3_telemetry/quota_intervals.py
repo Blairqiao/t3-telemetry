@@ -19,6 +19,8 @@ from t3_telemetry.store import TelemetryStore
 
 EFFORT_SUFFIX = re.compile(r"-(minimal|low|medium|high|xhigh|tiered)$")
 PoolKey = tuple[str, str, str]
+# Sources report the same window reset a few seconds or milliseconds apart.
+RESET_TOLERANCE = timedelta(seconds=120)
 
 
 def base_model(model: str | None) -> str | None:
@@ -179,7 +181,7 @@ def build_intervals(
         start, *rest = unique_observations(group)
         for end in rest:
             delta = end.used - start.used
-            if abs((end.resets_at - start.resets_at).total_seconds()) > 120 or delta < -1e-9:
+            if abs(end.resets_at - start.resets_at) > RESET_TOLERANCE or delta < -1e-9:
                 start = end
                 continue
             if not precise and delta < min_delta and not isclose(delta, min_delta):

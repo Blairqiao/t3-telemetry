@@ -11,7 +11,7 @@ from sqlite3 import Row
 from statistics import median
 
 from t3_telemetry.prices import KINDS, rate_for
-from t3_telemetry.quota_intervals import Interval, group_readings, unique_observations
+from t3_telemetry.quota_intervals import RESET_TOLERANCE, Interval, group_readings, unique_observations
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,7 +287,8 @@ def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval]
         if last.resets_at <= now:
             continue
         first = next((row for row in observations
-                      if row.resets_at == last.resets_at and row.observed_at >= recent_cutoff), last)
+                      if abs(row.resets_at - last.resets_at) <= RESET_TOLERANCE
+                      and row.observed_at >= recent_cutoff), last)
         hours = (last.observed_at - first.observed_at).total_seconds() / 3600
         burn = (last.used - first.used) / hours if hours >= 1 / 6 else None
         remaining = 1 - last.used
