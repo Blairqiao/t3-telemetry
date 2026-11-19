@@ -7,6 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
+from math import isclose
 from pathlib import Path
 import re
 from sqlite3 import Row
@@ -173,7 +174,6 @@ def build_intervals(
     intervals = []
     for (account, pool, win), group in groups.items():
         precise = all(row.source == "agy_poll" for row in group)
-        shift = lag if precise else timedelta(0)
         times = timestamps.get((account, pool), ())
         records = usage.get((account, pool), ())
         start, *rest = unique_observations(group)
@@ -182,10 +182,10 @@ def build_intervals(
             if abs((end.resets_at - start.resets_at).total_seconds()) > 120 or delta < -1e-9:
                 start = end
                 continue
-            if not precise and delta + 1e-9 < min_delta:
+            if not precise and delta < min_delta and not isclose(delta, min_delta):
                 continue
-            first = bisect_right(times, start.observed_at - shift)
-            last = bisect_right(times, end.observed_at - shift)
+            first = bisect_right(times, start.observed_at - lag)
+            last = bisect_right(times, end.observed_at - lag)
             tokens = defaultdict(int)
             costs = defaultdict(float)
             unpriced = set()

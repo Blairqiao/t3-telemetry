@@ -101,10 +101,10 @@ def test_precise_intervals_deduplicate_and_skip_resets_and_decreases():
     assert all(i.precise for i in intervals)
 
 
-def test_imprecise_intervals_accumulate_and_ignore_reporting_lag():
+def test_imprecise_intervals_accumulate_until_minimum_delta():
     readings = [quota_row(0, 0.04), quota_row(1, 0.04), quota_row(2, 0.05, source="t3_log"),
                 quota_row(3, 0.06), quota_row(4, 0.07)]
-    intervals = build_intervals(readings, [step_row(180)], {"ours": "agy"}, lag=timedelta(seconds=1))
+    intervals = build_intervals(readings, [step_row(180)], {"ours": "agy"})
     interval, = intervals
     assert not interval.precise
     assert interval.start == START
