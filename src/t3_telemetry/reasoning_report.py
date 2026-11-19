@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from math import fsum
+from sqlite3 import Row
 from statistics import fmean, median
 import threading
 import time as clock_time
@@ -18,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.prices import model_key, step_cost
-from t3_telemetry.providers import PROVIDER_KEYS, family_label
+from t3_telemetry.providers import PROVIDER_KEYS, family_label, provider_key
 from t3_telemetry.reasoning import (
     DEFAULT_BASELINE_LEVEL,
     extract_model_reasoning_level,
@@ -70,6 +71,16 @@ class ModelReasoningComparison:
     baseline_level: str
     has_baseline: bool
     levels: tuple[LevelStats, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReasoningScope:
+    """A provider/model selection in a timezone-aware, half-open calendar range."""
+
+    start: datetime
+    end: datetime
+    provider: str
+    model: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,26 +199,57 @@ def build_reasoning_report(
     store: TelemetryStore, now: datetime, *, days: int | None = None,
     baseline: str = DEFAULT_BASELINE_LEVEL, provider: str = "all",
 ) -> ReasoningReport:
-    baseline = normalize_reasoning_level(baseline) or DEFAULT_BASELINE_LEVEL
     if days is None:
         rows = store.all_steps()
     else:
         rows = store.steps_between(utc_iso(now - timedelta(days=days)), utc_iso(now))
     if provider != "all":
         rows = [row for row in rows if row["provider"] == provider]
+    return _build_reasoning_report(rows, now, days=days, baseline=baseline, provider=provider)
 
+
+def build_period_reasoning_report(
+    store: TelemetryStore, now: datetime, scope: ReasoningScope, *,
+    baseline: str = DEFAULT_BASELINE_LEVEL,
+) -> ReasoningReport:
+    rows = store.steps_between(utc_iso(scope.start), utc_iso(scope.end))
+    session_models = {session.session_key: session.model for session in store.sessions()}
+    return _build_reasoning_report(
+        rows, now, days=None, baseline=baseline, provider=scope.provider,
+        model_filter=(scope.provider, scope.model), session_models=session_models,
+    )
+
+
+def _build_reasoning_report(
+    rows: list[Row], now: datetime, *, days: int | None, baseline: str, provider: str,
+    model_filter: _ModelKey | None = None, session_models: dict[str, str | None] | None = None,
+) -> ReasoningReport:
+    baseline = normalize_reasoning_level(baseline) or DEFAULT_BASELINE_LEVEL
     step_buckets: _Buckets = defaultdict(lambda: defaultdict(list))
     turn_accum: dict[tuple[_ModelKey, str, str, str], _Sample] = defaultdict(_Sample)
-    unlabeled_steps = ungrouped_turn_steps = 0
+    total_steps = unlabeled_steps = ungrouped_turn_steps = 0
     for row in rows:
-        model = (row["model"] or "").strip()
+        raw_provider = row["provider"]
+        if model_filter is None:
+            model = (row["model"] or "").strip()
+            source = raw_provider if raw_provider in PROVIDER_KEYS else "other"
+        else:
+            source = provider_key(raw_provider) or "other"
+            if source != model_filter[0]:
+                continue
+            model = row["model"]
+            if not model and session_models is not None:
+                model = session_models.get(row["session_key"])
+            name = model_key(model) or (model if model and not model.startswith("<") else "unknown")
+            if name != model_filter[1]:
+                continue
+
+        total_steps += 1
         level = normalize_reasoning_level(row["reasoning_level"]) or extract_model_reasoning_level(model)
-        if level is None or not model or model.startswith("<"):
+        if level is None or not model or not model.strip() or model.lstrip().startswith("<"):
             unlabeled_steps += 1
             continue
-        raw_provider = row["provider"]
-        source = raw_provider if raw_provider in PROVIDER_KEYS else "other"
-        key = (source, model_key(model) or model)
+        key = model_filter or (source, model_key(model) or model)
 
         stamp = datetime.fromisoformat(row["ts"]).astimezone(timezone.utc)
         input_tokens = row["input_tokens"]
@@ -240,8 +282,8 @@ def build_reasoning_report(
         days=days,
         provider_filter=provider,
         baseline_level=baseline,
-        total_steps=len(rows),
-        labeled_steps=len(rows) - unlabeled_steps,
+        total_steps=total_steps,
+        labeled_steps=total_steps - unlabeled_steps,
         unlabeled_steps=unlabeled_steps,
         ungrouped_turn_steps=ungrouped_turn_steps,
         per_turn=_compare_models(turn_buckets, baseline),
