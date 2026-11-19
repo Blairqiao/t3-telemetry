@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 
 HOME_PROVIDERS = ("all", "claude", "codex", "antigravity")
 HOME_PROVIDER_KEYS = dict(zip("1234", HOME_PROVIDERS))
-QUOTA_WINDOWS = ("all", "5h", "weekly")
 
 
 @dataclass(slots=True)
@@ -169,22 +168,6 @@ class NavigationState:
     history_open: bool = False
     history_scroll: int = 0
     history_max_scroll: int = 0
-    limits_focus: bool = False
-    limit_ids: list[str] = field(default_factory=list)
-    limit_id: str | None = None
-    limit_scroll: int = 0
-    quota_view: bool = False
-    quota_account: str | None = None
-    quota_account_label: str = ""
-    quota_pool_keys: list[tuple[str, str, str]] = field(default_factory=list)
-    quota_pool_key: tuple[str, str, str] | None = None
-    quota_pool_scroll: int = 0
-    quota_focus: str = "pools"  # "pools" or "detail"
-    quota_detail_scroll: int = 0
-    quota_max_detail_scroll: int = 0
-    quota_win: str = "all"  # "all" | "5h" | "weekly"
-    quota_expanded: bool = False
-    quota_refresh_requested: bool = False
     reasoning_view: bool = False
     reasoning_scope: ReasoningScope | None = None
     reasoning_window_label: str = ""
@@ -413,15 +396,6 @@ class NavigationState:
                     )
                     new_idx = max(0, min(len(screen.child_ids) - 1, curr_idx + delta))
                     screen.selected_child_id = screen.child_ids[new_idx]
-        elif self.quota_view:
-            if self.quota_focus == "detail":
-                self.quota_detail_scroll = max(0, min(self.quota_max_detail_scroll, self.quota_detail_scroll + delta))
-            elif self.quota_pool_keys:
-                i = self.quota_pool_keys.index(self.quota_pool_key) if self.quota_pool_key in self.quota_pool_keys else 0
-                new_key = self.quota_pool_keys[max(0, min(len(self.quota_pool_keys) - 1, i + delta))]
-                if new_key != self.quota_pool_key:
-                    self.quota_pool_key = new_key
-                    self.quota_detail_scroll = 0
         elif self.reasoning_view:
             self.reasoning_detail_scroll = max(0, min(self.reasoning_max_detail_scroll, self.reasoning_detail_scroll + delta))
         elif self.period:
@@ -431,10 +405,6 @@ class NavigationState:
             elif self.top_ids:
                 i = self.top_ids.index(self.selected_top_id) if self.selected_top_id in self.top_ids else 0
                 self.selected_top_id = self.top_ids[max(0, min(len(self.top_ids) - 1, i + delta))]
-        elif self.limits_focus:
-            if self.limit_ids:
-                index = self.limit_ids.index(self.limit_id) if self.limit_id in self.limit_ids else 0
-                self.limit_id = self.limit_ids[max(0, min(len(self.limit_ids) - 1, index + delta))]
         elif self.history_open:
             self.history_scroll = max(0, min(self.history_max_scroll, self.history_scroll + delta))
         elif self.home_focus == "usage":
@@ -443,48 +413,6 @@ class NavigationState:
         elif self.ids:
             i = self.ids.index(self.selected_id) if (self.selected_id and self.selected_id in self.ids) else 0
             self.selected_id = self.ids[max(0, min(len(self.ids) - 1, i + delta))]
-
-    def sync_limits(self, ids: list[str]) -> None:
-        index = self.limit_ids.index(self.limit_id) if self.limit_id in self.limit_ids else 0
-        self.limit_ids = ids
-        if self.limit_id not in ids:
-            self.limit_id = ids[min(index, len(ids) - 1)] if ids else None
-
-    def open_quota(self) -> None:
-        if self.limit_id is None:
-            return
-        self.quota_view = True
-        if self.quota_account != self.limit_id:
-            self.quota_account = self.limit_id
-            self.quota_account_label = self.limit_id
-            self.quota_pool_keys = []
-            self.quota_pool_key = None
-            self.quota_pool_scroll = self.quota_detail_scroll = 0
-            self.quota_focus = "pools"
-            self.quota_win = "all"
-
-    def sync_quota_pools(self, keys: list[tuple[str, str, str]]) -> None:
-        prior = self.quota_pool_key
-        old_index = self.quota_pool_keys.index(prior) if prior in self.quota_pool_keys else 0
-        self.quota_pool_keys = list(keys)
-        if prior in keys:
-            self.quota_pool_key = prior
-        elif keys:
-            self.quota_pool_key = keys[min(old_index, len(keys) - 1)]
-            self.quota_detail_scroll = 0
-        else:
-            self.quota_pool_key = None
-            self.quota_detail_scroll = 0
-
-    def cycle_quota_win(self, delta: int = 1) -> None:
-        idx = QUOTA_WINDOWS.index(self.quota_win) if self.quota_win in QUOTA_WINDOWS else 0
-        self.quota_win = QUOTA_WINDOWS[(idx + delta) % len(QUOTA_WINDOWS)]
-        self.quota_pool_scroll = 0
-        self.quota_detail_scroll = 0
-
-    def toggle_quota_expanded(self) -> None:
-        self.quota_expanded = not self.quota_expanded
-        self.quota_detail_scroll = 0
 
     def cycle_reasoning_unit(self) -> None:
         self.reasoning_unit = "step" if self.reasoning_unit == "turn" else "turn"
@@ -532,21 +460,16 @@ class NavigationState:
                 else:
                     screen.focus = "activity"
 
-        elif self.quota_view:
-            self.quota_focus = "detail" if self.quota_focus == "pools" else "pools"
         elif self.reasoning_view:
             return
         elif not self.period:
-            self.limits_focus = False
             self.home_focus = "threads" if self.home_focus == "usage" else "usage"
 
     def enter(self) -> None:
         if not self.stack:
-            if self.quota_view or self.reasoning_view or self.history_open:
+            if self.reasoning_view or self.history_open:
                 return
-            if self.limits_focus:
-                self.open_quota()
-            elif self.period:
+            if self.period:
                 if self.period_focus == "models":
                     self.open_reasoning()
                 elif self.selected_top_id:
@@ -602,10 +525,6 @@ class NavigationState:
             self.selected_period = self.period
             self.period_offset = 0
             self.period = None
-        elif self.quota_view:
-            self.quota_view = False
-        elif self.limits_focus:
-            self.limits_focus = False
 
     def toggle_prompt(self) -> None:
         screen = self.current_screen
@@ -683,10 +602,10 @@ class TelemetryBrowser:
         nav = self.navigation
         if nav.history_open and key not in ("ESC", chr(27), "UP", "k", "w", "W", "DOWN", "j", "s", "S", "q", chr(3)):
             return True
-        if key in ("v", "V") and not (nav.stack or nav.period or nav.limits_focus or nav.quota_view or nav.reasoning_view) and nav.home_focus == "threads" and nav.selected_id:
+        if key in ("v", "V") and not (nav.stack or nav.period or nav.reasoning_view) and nav.home_focus == "threads" and nav.selected_id:
             nav.history_open = True
             nav.history_scroll = 0
-        elif key in HOME_PROVIDER_KEYS and not (nav.stack or nav.quota_view or nav.reasoning_view):
+        elif key in HOME_PROVIDER_KEYS and not (nav.stack or nav.reasoning_view):
             nav.home_provider = HOME_PROVIDER_KEYS[key]
             nav.list_scroll = 0
             nav.selected_id = None
@@ -694,10 +613,6 @@ class TelemetryBrowser:
             if nav.period:
                 nav.selected_top_id = None
                 nav.top_scroll = 0
-        elif key in ("l", "L") and not (nav.stack or nav.period or nav.quota_view or nav.reasoning_view):
-            nav.limits_focus = not nav.limits_focus
-        elif nav.quota_view and key in ("ENTER", "e", "E", chr(13), chr(10)):
-            nav.quota_focus = "detail"
         elif key in ("f", "F") and nav.period and not (nav.stack or nav.reasoning_view):
             if nav.period_model_keys:
                 nav.period_focus = "models" if nav.period_focus == "threads" else "threads"
@@ -714,19 +629,13 @@ class TelemetryBrowser:
         elif nav.stack and not nav.stack[-1].detail_activity_id and key in ("i", "I"):
             nav.toggle_inspector()
         elif not nav.stack and not nav.period and key in ("LEFT", "a", "A", "h"):
-            if nav.quota_view:
-                nav.cycle_quota_win(-1)
-            elif nav.home_focus == "usage" and not nav.limits_focus:
+            if nav.home_focus == "usage":
                 nav.move(-1)
         elif not nav.stack and not nav.period and key in ("RIGHT", "d", "D", "l"):
-            if nav.quota_view:
-                nav.cycle_quota_win(1)
-            elif nav.home_focus == "usage" and not nav.limits_focus:
+            if nav.home_focus == "usage":
                 nav.move(1)
-        elif not nav.stack and not nav.period and not nav.quota_view and not nav.reasoning_view and key in ("i", "I"):
+        elif not nav.stack and not nav.period and not nav.reasoning_view and key in ("i", "I"):
             nav.toggle_inspector()
-        elif nav.quota_view and not nav.stack and key in ("r", "R"):
-            nav.quota_refresh_requested = True
         elif nav.reasoning_view and not nav.stack and key in ("r", "R"):
             nav.reasoning_refresh_requested = True
         elif nav.reasoning_view and not nav.stack and key in ("u", "U"):
@@ -760,9 +669,7 @@ class TelemetryBrowser:
         elif key in ("g", "G"):
             self.navigation.toggle_graph_split()
         elif key in ("m", "M"):
-            if nav.quota_view and not nav.stack:
-                nav.toggle_quota_expanded()
-            elif nav.reasoning_view and not nav.stack:
+            if nav.reasoning_view and not nav.stack:
                 nav.toggle_reasoning_expanded()
             elif nav.stack or (nav.period and nav.period_focus == "threads"):
                 self.navigation.toggle_models()

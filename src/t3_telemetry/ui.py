@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from math import ceil, floor
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from rich import box
 from rich.cells import cell_len
@@ -442,7 +442,8 @@ def format_axis_tokens(value: float) -> str:
 
 KIND_LABELS = {"cache_read": "Cache hit", "cache_write": "Cache write", "input": "Uncached", "output": "Output"}
 KIND_STYLES = {"cache_read": CHART_BLUE, "cache_write": CHART_ORANGE, "output": CHART_AQUA, "input": CHART_YELLOW}
-KIND_GLYPHS = {"cache_read": "█", "cache_write": "▓", "output": "▒", "input": "░"}
+# One solid glyph so every bar segment shows exactly its kind's text color.
+KIND_GLYPHS = dict.fromkeys(("cache_read", "cache_write", "output", "input"), "█")
 KIND_MEANINGS = {
     "cache_read": "context re-read from cache",
     "cache_write": "new context written to cache",
@@ -488,6 +489,7 @@ class PeriodModelRow:
     style: str
     usage: ModelUsage | None
     key: tuple[str, str] | None = None
+    provider: str | None = None  # lowercase provider key on provider and model rows
 
 
 def period_model_rows(stats: UsageStats, *, expanded: bool) -> list[PeriodModelRow]:
@@ -518,7 +520,7 @@ def _provider_model_rows(stats: UsageStats, max_rows: int | None, expanded: bool
     if len(providers) > max_rows:
         visible = providers[:max_rows - 1]
         return [
-            PeriodModelRow(p, f"bold {PROVIDER_STYLES[p]}", provider_usage(p)) for p in visible
+            PeriodModelRow(p, f"bold {PROVIDER_STYLES[p]}", provider_usage(p), provider=p.lower()) for p in visible
         ] + [PeriodModelRow(f"+{len(providers) - len(visible)} more providers", "dim", None)]
     remaining = max_rows - len(providers)
     rows: list[PeriodModelRow] = []
@@ -528,18 +530,18 @@ def _provider_model_rows(stats: UsageStats, max_rows: int | None, expanded: bool
         style = f"bold {PROVIDER_STYLES[p]}"
         if len(models) == 1:
             name = next(iter(models))
-            rows.append(PeriodModelRow(f"{p} · {name}", style, usage, model_key(p, name)))
+            rows.append(PeriodModelRow(f"{p} · {name}", style, usage, model_key(p, name), p.lower()))
         elif expanded and len(models) >= 2 and len(models) <= remaining:
             rows.append(PeriodModelRow(f"▾ {p} · {len(models)} models", style, None))
             ordered = sorted(models.items(), key=lambda item: item[1].tokens.total, reverse=True)
             for i, (name, model) in enumerate(ordered):
                 rows.append(PeriodModelRow(f"  {'└' if i == len(ordered) - 1 else '├'} {name}",
-                                           "", model, model_key(p, name)))
+                                           "", model, model_key(p, name), p.lower()))
             remaining -= len(models)
         elif len(models) >= 2:
-            rows.append(PeriodModelRow(f"▸ {p} · {len(models)} models", style, usage))
+            rows.append(PeriodModelRow(f"▸ {p} · {len(models)} models", style, usage, provider=p.lower()))
         else:
-            rows.append(PeriodModelRow(p, style, usage))
+            rows.append(PeriodModelRow(p, style, usage, provider=p.lower()))
     return rows
 
 
@@ -603,41 +605,83 @@ def _period_metric_cells(tokens: TokenBreakdown, cost: CostBreakdown, measure: s
     }
 
 
+_SHORT_KIND_LABELS = {"cache_read": "Read", "cache_write": "Write", "input": "Uncached", "output": "Out"}
+# (kind labels, total style, separator), richest first. Kind labels: full, short or none.
+_SUMMARY_LEVELS = (
+    ("full", "full", " · "), ("full", "short", "  "), ("short", "short", "  "),
+    ("short", "bare", "  "), ("none", "bare", "  "),
+)
+
+
 def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Text]:
-    cells = _period_metric_cells(stats.tokens, stats.cost, measure)
-    total = Text.assemble(cells["Total"])
+    """One line: total and cost, each token kind in its bar color, then hit %.
+
+    Labels, separators and extras shrink until the line fits; it never wraps.
+    """
+    values = _kind_values_of(stats.tokens, stats.cost, measure)
+    hit = cache_hit_pct(stats.tokens)
     cost_is_known = not stats.cost.unpriced_tokens or stats.cost.total > 0
-    if measure == "tokens":
-        total.append(" tokens / est. " if cost_is_known else " tokens / ", style="dim")
-        total.append_text(_period_cost_text(stats.cost))
-    else:
-        total.append(" est. / " if cost_is_known else " / ", style="dim")
-        total.append(format_tokens(stats.tokens.total), style=_PERIOD_TOTAL_STYLE)
-        total.append(" tokens", style="dim")
-    cells["Total"] = total
+    tokens_text = Text(format_tokens(stats.tokens.total), style=_PERIOD_TOTAL_STYLE)
+    cost_text = _period_cost_text(stats.cost)
 
-    items = [Text.assemble((label + " ", "dim"), value) for label, value in cells.items()]
-    if stats.cost.unpriced_tokens:
-        items.append(Text(f"{format_tokens(stats.cost.unpriced_tokens)} tokens unpriced", style="dim"))
+    def build(labels: str, total_style: str, sep: str) -> Text:
+        first, second = (tokens_text, cost_text) if measure == "tokens" else (cost_text, tokens_text)
+        total = Text("Total ", style="dim") if total_style == "full" else Text()
+        total.append_text(first)
+        if total_style == "full":
+            if measure == "tokens":
+                total.append(" tokens / est. " if cost_is_known else " tokens / ", style="dim")
+                total.append_text(second)
+            else:
+                total.append(" est. / " if cost_is_known else " / ", style="dim")
+                total.append_text(second)
+                total.append(" tokens", style="dim")
+        elif total_style == "short":
+            total.append(" / ", style="dim")
+            total.append_text(second)
+        items = [total]
+        for kind in KINDS:
+            item = Text("■ ", style=KIND_STYLES[kind])
+            if labels != "none":
+                item.append((KIND_LABELS if labels == "full" else _SHORT_KIND_LABELS)[kind] + " ", style="dim")
+            item.append(format_measure(values[kind], measure), style=KIND_STYLES[kind])
+            items.append(item)
+        items.append(Text.assemble(("Hit % " if labels == "full" else "Hit ", "dim"),
+                                   (f"{hit:.0f}%" if hit is not None else "—", _PERIOD_HIT_STYLE)))
+        line = Text(no_wrap=True)
+        for i, item in enumerate(items):
+            if i:
+                line.append(sep, style="dim")
+            line.append_text(item)
+        return line
 
-    lines = [Text()]
-    for item in items:
-        line = lines[-1]
-        if line and line.cell_len + 3 + item.cell_len > width:
-            line = Text()
-            lines.append(line)
-        if line:
-            line.append(" · ", style="dim")
-        line.append_text(item)
-    return lines
+    for level in _SUMMARY_LEVELS:
+        line = build(*level)
+        if line.cell_len <= width:
+            return [line]
+    line.truncate(max(0, width), overflow="ellipsis")
+    return [line]
 
 
 def build_period_model_table(
     rows: Sequence[PeriodModelRow], measure: str, width: int, *,
     show_header: bool = True, selected: tuple[str, str] | None = None,
+    effort: Mapping[tuple[str, str], Text] | None = None,
 ) -> Table:
+    """Period rows; ``effort`` adds a column with each model's top effort multiplier.
+
+    ``effort`` is keyed by (provider, model); a (provider, None) key covers a collapsed provider row.
+    """
     table = Table(box=None, expand=True, padding=(0, 1), pad_edge=False,
                   show_edge=False, header_style="dim", show_header=show_header)
+
+    def effort_key(row: PeriodModelRow):
+        return row.key if row.key is not None else (row.provider, None)
+
+    effort = {effort_key(row): effort[effort_key(row)] for row in rows
+              if row.usage is not None and effort and effort_key(row) in effort}
+    effort_width = max((cell.cell_len for cell in effort.values()), default=0)
+    effort_width = max(effort_width, 5) + 2 if effort else 0
     kind_labels = [KIND_LABELS[kind] for kind in KINDS]
     full_metrics = ["Total", *kind_labels, "Hit %"]
     short_labels = dict(zip(kind_labels, ("Read", "Write", "Input", "Out")))
@@ -649,23 +693,26 @@ def build_period_model_table(
         for label in full_metrics
     }
 
-    def metrics_width(labels: dict[str, str]) -> int:
-        return sum(max(value_widths[label], len(labels.get(label, label))) + 2 for label in full_metrics)
+    def metrics_width(labels: dict[str, str], metrics: Sequence[str] = full_metrics) -> int:
+        return sum(max(value_widths[label], len(labels.get(label, label))) + 2 for label in metrics)
 
     metrics = full_metrics
     labels: dict[str, str] = {}
-    full_width = name_width + metrics_width(labels)
+    full_width = name_width + effort_width + metrics_width(labels)
     show_mix = full_width + 12 <= width
     if full_width > width:
         labels = short_labels
-        if name_width + metrics_width(labels) > width:
+        if name_width + effort_width + metrics_width(labels) > width:
             metrics = ["Total", "Hit %"]
+    show_effort = bool(effort) and name_width + effort_width + metrics_width(labels, metrics) <= width
 
     table.add_column("Name", ratio=1, no_wrap=True, overflow="ellipsis")
     if show_mix:
         table.add_column("Mix", width=10, no_wrap=True)
     for label in metrics:
         table.add_column(labels.get(label, label), justify="right", no_wrap=True)
+    if show_effort:
+        table.add_column("Max ×", justify="right", no_wrap=True)
 
     for row, cells in zip(rows, entries):
         is_selected = selected is not None and row.key == selected
@@ -679,6 +726,8 @@ def build_period_model_table(
         if show_mix:
             values.append(kind_bar_line(_kind_values_of(row.usage.tokens, row.usage.cost, measure), 10))
         values.extend(cells[label] for label in metrics)
+        if show_effort:
+            values.append(effort.get(effort_key(row), Text("—", style="dim")))
         table.add_row(*values, style=SELECTED_ROW_STYLE if is_selected else None)
     return table
 

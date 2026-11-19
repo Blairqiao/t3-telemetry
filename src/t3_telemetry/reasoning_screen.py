@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from rich import box
-from rich.console import Group
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -23,6 +23,11 @@ def _format_cost(cost: float) -> str:
     if cost < 0.01:
         return f"${cost:.2g}"
     return format_usd(cost)
+
+
+def _wrap_text(text: Text, width: int) -> list[Text]:
+    """Wrap styled text to ``width`` cells, keeping its styles."""
+    return list(text.wrap(Console(width=max(1, width)), max(1, width)))
 
 
 def _model_detail_lines(
@@ -124,7 +129,11 @@ def _model_detail_lines(
     summary.append(format_tokens(tot_tok), style="bold bright_white" if measure == "tokens" else "dim")
     summary.append("  ·  Cost ", style="bold" if measure == "usd" else "dim")
     summary.append(format_usd(tot_cost), style="bold bright_white" if measure == "usd" else "dim")
-    lines.append(summary)
+    lines.extend(_wrap_text(summary, width))
+    tot_steps = sum(level.total_steps for level in entry.levels)
+    tot_samples = sum(level.samples for level in entry.levels)
+    if unit == "turn":
+        lines.append(Text(f"{tot_steps:,} steps in {tot_samples:,} turns", style="dim"))
 
     if expanded:
         lines.append(section_rule("Extended Statistics", width))

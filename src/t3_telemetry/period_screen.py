@@ -10,6 +10,9 @@ from rich.panel import Panel
 from rich.text import Text
 
 from t3_telemetry.limits import LimitRow
+from t3_telemetry.quota_report import QuotaReport
+from t3_telemetry.quota_screen import quota_summary_lines
+from t3_telemetry.reasoning_report import ReasoningReport
 from t3_telemetry.insights import kind_values
 from t3_telemetry.screen_common import _fit, _usage_label, provider_tabs_title
 from t3_telemetry.tui import NavigationState, window_start
@@ -22,6 +25,7 @@ from t3_telemetry.ui import (
     boxed,
     build_period_model_table,
     format_measure,
+    format_tokens,
     get_status_style,
     kind_bar_line,
     limits_strip,
@@ -36,7 +40,36 @@ from t3_telemetry.usage import PERIOD_LABELS, UsageReport
 SCOPE_PHRASE = {"today": "today's", "week": "this week's", "month": "this month's"}
 
 
-def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
+def effort_cells(report: ReasoningReport | None, unit: str, measure: str) -> dict[tuple[str, str], Text]:
+    """Each model's largest multiplier over its baseline effort, or its only level."""
+    if report is None:
+        return {}
+
+    def ratio_cell(top: float) -> Text:
+        style = "green" if top < 0.95 else "red" if top >= 1.5 else "yellow" if top > 1.05 else "dim"
+        return Text(f"{top:.2f}×", style=style)
+
+    cells = {}
+    provider_top: dict[str, float] = {}
+    for entry in report.per_turn if unit == "turn" else report.per_step:
+        ratios = [ratio for level in entry.levels if level.level != entry.baseline_level
+                  and (ratio := level.cost_ratio if measure == "usd" else level.total_ratio) is not None]
+        if ratios:
+            top = max(ratios)
+            provider_top[entry.provider] = max(top, provider_top.get(entry.provider, top))
+            cell = ratio_cell(top)
+        elif entry.levels:
+            cell = Text(entry.levels[0].level if len(entry.levels) == 1 else "no base", style="dim")
+        else:
+            continue
+        cells[entry.provider, entry.model] = cell
+    # A collapsed provider row shows the largest multiplier among its models.
+    for provider, top in provider_top.items():
+        cells[provider, None] = ratio_cell(top)
+    return cells
+
+
+def _period_body(usage, nav, inner_height, inner_width, now, quota=None, effort=None) -> list[Text]:
     def finish(lines):
         result = list(lines[:inner_height])
         result.extend(Text() for _ in range(max(0, inner_height - len(result))))
@@ -56,9 +89,16 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
     collapsed_rows = period_model_rows(p.stats, expanded=False)
     # Reserve the Top threads list even when Models is focused.
     remaining = inner_height - 8 - len(breakdown) - 3
-    if remaining >= 3 + 1 + len(collapsed_rows) + 1:
+    if remaining >= 2:
         breakdown.append(kind_bar_line(kind_values(p.stats, nav.measure), content_width))
         remaining -= 1
+    # Quota takes what is left after a three-row graph and the collapsed model table,
+    # leaving Top threads at least five rows.
+    quota_lines = quota_summary_lines(quota, nav.home_provider, content_width, now)
+    quota_room = remaining - 2 - (3 + len(collapsed_rows) + 1) - 2
+    quota_lines = quota_lines[:quota_room] if quota_room >= 1 else []
+    if quota_lines:
+        remaining -= len(quota_lines) + 2
 
     if models_focused:
         selected = next(i for i, row in enumerate(expanded_rows) if row.key == nav.period_model_key)
@@ -80,12 +120,14 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
     if graph_budget < 3:
         graph = graph[1:1 + max(0, graph_budget)]
     table = build_period_model_table(rows, nav.measure, content_width, show_header=show_header,
-                                     selected=nav.period_model_key if models_focused else None)
+                                     selected=nav.period_model_key if models_focused else None,
+                                     effort=effort_cells(effort, nav.reasoning_unit, nav.measure))
     table_lines = renderable_lines(table, content_width) if rows else []
 
     if not nav.period_model_keys and not any(row.usage for row in expanded_rows):
         table_lines = [Text("No model usage recorded", style="dim italic")]
-    top_height = max(2, inner_height - (len(breakdown) + len(graph) + len(table_lines) + 6))
+    top_height = max(2, inner_height - (len(breakdown) + len(graph) + len(table_lines) + 6)
+                     - (len(quota_lines) + 2 if quota_lines else 0))
     rows = max(0, top_height - 2)
     threads = p.top(nav.measure)
     ids = [t.thread_id for t in threads]
@@ -124,9 +166,14 @@ def _period_body(usage, nav, inner_height, inner_width, now) -> list[Text]:
     if not threads:
         thread_lines.append(Text("No usage recorded", style="italic"))
     result = []
-    result.extend(boxed(breakdown, inner_width, title="Breakdown", note="tokens" if nav.measure == "tokens" else "est. $"))
+    note = "tokens" if nav.measure == "tokens" else "est. $"
+    if p.stats.cost.unpriced_tokens:
+        note += f" · {format_tokens(p.stats.cost.unpriced_tokens)} tokens unpriced"
+    result.extend(boxed(breakdown, inner_width, title="Breakdown", note=note))
     result.extend(boxed(graph, inner_width, title="Usage over time", note=nav.graph_split))
     result.extend(boxed(table_lines, inner_width, title="Providers & models", focused=models_focused))
+    if quota_lines:
+        result.extend(boxed(quota_lines, inner_width, title="Quota", note="live · 5h · week"))
     result.extend(boxed(thread_lines, inner_width, title="Top threads", note=activity_range_label(start_idx, len(window), len(threads)), focused=not models_focused, height=top_height))
     return finish(result)
 
@@ -139,6 +186,8 @@ def period_frame(
     *,
     limits: list[LimitRow] | None = None,
     now: datetime | None = None,
+    quota: QuotaReport | None = None,
+    effort: ReasoningReport | None = None,
 ) -> tuple[Text, Panel]:
     inner_height = max(1, height - 4)
     inner_width = max(10, width - 4)
@@ -151,7 +200,7 @@ def period_frame(
         panel_title.append(window_label, style="bold cyan")
         panel_title.append(" ")
     body_panel = Panel(
-        Group(*_period_body(usage, nav, inner_height, inner_width, today)),
+        Group(*_period_body(usage, nav, inner_height, inner_width, today, quota, effort)),
         title=panel_title,
         title_align="left",
         box=box.ROUNDED,
