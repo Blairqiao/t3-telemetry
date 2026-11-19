@@ -482,38 +482,64 @@ def _kind_values_of(tokens: TokenBreakdown, cost: CostBreakdown, measure: str) -
             "input": tokens.input_tokens, "output": tokens.output_tokens}
 
 
-def _provider_model_rows(stats: UsageStats, max_rows: int, expanded: bool = False) -> list[tuple[str, str, ModelUsage | None]]:
-    """Plan table rows as (label, style, usage); usage None draws a label-only row.
+@dataclass(frozen=True, slots=True)
+class PeriodModelRow:
+    label: str
+    style: str
+    usage: ModelUsage | None
+    key: tuple[str, str] | None = None
 
-    Collapsed, a provider with several models is one row of totals. Expanded, its
-    row carries only the name and each model gets a row, so no number repeats.
+
+def period_model_rows(stats: UsageStats, *, expanded: bool) -> list[PeriodModelRow]:
+    """Return the full period row sequence with keys for individual models."""
+    return _provider_model_rows(stats, None, expanded)
+
+
+def _provider_model_rows(stats: UsageStats, max_rows: int | None, expanded: bool = False) -> list[PeriodModelRow]:
+    """Group rows by provider, expanding each group that fits the row budget.
+
+    An expanded provider has a label-only row above its individual model totals.
     """
     providers = [p for p in PROVIDER_ORDER if p in stats.provider_tokens and stats.provider_tokens[p].total > 0]
     if not providers:
-        return [("No usage recorded", "dim", None)]
+        return [PeriodModelRow("No usage recorded", "dim", None)]
+    if max_rows is None:
+        max_rows = len(providers) + sum(len(stats.provider_models.get(p, {})) for p in providers)
     if max_rows <= 0:
         return []
+
+    def provider_usage(p: str) -> ModelUsage:
+        return ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()),
+                          thinking_tokens=stats.provider_thinking.get(p, 0))
+
+    def model_key(provider: str, name: str) -> tuple[str, str] | None:
+        return (provider.lower(), name) if name != "unknown" else None
+
     if len(providers) > max_rows:
         visible = providers[:max_rows - 1]
-        return [(p, f"bold {PROVIDER_STYLES[p]}", ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()), thinking_tokens=stats.provider_thinking.get(p, 0))) for p in visible] + [(f"+{len(providers) - len(visible)} more providers", "dim", None)]
+        return [
+            PeriodModelRow(p, f"bold {PROVIDER_STYLES[p]}", provider_usage(p)) for p in visible
+        ] + [PeriodModelRow(f"+{len(providers) - len(visible)} more providers", "dim", None)]
     remaining = max_rows - len(providers)
-    rows: list[tuple[str, str, ModelUsage | None]] = []
+    rows: list[PeriodModelRow] = []
     for p in providers:
         models = stats.provider_models.get(p, {})
-        usage = ModelUsage(stats.provider_tokens[p], stats.provider_cost.get(p, CostBreakdown()), thinking_tokens=stats.provider_thinking.get(p, 0))
+        usage = provider_usage(p)
         style = f"bold {PROVIDER_STYLES[p]}"
         if len(models) == 1:
-            rows.append((f"{p} · {next(iter(models))}", style, usage))
+            name = next(iter(models))
+            rows.append(PeriodModelRow(f"{p} · {name}", style, usage, model_key(p, name)))
         elif expanded and len(models) >= 2 and len(models) <= remaining:
-            rows.append((f"▾ {p} · {len(models)} models", style, None))
+            rows.append(PeriodModelRow(f"▾ {p} · {len(models)} models", style, None))
             ordered = sorted(models.items(), key=lambda item: item[1].tokens.total, reverse=True)
             for i, (name, model) in enumerate(ordered):
-                rows.append((f"  {'└' if i == len(ordered) - 1 else '├'} {name}", "", model))
+                rows.append(PeriodModelRow(f"  {'└' if i == len(ordered) - 1 else '├'} {name}",
+                                           "", model, model_key(p, name)))
             remaining -= len(models)
         elif len(models) >= 2:
-            rows.append((f"▸ {p} · {len(models)} models", style, usage))
+            rows.append(PeriodModelRow(f"▸ {p} · {len(models)} models", style, usage))
         else:
-            rows.append((p, style, usage))
+            rows.append(PeriodModelRow(p, style, usage))
     return rows
 
 
@@ -536,7 +562,8 @@ def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, m
         columns = ["Name", "Mix", "Total", "Hit %"]
     for column in columns:
         table.add_column(column, no_wrap=True, overflow="ellipsis", justify="left" if column in ("Name", "Mix") else "right", ratio=1 if column == "Name" else None)
-    for label, style, usage in _provider_model_rows(stats, max_rows, expanded):
+    for row in _provider_model_rows(stats, max_rows, expanded):
+        label, style, usage = row.label, row.style, row.usage
         if usage is None:
             table.add_row(Text(label, style=style))
             continue
@@ -553,6 +580,106 @@ def build_provider_model_table(stats: UsageStats, measure: str, width: int, *, m
                  "Total": cell(total),
                  "Hit %": f"{hit:.0f}%" if hit is not None else "—"}
         table.add_row(*(cells[column] for column in columns))
+    return table
+
+
+_PERIOD_TOTAL_STYLE = "bold bright_white"
+_PERIOD_COST_STYLE = "bold bright_green"
+_PERIOD_HIT_STYLE = "bold bright_cyan"
+
+
+def _period_cost_text(cost: CostBreakdown) -> Text:
+    amount = "unpriced" if cost.unpriced_tokens and not cost.total else format_usd(cost.total)
+    return Text(amount, style=_PERIOD_COST_STYLE)
+
+
+def _period_metric_cells(tokens: TokenBreakdown, cost: CostBreakdown, measure: str) -> dict[str, Text]:
+    values = _kind_values_of(tokens, cost, measure)
+    hit = cache_hit_pct(tokens)
+    return {
+        "Total": _period_cost_text(cost) if measure == "usd" else Text(format_tokens(tokens.total), style=_PERIOD_TOTAL_STYLE),
+        **{KIND_LABELS[kind]: Text(format_measure(values[kind], measure), style=KIND_STYLES[kind]) for kind in KINDS},
+        "Hit %": Text(f"{hit:.0f}%" if hit is not None else "—", style=_PERIOD_HIT_STYLE),
+    }
+
+
+def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Text]:
+    cells = _period_metric_cells(stats.tokens, stats.cost, measure)
+    total = Text.assemble(cells["Total"])
+    cost_is_known = not stats.cost.unpriced_tokens or stats.cost.total > 0
+    if measure == "tokens":
+        total.append(" tokens / est. " if cost_is_known else " tokens / ", style="dim")
+        total.append_text(_period_cost_text(stats.cost))
+    else:
+        total.append(" est. / " if cost_is_known else " / ", style="dim")
+        total.append(format_tokens(stats.tokens.total), style=_PERIOD_TOTAL_STYLE)
+        total.append(" tokens", style="dim")
+    cells["Total"] = total
+
+    items = [Text.assemble((label + " ", "dim"), value) for label, value in cells.items()]
+    if stats.cost.unpriced_tokens:
+        items.append(Text(f"{format_tokens(stats.cost.unpriced_tokens)} tokens unpriced", style="dim"))
+
+    lines = [Text()]
+    for item in items:
+        line = lines[-1]
+        if line and line.cell_len + 3 + item.cell_len > width:
+            line = Text()
+            lines.append(line)
+        if line:
+            line.append(" · ", style="dim")
+        line.append_text(item)
+    return lines
+
+
+def build_period_model_table(
+    rows: Sequence[PeriodModelRow], measure: str, width: int, *,
+    show_header: bool = True, selected: tuple[str, str] | None = None,
+) -> Table:
+    table = Table(box=None, expand=True, padding=(0, 1), pad_edge=False,
+                  show_edge=False, header_style="dim", show_header=show_header)
+    kind_labels = [KIND_LABELS[kind] for kind in KINDS]
+    full_metrics = ["Total", *kind_labels, "Hit %"]
+    short_labels = dict(zip(kind_labels, ("Read", "Write", "Input", "Out")))
+    entries = [_period_metric_cells(row.usage.tokens, row.usage.cost, measure) if row.usage else {} for row in rows]
+    name_width = min(20, max((cell_len(row.label) + (2 if selected is not None and row.key == selected else 0)
+                              for row in rows), default=4))
+    value_widths = {
+        label: max((cells[label].cell_len for cells in entries if cells), default=0)
+        for label in full_metrics
+    }
+
+    def metrics_width(labels: dict[str, str]) -> int:
+        return sum(max(value_widths[label], len(labels.get(label, label))) + 2 for label in full_metrics)
+
+    metrics = full_metrics
+    labels: dict[str, str] = {}
+    full_width = name_width + metrics_width(labels)
+    show_mix = full_width + 12 <= width
+    if full_width > width:
+        labels = short_labels
+        if name_width + metrics_width(labels) > width:
+            metrics = ["Total", "Hit %"]
+
+    table.add_column("Name", ratio=1, no_wrap=True, overflow="ellipsis")
+    if show_mix:
+        table.add_column("Mix", width=10, no_wrap=True)
+    for label in metrics:
+        table.add_column(labels.get(label, label), justify="right", no_wrap=True)
+
+    for row, cells in zip(rows, entries):
+        is_selected = selected is not None and row.key == selected
+        name = Text(row.label, style=row.style)
+        if is_selected:
+            name = Text.assemble(("▶ ", "bold cyan"), name)
+        if row.usage is None:
+            table.add_row(name)
+            continue
+        values = [name]
+        if show_mix:
+            values.append(kind_bar_line(_kind_values_of(row.usage.tokens, row.usage.cost, measure), 10))
+        values.extend(cells[label] for label in metrics)
+        table.add_row(*values, style=SELECTED_ROW_STYLE if is_selected else None)
     return table
 
 
