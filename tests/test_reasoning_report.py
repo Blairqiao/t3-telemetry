@@ -1,0 +1,200 @@
+from datetime import datetime, timedelta, timezone
+import io
+import json
+
+import pytest
+from rich.console import Console
+
+from t3_telemetry.reasoning_report import build_reasoning_report, render_reasoning_report
+from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+
+NOW = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
+MODEL = "gpt-6.2-sol"
+
+
+@pytest.fixture
+def store(tmp_path):
+    db = TelemetryStore(tmp_path / "store.db")
+    db.upsert_sessions([
+        SessionRecord("claude", "claude", "claude"),
+        SessionRecord("codex", "codex", "codex"),
+        SessionRecord("codex2", "codex", "codex2"),
+        SessionRecord("agy", "antigravity", "agy"),
+        SessionRecord("other", "other", "other"),
+    ])
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def step(event, level, output, *, session="codex", turn="turn:1", model=MODEL, days_ago=1, **fields):
+    return StepRecord(
+        session, event, utc_iso(NOW - timedelta(days=days_ago)), model,
+        output_tokens=output, reasoning_level=level, turn_id=turn, **fields,
+    )
+
+
+def test_reasoning_report_groups_levels_and_compares_per_turn_and_per_step(store):
+    store.upsert_steps([
+        step("low", "low", 10, thinking_tokens=2),
+        step("medium1", " MED ", 10, turn="step:1", user_turn_id="turn:1", thinking_tokens=2),
+        step("medium2", "medium", 10, turn="step:2", user_turn_id="turn:1", thinking_tokens=2),
+        step("medium3", "medium", 20, session="codex2", thinking_tokens=4),
+        step("high1", None, 20, model=f"{MODEL}-high", thinking_tokens=4),
+        step("high2", "high", 40, turn="turn:2", thinking_tokens=8),
+        step("high3", "high", 20, turn="turn:2", thinking_tokens=4),
+        step("xhigh", "extra_high", 80, model=f"{MODEL}-high", thinking_tokens=16),
+        step("claude", "medium", 40, session="claude", model="claude-sonnet-5.5"),
+        step("astra", "high", 100, model="gpt-6.2-astra"),
+    ])
+
+    report = build_reasoning_report(store, NOW)
+    assert (report.total_steps, report.labeled_steps, report.unlabeled_steps) == (10, 10, 0)
+    assert [model.model for model in report.per_turn] == ["claude-sonnet-5-5", MODEL, "gpt-6.2-astra"]
+    _, turns, _ = report.per_turn
+    _, steps, _ = report.per_step
+    assert (turns.provider, turns.family, turns.baseline_level, turns.has_baseline) == (
+        "codex", "Codex", "medium", True,
+    )
+    low, medium, high, xhigh = turns.levels
+    assert [level.level for level in turns.levels] == ["low", "medium", "high", "xhigh"]
+    assert (medium.samples, medium.total_steps, medium.avg_steps_per_sample) == (2, 3, 1.5)
+    assert (medium.mean_thinking, medium.median_thinking, medium.sum_thinking) == (4, 4, 8)
+    assert (medium.mean_output, medium.median_output, medium.sum_output) == (20, 20, 40)
+    assert (medium.mean_total, medium.median_total, medium.sum_total) == (20, 20, 40)
+    assert medium.mean_cost == pytest.approx(0.0002)
+    assert medium.median_cost == pytest.approx(0.0002)
+    assert medium.sum_cost == pytest.approx(0.0004)
+    for level, ratio in [(low, 0.5), (medium, 1), (high, 2), (xhigh, 4)]:
+        assert level.thinking_ratio == level.output_ratio == level.total_ratio == ratio
+        assert level.median_output_ratio == level.median_total_ratio == ratio
+        assert level.cost_ratio == pytest.approx(ratio)
+    assert (steps.levels[1].samples, steps.levels[1].avg_steps_per_sample) == (3, 1)
+    assert steps.levels[0].output_ratio == pytest.approx(0.75)
+    assert steps.levels[3].output_ratio == pytest.approx(6)
+
+    custom = build_reasoning_report(store, NOW, baseline=" LOW ", provider="codex")
+    assert custom.baseline_level == "low"
+    assert custom.per_turn[0].levels[1].output_ratio == 2
+
+
+def test_reasoning_report_preserves_medians_and_counts_cache_in_total(store):
+    store.upsert_steps([
+        step("base1", "medium", 10, turn="1"),
+        step("base2", "medium", 20, turn="2"),
+        step("base3", "medium", 300, turn="3"),
+        step("high", "high", 40, turn="4", thinking_tokens=12, input_tokens=100,
+             cache_read_tokens=200, cache_creation_tokens=300),
+    ])
+
+    model, = build_reasoning_report(store, NOW).per_turn
+    medium, high = model.levels
+    assert (medium.mean_output, medium.median_output) == (110, 20)
+    assert high.output_ratio == pytest.approx(40 / 110)
+    assert high.median_output_ratio == 2
+    assert high.median_total_ratio == 32
+    assert high.thinking_ratio is None
+    assert high.sum_total == 640
+    assert high.mean_cost == pytest.approx((2 * 100 + 0.1 * 200 + 2.5 * 300 + 10 * 40) / 1e6)
+
+
+def test_reasoning_report_missing_baselines_and_unlabeled_steps_serialize(store):
+    store.upsert_steps([
+        step("high", "high", 100),
+        step("unknown-medium", "medium", 10, model=" new-model ", session="other"),
+        step("unknown-high", "high", 20, model="new-model", session="other"),
+        step("no-evidence", None, 50),
+        step("no-model", "medium", 50, model=None),
+        step("blank-model", "medium", 50, model=" "),
+        step("placeholder", "medium", 50, model=" <unknown>"),
+    ])
+
+    report = build_reasoning_report(store, NOW)
+    assert (report.total_steps, report.labeled_steps, report.unlabeled_steps) == (7, 3, 4)
+    codex, other = report.per_step
+    assert not codex.has_baseline
+    assert codex.levels[0].total_ratio is None
+    assert (other.provider, other.family, other.model, other.has_baseline) == ("other", "Other", "new-model", True)
+    assert other.levels[1].output_ratio == 2
+    assert other.levels[1].cost_ratio is None
+    assert other.levels[1].mean_cost == 0
+
+    payload = report.to_dict()
+    assert json.loads(json.dumps(payload, allow_nan=False)) == payload
+    assert payload["generated_at"] == utc_iso(NOW)
+    assert payload["per_step"][0]["levels"][0]["total_ratio"] is None
+
+
+def test_reasoning_report_requires_antigravity_user_turn_and_filters_rows(store):
+    def agy(event, user_turn_id, days_ago=1):
+        return step(event, None, 10, session="agy", turn=f"step:{event}",
+                    model="gemini-4-hydrogen-medium", days_ago=days_ago, user_turn_id=user_turn_id)
+
+    store.upsert_steps([
+        agy("1", "turn:1"),
+        agy("2", "turn:1"),
+        agy("3", None),
+        agy("4", " ", days_ago=14),
+        agy("5", "turn:2", days_ago=15),
+        agy("6", "turn:3", days_ago=0),
+        step("other-provider", "high", 100),
+    ])
+
+    report = build_reasoning_report(store, NOW, days=14, provider="antigravity")
+    assert (report.days, report.provider_filter) == (14, "antigravity")
+    assert (report.total_steps, report.labeled_steps, report.ungrouped_turn_steps) == (4, 4, 2)
+    turns, = report.per_turn
+    steps, = report.per_step
+    assert turns.model == steps.model == "gemini-4-hydrogen"
+    per_turn, = turns.levels
+    per_step, = steps.levels
+    assert (per_turn.samples, per_turn.total_steps, per_turn.mean_output) == (1, 2, 20)
+    assert (per_step.samples, per_step.total_steps, per_step.mean_output) == (4, 4, 10)
+    assert per_turn.output_ratio == per_step.output_ratio == 1
+
+
+def render(report, width, unit):
+    out = io.StringIO()
+    console = Console(file=out, width=width)
+    for item in render_reasoning_report(report, width, unit=unit):
+        console.print(item)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("unit", ["turn", "step", "both"])
+@pytest.mark.parametrize("width", [80, 100, 140])
+def test_reasoning_report_renders_selected_units_and_adapts_columns(store, width, unit):
+    store.upsert_steps([
+        step("base", "medium", 50, thinking_tokens=10),
+        step("high", "high", 100, thinking_tokens=20),
+        step("ungrouped", "high", 100, turn=None),
+        step("unlabeled", None, 10),
+        step("other-model", "high", 40, model="gpt-6.2-astra"),
+    ])
+    output = render(build_reasoning_report(store, NOW, days=14, provider="codex"), width, unit)
+    assert max(map(len, output.splitlines())) <= width
+    assert "baseline: medium = 1.00×" in output
+    assert "last 14 days · Codex" in output
+    assert ("Per turn" in output) == (unit in ("turn", "both"))
+    assert ("Per step" in output) == (unit in ("step", "both"))
+    assert ("Steps/t" in output) == (width >= 92 and unit in ("turn", "both"))
+    assert ("Med. Out" in output) == (width >= 115)
+    assert "2.00×" in output
+    assert ("+100%" in output) == (width >= 100)
+    assert "(base)" in output and "(—)" in output
+    assert output.count(MODEL) == (2 if unit == "both" else 1)
+    assert "* fewer than 5 samples (noisy)" in output
+    assert "Unlabeled steps excluded: 1" in output
+    assert ("Steps without a turn ID excluded from per-turn totals: 1" in output) == (unit != "step")
+
+
+def test_reasoning_report_empty_and_ungrouped_messages(store):
+    assert "No labeled steps were found." in render(build_reasoning_report(store, NOW), 100, "turn")
+    store.upsert_steps([step("unlabeled", None, 10)])
+    output = render(build_reasoning_report(store, NOW), 100, "turn")
+    assert "No labeled steps were found." in output and "t3-top --sync" in output
+    store.upsert_steps([step("ungrouped", "high", 10, turn=None)])
+    output = render(build_reasoning_report(store, NOW), 100, "both")
+    assert "No labeled steps with a turn ID were found." in output
+    assert MODEL in output
