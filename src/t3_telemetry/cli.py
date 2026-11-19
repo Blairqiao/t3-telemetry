@@ -1008,7 +1008,13 @@ def run_quota_poll(
         rounds = 0
         while max_rounds is None or rounds < max_rounds:
             live_inserted = 0
-            historical_inserted = ingest_quota_files(store, t3_dir, codex_dirs)
+            try:
+                historical_inserted = ingest_quota_files(store, t3_dir, codex_dirs)
+            except (OSError, sqlite3.Error) as exc:
+                # File history can be read again next round; live Antigravity readings can't,
+                # so a locked store or unreadable directory must not stop the poll loop.
+                historical_inserted = 0
+                out(f"{datetime.now():%H:%M:%S} history ingest failed: {exc}")
             poller.poll_once()
             out(f"{datetime.now():%H:%M:%S} recorded {historical_inserted + live_inserted} readings")
             rounds += 1
