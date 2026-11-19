@@ -81,6 +81,18 @@ def test_fit_recovers_leak():
     assert fit.leak_per_hour.value == pytest.approx(0.001, rel=0.1)
 
 
+def test_token_quota_estimates_require_a_supported_positive_rate():
+    fit = synthetic_fit()
+    model = replace(fit.models[0], per_mtok_mix=0.02)
+    assert fit.tokens_for_quota(model, 0.01) == 500_000
+    assert fit.tokens_for_quota(model, 1.0) == 50_000_000
+    assert fit.tokens_for_quota(model, 0.0) == 0
+    assert replace(fit, r2=-0.1).tokens_for_quota(model, 0.01) is None
+    assert fit.tokens_for_quota(replace(model, per_mtok_mix=0), 0.01) is None
+    uncertain = replace(model, per_dollar=Estimate(0.002, 0, 0.004))
+    assert fit.tokens_for_quota(uncertain, 0.01) is None
+
+
 def test_argon_cross_check_does_not_change_comparison_baseline():
     fit = synthetic_fit(cross=True)
     argon, = fit.cross

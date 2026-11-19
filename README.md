@@ -143,6 +143,12 @@ Antigravity quota history starts when you first run t3-top with live polling ena
 Leave the dashboard open or run `t3-top --quota-poll` to keep recording readings
 every minute. Pools display `collecting` until there is enough data for an estimate.
 
+- **Tokens / 1%** and **Tokens / 100%** estimate the token count for one percentage
+  point and a full quota window. Each estimate uses the model's fitted burn rate at
+  the pool and window's observed mix of input, cached, and output tokens. Full-window
+  values extrapolate that rate. A dash indicates an unavailable estimate, including
+  when the fit performs no better than a flat average or the priced model's fitted
+  rate range reaches zero.
 - **× per token** compares models at the pool's observed mix of input, cached, and output
   tokens. A model at 1.6× uses about 60% more quota per token than the cheapest model
   with enough evidence for comparison.

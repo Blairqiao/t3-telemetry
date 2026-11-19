@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from math import fsum, sqrt
+from math import fsum, isfinite, sqrt
 from random import Random
 from sqlite3 import Row
 from statistics import median
@@ -48,6 +48,16 @@ class PoolFit:
     r2: float
     models: list[ModelFit]
     cross: list[ModelFit]
+
+    def tokens_for_quota(self, model: ModelFit, fraction: float) -> int | None:
+        """Convert a quota fraction using the pool's observed token mix."""
+        rate = model.per_mtok_mix
+        if self.r2 <= 0 or rate is None or rate <= 0:
+            return None
+        if model.per_dollar is not None and model.per_dollar.low <= 0:
+            return None
+        tokens = fraction * 1e6 / rate
+        return round(tokens) if isfinite(tokens) else None
 
 
 def nnls(xtx: list[list[float]], xty: list[float], *, iters: int = 500,
@@ -307,10 +317,9 @@ def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval]
 
         left = {}
         fit = by_pool.get(key)
-        for model in fit.models if fit is not None else ():
+        for model in fit.models if fit is not None and fit.r2 > 0 else ():
             per_dollar = model.per_dollar.value if model.per_dollar is not None else 0
-            per_mtok = model.per_mtok_mix or 0
             left[model.model] = (remaining / per_dollar if per_dollar > 0 else None,
-                                int(remaining / per_mtok * 1e6) if per_mtok > 0 else None)
+                                 fit.tokens_for_quota(model, remaining))
         result.append(Headroom(*key, high, last.resets_at, last.observed_at, burn, blocks_at, left))
     return result
