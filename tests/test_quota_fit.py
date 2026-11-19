@@ -1,0 +1,104 @@
+from datetime import datetime, timedelta, timezone
+from random import Random
+
+import pytest
+
+from t3_telemetry.prices import rate_for, step_cost
+from t3_telemetry.quota_fit import fit_pool, nnls, rows_for_fit
+from t3_telemetry.quota_intervals import Interval
+
+NOW = datetime(2026, 11, 18, tzinfo=timezone.utc)
+HYDROGEN = "gemini-4-hydrogen"
+FLASH = "gemini-3.8-flash"
+UNPRICED = "gemini-test-unpriced"
+ARGON = "gemini-4-argon"
+
+
+def synthetic_fit(*, flash=0.002, leak=0.0, unpriced=False, cross=False):
+    rng = Random(241)
+    models = [HYDROGEN, FLASH]
+    if unpriced:
+        models.append(UNPRICED)
+    if cross:
+        models.append(ARGON)
+    intervals = []
+    for i in range(64):
+        start = NOW + timedelta(minutes=30 * i)
+        end = start + timedelta(minutes=rng.randint(10, 25))
+        model = models[i % len(models)]
+        output = rng.randrange(8_000, 300_000)
+        delta = leak * (end - start).total_seconds() / 3600
+        tokens = {(model, "output"): output}
+        costs = {}
+        if model == UNPRICED:
+            delta += 0.002 * 3 * rate_for(HYDROGEN, NOW).output * output / 1e6
+        else:
+            input_tokens = rng.randrange(2_000, 150_000)
+            cache = rng.randrange(10_000, 2_000_000)
+            tokens.update({(model, "input"): input_tokens, (model, "cache_read"): cache})
+            costs[model] = step_cost(model, NOW, input_tokens, cache, 0, output).total
+            delta += costs[model] * {HYDROGEN: 0.002, FLASH: flash, ARGON: 0.0}[model]
+        intervals.append(Interval("agy", "gemini", "5h", start, end, delta, tokens, costs,
+                                  frozenset({UNPRICED} if model == UNPRICED else ()), True))
+    return fit_pool(intervals, instance_id="agy", pool="gemini", win="5h", lag_seconds=15,
+                    extra_models=(ARGON,) if cross else (), now=NOW)
+
+
+def test_nnls_clips_negative_coefficients_and_ignores_empty_columns():
+    assert nnls([[1, 0.5, 0], [0.5, 1, 0], [0, 0, 0]], [-1, 2, 0]) == [0, 2, 0]
+
+
+def test_pool_is_proportional_when_models_use_same_quota_per_dollar():
+    fit = synthetic_fit()
+    assert fit.proportional is True
+    assert fit.rows == 64
+    assert fit.lag_seconds == 15
+    assert fit.r2 == pytest.approx(1)
+    for model in fit.models:
+        assert model.per_dollar.value == pytest.approx(0.002, rel=0.02)
+        assert model.per_dollar.low == pytest.approx(0.002, rel=0.02)
+        assert model.per_dollar.high == pytest.approx(0.002, rel=0.02)
+        assert model.confidence == "high"
+
+
+def test_pool_detects_nonproportional_quota():
+    fit = synthetic_fit(flash=0.004)
+    assert fit.proportional is False
+    models = {model.model: model for model in fit.models}
+    assert models[FLASH].relative > models[HYDROGEN].relative
+
+
+def test_unpriced_model_has_implied_output_price():
+    fit = synthetic_fit(unpriced=True)
+    model = next(m for m in fit.models if m.model == UNPRICED)
+    assert model.per_dollar is None
+    assert model.implied_price["output"] == pytest.approx(3 * rate_for(HYDROGEN, NOW).output, rel=0.05)
+
+
+def test_fit_recovers_leak():
+    fit = synthetic_fit(leak=0.001)
+    assert fit.leak_per_hour.value == pytest.approx(0.001, rel=0.1)
+
+
+def test_argon_cross_check_does_not_change_comparison_baseline():
+    fit = synthetic_fit(cross=True)
+    argon, = fit.cross
+    assert argon.model == ARGON
+    assert argon.per_dollar.value < 1e-6
+    assert fit.proportional is True
+    assert fit.models[0].relative == pytest.approx(1)
+
+
+def test_rows_combine_precise_intervals_and_drop_long_gaps():
+    intervals = [
+        Interval("agy", "gemini", "5h", NOW, NOW + timedelta(minutes=minute), 0.01,
+                 {(HYDROGEN, "input"): 100}, {HYDROGEN: 0.001}, frozenset(), True)
+        for minute in (5, 10, 30, 400)
+    ]
+    rows = rows_for_fit(intervals)
+    assert len(rows) == 2
+    assert rows[0].delta == pytest.approx(0.02)
+    assert rows[0].hours == pytest.approx(0.25)
+    assert rows[0].tokens[HYDROGEN, "input"] == 200
+    assert rows[0].cost[HYDROGEN] == pytest.approx(0.002)
+    assert fit_pool(intervals, instance_id="agy", pool="gemini", win="5h", lag_seconds=0) is None
