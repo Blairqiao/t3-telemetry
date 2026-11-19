@@ -222,3 +222,79 @@ def test_exhausted_weekly_with_disabled_five_hour(tmp_path, camel_case, third_pa
     client = AgyQuotaClient(tmp_path, run, homes={"main": Path.home()}, binary="/bin/agy")
     obs = client.fetch("main", NOW)
     assert obs == Observation(0.0, NOW, NOW, 1.0, RESET_DT)
+
+
+@pytest.mark.parametrize("group,expected", [
+    ({"name": "Gemini Models", "buckets": [{"id": "gemini-argon-wtu-weekly"}]}, "argon"),
+    ({"name": "Gemini 4 Argon"}, "argon"),
+    ({"displayName": "CLAUDE and GPT models"}, "3p"),
+    ({"name": "Gemini", "buckets": [{"bucketId": "3p-5h"}]}, "3p"),
+    ({"name": "Gemini Models (preview)"}, "gemini"),
+    ({"name": "Gemini"}, "gemini"),
+    ({"buckets": [{"id": "gemini-5h"}]}, "gemini"),
+    ({"name": "  Other / Special Models "}, "other-special-models"),
+    ({"buckets": [None, {"id": 123}]}, "unknown"),
+])
+def test_agy_pool(group, expected):
+    from t3_telemetry.agy_quota import agy_pool
+
+    assert agy_pool(group) == expected
+
+
+def test_parse_all_agy_buckets_and_fetch(tmp_path):
+    from t3_telemetry.agy_quota import parse_quota_buckets
+
+    payload = agy_usage(gemini=1)
+    data = payload["command"]["data"]
+    gemini, third_party = data["groups"]
+    gemini["buckets"][0]["remaining_fraction"] = 0.840200662612915
+    gemini["buckets"].extend([
+        {"id": "gemini-disabled-5h", "disabled": True, "reset_time": RESET},
+        {"id": "gemini-invalid-5h", "reset_time": "invalid"},
+    ])
+    third_party["buckets"].append({
+        "id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": RESET,
+    })
+    data["groups"].append({"name": "Gemini 4 Argon", "buckets": [{
+        "id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": 0.8669726848602295,
+        "reset_time": RESET,
+    }]})
+    readings = parse_quota_buckets(data, "agy-main", NOW)
+    assert [(r.pool, r.win, r.bucket_id) for r in readings] == [
+        ("gemini", "weekly", "gemini-weekly"),
+        ("gemini", "5h", "gemini-5h"),
+        ("3p", "5h", "3p-5h"),
+        ("3p", "weekly", "3p-weekly"),
+        ("argon", "weekly", "gemini-argon-wtu-weekly"),
+    ]
+    assert readings[0].used == pytest.approx(1 - 0.840200662612915, abs=1e-12)
+    assert all(r.source == "agy_poll" and r.instance_id == "agy-main"
+               and r.observed_at == NOW and r.resets_at == RESET_DT for r in readings)
+    run, _ = recording_runner((0, json.dumps(payload), ""))
+    client = AgyQuotaClient(tmp_path, run, homes={"agy-main": Path.home()}, binary="/bin/agy")
+    assert client.fetch("agy-main", NOW).readings == tuple(readings)
+
+
+def test_poller_callback_runs_for_successes_outside_lock(tmp_path):
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    observation = Observation(0.4, RESET_DT, NOW)
+
+    class Client:
+        def fetch(self, instance, now):
+            return "unavailable" if instance == "failed" else observation
+
+    calls = []
+
+    def on_result(instance, obs):
+        assert poller.result(instance).observation == obs
+        calls.append((instance, obs))
+        if instance == "first":
+            raise RuntimeError("store unavailable")
+
+    client = Client()
+    poller = AgyQuotaPoller(tmp_path, client=client,
+                           live={i: client for i in ("first", "failed", "last")}, on_result=on_result)
+    poller.poll_once()
+    assert calls == [("first", observation), ("last", observation)]
+    assert poller.version == 1

@@ -16,17 +16,19 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from t3_telemetry.limits import Observation, read_settings_instances
+from t3_telemetry.quota_log import QuotaReading
 
 USAGE_ARGS = ["-p", "/usage", "--output-format", "json"]
 TIMEOUT_SECONDS = 30
@@ -150,6 +152,50 @@ def _is_excluded_group(group: dict) -> bool:
     return False
 
 
+def agy_pool(group: dict) -> str:
+    raw_name = _bucket_field(group, "name", "displayName")
+    name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
+    buckets = group.get("buckets")
+    ids = []
+    if isinstance(buckets, list):
+        for bucket in buckets:
+            if isinstance(bucket, dict):
+                bid = _bucket_field(bucket, "id", "bucketId")
+                if isinstance(bid, str):
+                    ids.append(bid.lower())
+    if "argon" in name or any("argon" in bid for bid in ids):
+        return "argon"
+    if any(marker in name for marker in ("claude", "gpt", "3p")) or any(bid.startswith("3p") for bid in ids):
+        return "3p"
+    if name == "gemini" or name.startswith("gemini models") or any(bid.startswith("gemini-") for bid in ids):
+        return "gemini"
+    return re.sub(r"[^a-z0-9]+", "-", name).strip("-") or "unknown"
+
+
+def parse_quota_buckets(data: dict, instance_id: str, now: datetime) -> list[QuotaReading]:
+    """Collect every enabled bucket with a recognized window and reset."""
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        return []
+    readings = []
+    now = now.astimezone(timezone.utc)
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        pool = agy_pool(group)
+        for bucket in group["buckets"]:
+            if not isinstance(bucket, dict) or bucket.get("disabled") is True:
+                continue
+            window = _bucket_window(bucket)
+            reading = _bucket_reading(bucket) if window else None
+            if reading is not None:
+                used, resets = reading
+                bid = _bucket_field(bucket, "id", "bucketId")
+                readings.append(QuotaReading(instance_id, pool, window, used, resets, now,
+                                             "agy_poll", bid if isinstance(bid, str) else None))
+    return readings
+
+
 def parse_quota_summary(data: dict, now: datetime) -> Observation | None:
     """Most-used active bucket for each window in the Gemini models shared quota group.
 
@@ -232,7 +278,10 @@ class AgyQuotaClient:
         command = payload.get("command") if isinstance(payload, dict) else None
         data = command.get("data") if isinstance(command, dict) else None
         if isinstance(data, dict):
-            return parse_quota_summary(data, now) or "no quota window reported"
+            obs = parse_quota_summary(data, now)
+            if obs is None:
+                return "no quota window reported"
+            return replace(obs, readings=tuple(parse_quota_buckets(data, instance_id, now)))
         if any(marker in f"{out}\n{err}".lower() for marker in AUTH_MARKERS):
             return "not signed in"
         return f"agy failed (exit {code})" if code else "unexpected agy output"
@@ -253,11 +302,13 @@ class AgyQuotaPoller:
     ``live`` (instance id -> client with the same ``fetch``), e.g. Claude and Codex."""
 
     def __init__(self, t3_dir: Path, client: AgyQuotaClient | None = None, interval: float = 60.0,
-                 live: dict | None = None):
+                 live: dict | None = None,
+                 on_result: Callable[[str, Observation], None] | None = None):
         self.t3_dir = Path(t3_dir)
         self.client = client if client is not None else AgyQuotaClient(self.t3_dir)
         self.live = dict(live or {})
         self.interval = interval
+        self.on_result = on_result
         self._lock = threading.Lock()
         self._results: dict[str, AgyResult] = {}
         self._version = 0
@@ -295,6 +346,12 @@ class AgyQuotaPoller:
                     self._results[instance] = AgyResult(result, None)
                 else:
                     self._results[instance] = AgyResult(previous.observation if previous else None, result)
+            if isinstance(result, Observation) and self.on_result is not None:
+                try:
+                    self.on_result(instance, result)
+                except Exception:
+                    # Storage errors should not stop the quota display from refreshing.
+                    pass
         with self._lock:
             self._version += 1
 
@@ -320,9 +377,10 @@ class AgyQuotaPoller:
             return self._results.get(instance_id)
 
 
-def default_poller(t3_dir: Path, interval: float = 60.0) -> AgyQuotaPoller:
+def default_poller(t3_dir: Path, interval: float = 60.0,
+                   on_result: Callable[[str, Observation], None] | None = None) -> AgyQuotaPoller:
     """Antigravity accounts plus live Claude Code and Codex readings for T3's default instances."""
     from t3_telemetry.live_limits import ClaudeUsageClient, CodexRateLimitsClient
 
-    return AgyQuotaPoller(t3_dir, interval=interval,
+    return AgyQuotaPoller(t3_dir, interval=interval, on_result=on_result,
                           live={"claudeAgent": ClaudeUsageClient(), "codex": CodexRateLimitsClient()})
