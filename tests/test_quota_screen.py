@@ -484,6 +484,8 @@ def test_quota_effort_helpers():
     # Top multiplier vs baseline is max(1.45, 2.10) = 2.10
     assert _model_effort_cell(effort, "claudeAgent", "claude-opus-5-5").plain == "2.10×"
     assert _model_effort_cell(effort, "Claude", "claude-opus-5-5").plain == "2.10×"
+    # Cross-pool fallback resolves 3p models using candidate with ratio data
+    assert _model_effort_cell(effort, "antigravity_gemini_main", "claude-opus-5-5").plain == "2.10×"
     # Fallback when no report or unknown model
     assert _model_effort_cell(None, "claudeAgent", "claude-opus-5-5").plain == "—"
     assert _model_effort_cell(effort, "codex", "gpt-6.2").plain == "—"

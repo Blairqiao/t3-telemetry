@@ -330,19 +330,6 @@ class NavigationState:
         self.reasoning_detail_scroll = 0
         self.reasoning_view = True
 
-    def open_quota_reasoning(self, provider: str | None = None, model: str | None = None) -> None:
-        from t3_telemetry.reasoning_report import ReasoningScope
-
-        now = datetime.now().astimezone()
-        start = now - timedelta(days=14)
-        p = provider or (self.home_provider if self.home_provider != "all" else "codex")
-        m = model or "gpt-6.2-sol"
-        self.reasoning_scope = ReasoningScope(start, now, p, m)
-        self.reasoning_window_label = "14d quota"
-        self.reasoning_parent_measure = self.measure
-        self.reasoning_detail_scroll = 0
-        self.reasoning_view = True
-
     def _clamp_offset(self, key: str, offset: int) -> int:
         clamped = min(0, offset)
         min_bound = self.period_min_offsets.get(key)
@@ -687,8 +674,6 @@ class TelemetryBrowser:
             nav.cycle_reasoning_baseline()
         elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("r", "R"):
             nav.quota_refresh_requested = True
-        elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("e", "E"):
-            nav.open_quota_reasoning()
         elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("u", "U"):
             nav.cycle_reasoning_unit()
         elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("b", "B"):

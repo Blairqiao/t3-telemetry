@@ -206,25 +206,22 @@ def test_period_effort_navigation_keys():
     browser = TelemetryBrowser(TerminalAdapter(), nav)
     browser.handle_key("6")
     assert not nav.reasoning_view
+    # In Quota view, E does NOT open a new reasoning page
     browser.handle_key("E")
-    assert nav.reasoning_view
-    assert nav.reasoning_scope.provider == "codex"
-    assert nav.reasoning_window_label == "14d quota"
-    nav.reasoning_max_detail_scroll = 5
-    browser.handle_key("S")
-    assert nav.reasoning_detail_scroll == 1
+    assert not nav.reasoning_view
+    assert nav.quota_view is True
+
+    # Quota view directly handles U, B, M, $, R without navigating away
     browser.handle_key("U")
     assert nav.reasoning_unit == "step"
     browser.handle_key("B")
     assert nav.reasoning_baseline == "low"
     browser.handle_key("M")
-    assert nav.reasoning_expanded
+    assert nav.quota_expanded is True
     browser.handle_key("$")
     assert nav.measure == "usd"
     browser.handle_key("R")
-    assert nav.reasoning_refresh_requested
-    browser.handle_key("ESC")
-    assert not nav.reasoning_view and nav.quota_view is True and nav.measure == "tokens"
+    assert nav.quota_refresh_requested is True
 
     # In period view, F and ENTER on models does NOT open reasoning
     window = period_window("week", now, -1)
@@ -351,7 +348,10 @@ def test_live_loop_opens_historical_model_effort_and_returns(tmp_path):
         comparison = replace(report.per_turn[0], baseline_level=baseline, has_baseline=(baseline == "medium"))
         return replace(report, baseline_level=baseline, per_turn=(comparison,), per_step=(comparison,))
 
+    from test_quota_screen import _sample_report as _sample_quota_report
+
     reasoning_cache = ReasoningCache(reader=reader)
+    quota_cache = QuotaCache(reader=lambda d: _sample_quota_report(now), background=False)
     frames = []
 
     class CaptureLive:
@@ -362,26 +362,23 @@ def test_live_loop_opens_historical_model_effort_and_returns(tmp_path):
             return False
 
         def update(self, frame, refresh=True):
-            frames.append(_render(frame, 60, 24))
+            frames.append(_render(frame, 80, 24))
 
-    keys = iter(["5", "E", None, "S", "B", "U",
-                 "M", "$", "R", "ESC", "q"])
+    keys = iter(["5", None, "B", "U", "M", "$", "R", "ESC", "q"])
 
     class Adapter(TerminalAdapter):
         def read_key(self, timeout):
             return next(keys)
 
         def size(self):
-            return 24, 60
+            return 24, 80
 
     args = Namespace(interval=1.0, t3_dir=tmp_path, store=tmp_path / "store.db",
                      no_store=True, offline=True, max_steps=20, thread_query=None)
-    assert run_live_loop(args, console=Console(file=io.StringIO(), width=60, height=24),
+    assert run_live_loop(args, console=Console(file=io.StringIO(), width=80, height=24),
                          _adapter=Adapter(), _clock=lambda: 0.0, _live_cls=lambda **kwargs: CaptureLive(),
-                         _usage_cache=usage_cache, _quota_cache=QuotaCache(),
+                         _usage_cache=usage_cache, _quota_cache=quota_cache,
                          _reasoning_cache=reasoning_cache) == 0
     # Quota page asks for reasoning report to populate effort column and inline levels
     assert any(call[0].model is None for call in calls)
-    assert any("Models › Effort" in frame and "gpt-6.2-sol" in frame for frame in frames)
-    assert any("No low baseline samples" in frame for frame in frames)
-    assert "Quota" in frames[-1]
+    assert any("Quota" in frame and "Effort" in frame for frame in frames)

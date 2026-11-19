@@ -397,13 +397,13 @@ def run_live_loop(
     def quota_effort_scope(nav):
         if not nav.quota_view or nav.stack or nav.reasoning_view:
             return None
-        now = datetime.now().astimezone()
+        now = datetime.now().astimezone().replace(second=0, microsecond=0)
         start = now - timedelta(days=14)
-        return ReasoningScope(start, now, nav.home_provider, None)
+        return ReasoningScope(start, now, "all", None)
 
-    def refresh_quota_effort(nav):
+    def refresh_quota_effort(nav, force: bool = False):
         scope = quota_effort_scope(nav)
-        return effort_cache.get(scope=scope, baseline=nav.reasoning_baseline) if scope else None
+        return effort_cache.get(scope=scope, baseline=nav.reasoning_baseline, force=force) if scope else None
 
     def compute_signature(roots, node, nav, size):
         roots_sig = tuple(
@@ -455,6 +455,7 @@ def run_live_loop(
             reasoning.generated_at if reasoning else None,
             reasoning_cache.refreshing,
             quota_effort.generated_at if quota_effort else None,
+            effort_cache.refreshing,
             nav_sig,
             node_sig,
             size,
@@ -639,7 +640,9 @@ def run_live_loop(
                         force_q = nav.quota_refresh_requested
                         nav.quota_refresh_requested = False
                         quota = quota_cache.get(t3_dir, force=force_q)
-                    quota_effort = refresh_quota_effort(nav)
+                        quota_effort = refresh_quota_effort(nav, force=force_q)
+                    else:
+                        quota_effort = refresh_quota_effort(nav)
                     active_id = browser.navigation.detail_id or browser.navigation.selected_id
                     built = (build_node(active_id, cached_snapshot)
                              if active_id and active_id not in tree_node_cache and cached_snapshot else None)
@@ -779,7 +782,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         keys = "W/S scroll  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
         models = "M confident" if nav.quota_expanded else "M all"
-        keys = f"W/S scroll  Esc home  A/D win:{nav.quota_win}  1-4 provider  {money}  {models}  R refresh  q quit"
+        keys = f"W/S scroll  Esc home  A/D win:{nav.quota_win}  1-4 provider  U {nav.reasoning_unit}  B base:{nav.reasoning_baseline}  {money}  {models}  R refresh  q quit"
     elif nav.reasoning_view:
         details = "M compact" if nav.reasoning_expanded else "M stats"
         keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
