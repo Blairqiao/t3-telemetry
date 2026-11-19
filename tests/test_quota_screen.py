@@ -226,6 +226,9 @@ def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blo
     assert all(line.cell_len == width - 4 for line in body)
     text = "\n".join(line.plain for line in body)
 
+    # Providers each have their own panels.
+    assert "● Antigravity" in text and "● Claude" in text and "● Codex" in text
+
     # Both 5h and weekly sections appear with capacity, cost, tokens left, and relative usage.
     assert "5-hour quota" in text and "Weekly quota" in text
     assert "Gemini - Main" in text and "Claude" in text
@@ -236,6 +239,10 @@ def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blo
     assert "Codex" in text and "weak fit" in text
     # Burn/h, reset countdown, and blocks forecast are intentionally omitted.
     assert "resets" not in text and "blocks" not in text and "%/h" not in text
+    # Used column and used percentages/progress bars are omitted so quota doesn't look bad.
+    assert "12.1%" not in text and "78%" not in text and "36%" not in text
+    if width >= 70:
+        assert "Used" not in text
     # Low-confidence model and collecting pool are hidden by default.
     assert "haiku" not in text and "collecting" not in text
     assert "M to show" in text
@@ -245,11 +252,15 @@ def test_quota_page_expanded_and_filters():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
 
-    # Expanded shows low-confidence models and collecting pools.
+    # Expanded shows low-confidence models and collecting pools; Codex has both 5h and weekly sections in its panel.
     nav_exp = NavigationState(quota_view=True, quota_expanded=True)
     exp_text = "\n".join(line.plain for line in _quota_body(report, nav_exp, 40, 116, now))
     assert "claude-haiku-5-5" in exp_text and "(low)" in exp_text
     assert "collecting (2/5)" in exp_text
+    assert "● Codex" in exp_text
+    # Within Codex's panel, both 5h collecting and weekly weak fit are separated
+    codex_panel_section = exp_text.split("● Codex", 1)[1]
+    assert "5-hour quota" in codex_panel_section and "Weekly quota" in codex_panel_section
 
     # Window filter: 5h only vs weekly only.
     nav_5h = NavigationState(quota_view=True, quota_win="5h")

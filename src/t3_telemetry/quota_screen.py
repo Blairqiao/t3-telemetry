@@ -20,12 +20,11 @@ from t3_telemetry.tui import NavigationState
 from t3_telemetry.ui import (
     PROVIDER_STYLES,
     _PERIOD_COST_STYLE,
-    _limit_color,
     boxed,
     format_tokens,
-    limit_bar,
     magnitude_text,
     renderable_lines,
+    section_rule,
     short_model,
 )
 
@@ -163,16 +162,6 @@ def _tokens_text(tok_str: str, *, dimmed: bool = False) -> Text:
     return magnitude_text(tok_str)
 
 
-def _used_cell(hr: Headroom | None, now: datetime, bar_w: int) -> Text:
-    if hr is None or hr.resets_at <= now:
-        return Text("—", style="dim")
-    cell = Text(no_wrap=True)
-    cell.append(f"{hr.used * 100:.3g}%".rjust(5), style=_limit_color(hr.used))
-    cell.append(" ")
-    cell.append_text(limit_bar(hr.used, bar_w))
-    return cell
-
-
 def _left_tokens_str(entry: QuotaPoolEntry, model: ModelFit, now: datetime) -> str:
     hr, fit = entry.headroom, entry.fit
     if hr is None or fit is None or fit.r2 <= 0 or hr.resets_at <= now:
@@ -244,10 +233,6 @@ def _window_section_lines(
             header = Text(no_wrap=True)
             header.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
             header.append(label, style="bold")
-            used = _used_cell(entry.headroom, now, 4)
-            if used.plain != "—":
-                header.append("  ")
-                header.append_text(used)
             if status_note:
                 header.append(f"  ({status_note})", style="dim")
             lines.append(_fit(header, width))
@@ -271,7 +256,6 @@ def _window_section_lines(
                 lines.append(_fit(stats, width))
         return lines, hidden_models, hidden_pools
 
-    bar_w = 6 if width >= 76 else 4
     table = Table(
         box=None,
         expand=True,
@@ -281,7 +265,6 @@ def _window_section_lines(
         header_style="dim",
     )
     table.add_column("Pool / Model", ratio=2, no_wrap=True, overflow="ellipsis")
-    table.add_column("Used", no_wrap=True)
     table.add_column("Quota (100%)" if width >= 76 else "100% tok", justify="right", no_wrap=True)
     table.add_column("Est. cost" if width >= 76 else "Cost", justify="right", no_wrap=True)
     table.add_column("Tokens left" if width >= 76 else "Left", justify="right", no_wrap=True)
@@ -297,7 +280,7 @@ def _window_section_lines(
         pool_cell.append(label, style="bold")
         if status_note:
             pool_cell.append(f"  ({status_note})", style="dim")
-        table.add_row(pool_cell, _used_cell(entry.headroom, now, bar_w), "", "", "", "")
+        table.add_row(pool_cell, "", "", "", "")
 
         fit = entry.fit
         for model in models:
@@ -311,7 +294,6 @@ def _window_section_lines(
             left_tok = _left_tokens_str(entry, model, now)
             table.add_row(
                 m_name,
-                "",
                 _tokens_text(tok100, dimmed=low),
                 _cost_text(cost100, dimmed=low),
                 _tokens_text(left_tok, dimmed=low),
@@ -354,20 +336,40 @@ def _quota_body(
     total_hidden_models = 0
     total_hidden_pools = 0
 
-    for win in windows:
-        win_entries = [e for e in entries if e.win == win]
-        section_lines, h_models, h_pools = _window_section_lines(
-            win_entries,
-            content_width,
-            now,
-            expanded=nav.quota_expanded,
-            account_labels=account_labels,
-        )
-        total_hidden_models += h_models
-        total_hidden_pools += h_pools
-        if section_lines:
+    # Group entries by provider family
+    provider_ranks = {"Antigravity": 0, "Claude": 1, "Codex": 2}
+    families_present = {_provider_family(e.instance_id) for e in entries}
+    ordered_families = sorted(families_present, key=lambda f: (provider_ranks.get(f, 99), f))
+
+    for family in ordered_families:
+        fam_entries = [e for e in entries if _provider_family(e.instance_id) == family]
+        provider_lines: list[Text] = []
+        for win in windows:
+            win_entries = [e for e in fam_entries if e.win == win]
+            if not win_entries:
+                continue
+            section_lines, h_models, h_pools = _window_section_lines(
+                win_entries,
+                content_width,
+                now,
+                expanded=nav.quota_expanded,
+                account_labels=account_labels,
+            )
+            total_hidden_models += h_models
+            total_hidden_pools += h_pools
+            if section_lines:
+                if provider_lines:
+                    provider_lines.append(Text())
+                provider_lines.append(section_rule(_WIN_TITLES[win], content_width))
+                provider_lines.extend(section_lines)
+
+        if provider_lines:
             note = "all models" if nav.quota_expanded else "confident fits"
-            body.extend(boxed(section_lines, inner_width, title=_WIN_TITLES[win], note=note))
+            title = Text.assemble(
+                ("● ", PROVIDER_STYLES.get(family, "dim")),
+                (family, f"bold {PROVIDER_STYLES.get(family, 'cyan')}"),
+            )
+            body.extend(boxed(provider_lines, inner_width, title=title, note=note))
 
     if not body:
         if total_hidden_models or total_hidden_pools:
