@@ -165,9 +165,6 @@ class NavigationState:
     graph_split: str = "provider"
     models_expanded: bool = False  # provider/model tables show per-model rows
     inspector: bool = True
-    history_open: bool = False
-    history_scroll: int = 0
-    history_max_scroll: int = 0
     quota_view: bool = False
     quota_win: str = "all"  # "all", "5h", or "weekly"
     quota_scroll: int = 0
@@ -228,10 +225,6 @@ class NavigationState:
             self.selected_id = ids[min(old_index, len(ids) - 1)]
         else:
             self.selected_id = None
-
-        if self.selected_id != prior:
-            self.history_open = False
-            self.history_scroll = 0
 
         if self.stack and not self.stack[0].node_id.startswith("session:") and self.stack[0].node_id not in available_ids:
             disappeared = self.stack[0].title or self.stack[0].node_id[:8]
@@ -456,8 +449,6 @@ class NavigationState:
             elif self.top_ids:
                 i = self.top_ids.index(self.selected_top_id) if self.selected_top_id in self.top_ids else 0
                 self.selected_top_id = self.top_ids[max(0, min(len(self.top_ids) - 1, i + delta))]
-        elif self.history_open:
-            self.history_scroll = max(0, min(self.history_max_scroll, self.history_scroll + delta))
         elif self.home_focus == "usage":
             i = PERIODS.index(self.selected_period)
             self.selected_period = PERIODS[max(0, min(len(PERIODS) - 1, i + delta))]
@@ -563,7 +554,7 @@ class NavigationState:
 
     def enter(self) -> None:
         if not self.stack:
-            if self.reasoning_view or self.history_open:
+            if self.reasoning_view:
                 return
             if self.quota_view:
                 self.toggle_quota_effort()
@@ -612,8 +603,6 @@ class NavigationState:
                 self.stack.pop()
                 if self.stack and not self.stack[-1].detail_activity_id:
                     self.stack[-1].focus = "subagents"
-        elif self.history_open:
-            self.history_open = False
         elif self.reasoning_view:
             self.reasoning_view = False
             self.reasoning_scope = None
@@ -639,6 +628,17 @@ class NavigationState:
 
     def toggle_models(self) -> None:
         self.models_expanded = not self.models_expanded
+
+    def toggle_period_models(self) -> None:
+        """Expand the period's model rows and focus them for W/S, or collapse back to threads."""
+        if self.period_focus == "models":
+            self.period_focus = "threads"
+            self.models_expanded = False
+        elif self.period_model_keys:
+            self.period_focus = "models"
+            self.models_expanded = True
+        else:
+            self.models_expanded = not self.models_expanded
 
     def toggle_inspector(self) -> None:
         self.inspector = not self.inspector
@@ -703,12 +703,7 @@ class TelemetryBrowser:
         if self.navigation.notice:
             self.navigation.notice = None
         nav = self.navigation
-        if nav.history_open and key not in ("ESC", chr(27), "UP", "k", "w", "W", "DOWN", "j", "s", "S", "q", chr(3)):
-            return True
-        if key in ("v", "V") and not (nav.stack or nav.period or nav.quota_view or nav.reasoning_view) and nav.home_focus == "threads" and nav.selected_id:
-            nav.history_open = True
-            nav.history_scroll = 0
-        elif key == "5" and not (nav.stack or nav.period or nav.reasoning_view):
+        if key == "5" and not (nav.stack or nav.period or nav.reasoning_view):
             nav.quota_view = not nav.quota_view
             nav.quota_scroll = 0
         elif key in HOME_PROVIDER_KEYS and not (nav.stack or nav.reasoning_view):
@@ -721,9 +716,6 @@ class TelemetryBrowser:
                 nav.top_scroll = 0
             if nav.quota_view:
                 nav.quota_scroll = 0
-        elif key in ("f", "F") and nav.period and not (nav.stack or nav.reasoning_view):
-            if nav.period_model_keys:
-                nav.period_focus = "models" if nav.period_focus == "threads" else "threads"
         elif nav.stack and not nav.stack[-1].detail_activity_id and key in ("1", "2", "3"):
             screen = nav.stack[-1]
             if key == "1":
@@ -790,12 +782,14 @@ class TelemetryBrowser:
             self.navigation.toggle_measure()
         elif key in ("g", "G"):
             self.navigation.toggle_graph_split()
-        elif key in ("m", "M"):
+        elif key in ("m", "M", "f", "F"):
             if nav.reasoning_view and not nav.stack:
                 nav.toggle_reasoning_expanded()
             elif nav.quota_view and not nav.stack:
                 nav.toggle_quota_expanded()
-            elif nav.stack or (nav.period and nav.period_focus == "threads"):
+            elif nav.period and not nav.stack:
+                nav.toggle_period_models()
+            elif nav.stack:
                 self.navigation.toggle_models()
         elif key in ("ESC", chr(27)):
             self.navigation.escape()
