@@ -25,13 +25,6 @@ from t3_telemetry.tui import (
     window_start,
 )
 from t3_telemetry.ui import (
-    CHART_AQUA,
-    CHART_BLUE,
-    CHART_MAGENTA,
-    CHART_ORANGE,
-    CHART_VIOLET,
-    CHART_YELLOW,
-    PROVIDER_STYLES,
     SELECTED_ROW_STYLE,
     activity_range_label,
     activity_preview_lines,
@@ -41,6 +34,8 @@ from t3_telemetry.ui import (
     hstack,
     renderable_lines,
     model_pill,
+    model_provider_line,
+    reasoning_line,
     format_tokens,
     build_action_detail_lines,
     build_activity_table,
@@ -56,17 +51,6 @@ from t3_telemetry.ui import (
     tab_title,
 )
 from t3_telemetry.usage import PERIOD_LABELS, stats_for_node
-
-
-_REASONING_STYLES = {
-    "minimal": CHART_BLUE,
-    "low": CHART_AQUA,
-    "medium": CHART_YELLOW,
-    "high": CHART_ORANGE,
-    "xhigh": CHART_MAGENTA,
-    "max": "bright_red",
-    "tiered": CHART_VIOLET,
-}
 
 
 def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens") -> Text:
@@ -262,13 +246,8 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
 
 def _about_lines(node: ThreadTelemetryNode, width: int) -> list[Text]:
     family = family_label(node.provider or provider_key(node.driver, node.provider_instance_id))
-    model = model_pill(node.model, family)
-    model.append(" · ", style="dim")
-    model.append(family if family != "Other" else node.driver or family, style=PROVIDER_STYLES[family])
-    reasoning = display_reasoning_level(node.model, node.thinking_level)
-    level = Text()
-    level.append("reasoning: ", style="dim")
-    level.append(reasoning, style=_REASONING_STYLES.get(reasoning, "dim"))
+    model = model_provider_line(node.model, family, node.driver if family == "Other" else None)
+    level = reasoning_line(node.model, node.thinking_level)
     status = Text()
     status.append(node.status.upper(), style=get_status_style(node.status))
     status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")

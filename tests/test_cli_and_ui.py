@@ -2787,7 +2787,10 @@ def test_home_chats_inspector():
     now = datetime(2026, 11, 4, tzinfo=timezone.utc)
     roots = [SimpleNamespace(thread_id=str(i), title=f"Chat {i}", model="claude-opus-5-5", default_provider="claudeAgent") for i in range(2)]
     usage = UsageReport(now, {key: None for key in ("today", "week", "month")})
-    usage.all_time = {str(i): ThreadUsage(str(i), f"Chat {i}", "idle", [], TokenBreakdown()) for i in range(2)}
+    usage.all_time = {
+        str(i): ThreadUsage(str(i), f"Chat {i}", "idle", [], TokenBreakdown(cache_read_tokens=2000))
+        for i in range(2)
+    }
     nav = NavigationState(home_focus="threads")
     def render(width):
         return "\n".join(line.plain for line in _home_body(roots, usage, nav, None, 40, width, now))
@@ -2796,12 +2799,13 @@ def test_home_chats_inspector():
     assert "Inspector" in wide and "Cache hit" in wide
     assert "T3" in wide and "of" in wide
     stacked = render(106).splitlines()
-    listing = next(line for line in stacked if "Chats" in line)
+    list_index = next(i for i, line in enumerate(stacked) if "Chats" in line)
+    listing = stacked[list_index]
     assert "Inspector" not in listing
-    assert any(line.startswith("╭") and "Inspector" in line for line in stacked)
+    assert any(line.startswith("╭") and "Inspector" in line for line in stacked[:list_index])
     nav.move(1)
     assert "Chat 1" in render(160).split("Inspector", 1)[1]
-    assert "Chat 1" in render(106).split("Inspector", 1)[1]
+    assert "Chat 1" in render(106).split("Inspector", 1)[1].split("Chats", 1)[0]
     nav.inspector = False
     assert "Inspector" not in render(160)
     assert "Inspector" not in render(106)

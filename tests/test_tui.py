@@ -2509,7 +2509,7 @@ def test_chat_list_shows_lifetime_totals_in_active_measure():
         buf = io.StringIO()
         frame = _browser_frame([record], None, nav, 30, 100, usage=usage, now=usage.generated_at)
         Console(file=buf, width=100, height=30, color_system=None).print(frame)
-        return [line for line in buf.getvalue().splitlines() if "Root chat" in line]
+        return [line for line in buf.getvalue().splitlines() if "▶ Root chat" in line]
 
     assert render("tokens")[0].rstrip(" │").endswith("1.50M")
     assert render("usd")[0].rstrip(" │").endswith("$6.00")
