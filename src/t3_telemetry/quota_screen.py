@@ -214,6 +214,11 @@ def _find_effort_entry(
     return fam_candidates[0] if fam_candidates else candidates[0]
 
 
+def _effort_ratio_text(ratio: float) -> Text:
+    color = "green" if ratio < 0.95 else "bright_red" if ratio >= 1.5 else "yellow" if ratio > 1.05 else "bright_white"
+    return Text(f"{ratio:.2f}×", style=f"bold {color}")
+
+
 def _model_effort_cell(
     effort: ReasoningReport | None,
     provider: str,
@@ -231,9 +236,7 @@ def _model_effort_cell(
         and (ratio := level.cost_ratio if measure == "usd" else level.total_ratio) is not None
     ]
     if ratios:
-        top = max(ratios)
-        style = "green" if top < 0.95 else "red" if top >= 1.5 else "yellow" if top > 1.05 else "dim"
-        return Text(f"{top:.2f}×", style=style)
+        return _effort_ratio_text(max(ratios))
     if len(entry.levels) == 1:
         return Text(entry.levels[0].level, style="bold bright_white")
     if entry.levels:
@@ -267,8 +270,8 @@ def _model_effort_levels_text(
         if is_base:
             parts.append(" (base)", style="dim cyan")
         elif ratio is not None:
-            style = "dim green" if ratio < 0.95 else "dim red" if ratio >= 1.5 else "dim yellow" if ratio > 1.05 else "dim"
-            parts.append(f" {ratio:.2f}×", style=style)
+            parts.append(" ")
+            parts.append_text(_effort_ratio_text(ratio))
     return parts
 
 
