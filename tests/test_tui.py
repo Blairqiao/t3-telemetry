@@ -1997,7 +1997,7 @@ def test_usage_navigation_clamps_and_tabs():
     nav.move(-10)
     assert nav.selected_period == "today"
     nav.move(10)
-    assert nav.selected_period == "month"
+    assert nav.selected_period == "lifetime"
     nav.tab()
     assert nav.home_focus == "threads"
     nav.tab()
@@ -3039,18 +3039,22 @@ def test_home_usage_period_navigation_and_clamping():
         browser.handle_key(key)
         assert nav.selected_period == "today"
 
-    # Moving right: today -> week -> month
+    # Moving right: today -> week -> month -> lifetime
     browser.handle_key("RIGHT")
     assert nav.selected_period == "week"
     browser.handle_key("d")
     assert nav.selected_period == "month"
+    browser.handle_key("d")
+    assert nav.selected_period == "lifetime"
 
-    # Clamping at right end: month
+    # Clamping at right end: lifetime
     for key in ("RIGHT", "d", "D"):
         browser.handle_key(key)
-        assert nav.selected_period == "month"
+        assert nav.selected_period == "lifetime"
 
-    # Moving left: month -> week -> today
+    # Moving left: lifetime -> month -> week -> today
+    browser.handle_key("LEFT")
+    assert nav.selected_period == "month"
     browser.handle_key("LEFT")
     assert nav.selected_period == "week"
     browser.handle_key("a")
@@ -3171,13 +3175,17 @@ def test_period_granularity_cycling_and_anchors():
     assert nav.period == "week"
     assert nav.period_offset == 0
 
-    # Tab from month at offset -1 gives today at the offset of that month's first day
+    # Tab from month at offset -1 gives lifetime at offset 0
     nav.period = "month"
     nav.period_offset = -1
     browser.handle_key("TAB")
+    assert nav.period == "lifetime"
+    assert nav.period_offset == 0
+
+    # Tab from lifetime gives today at offset 0
+    browser.handle_key("TAB")
     assert nav.period == "today"
-    # Month at offset -1 is March 2026. First day is Mar 1 2026. Mar 1 - Apr 15 = -45 days.
-    assert nav.period_offset == -45
+    assert nav.period_offset == 0
 
 
 def test_period_provider_keys_and_escape():

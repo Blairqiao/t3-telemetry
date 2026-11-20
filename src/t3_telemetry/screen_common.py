@@ -27,6 +27,8 @@ def provider_tabs_title(nav: NavigationState) -> Text:
 
 
 def scope_phrase(key: str, offset: int = 0) -> str:
+    if key == "lifetime":
+        return "lifetime"
     if offset == 0:
         return {"today": "today's", "week": "this week's", "month": "this month's"}.get(key, f"this {key}'s")
     if offset == -1:

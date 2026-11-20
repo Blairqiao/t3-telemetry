@@ -122,7 +122,7 @@ def test_output_only_unpriced_summary_and_row(period_data):
     nav = NavigationState(period="week", measure="usd")
     lines = _period_body(report, nav, 20, 120, now)
     plain = "\n".join(line.plain for line in lines)
-    assert "Total unpriced" in plain
+    assert "Total cost unpriced" in plain
     assert "750 tokens" in plain and "750 tokens unpriced" in plain
     assert "Hit % —" in plain
     row = next(line.plain for line in lines if "experimental-output-model" in line.plain)
@@ -239,6 +239,53 @@ def test_scope_phrase():
     assert scope_phrase("today", -2) == "that day's"
     assert scope_phrase("week", -5) == "that week's"
     assert scope_phrase("month", 1) == "that month's"
+    assert scope_phrase("lifetime", 0) == "lifetime"
+
+
+def test_period_summary_prefixes_total_tokens_and_cost(period_data):
+    from t3_telemetry.ui import period_summary_lines
+
+    report, now = period_data
+    stats = report.periods["week"].stats
+
+    # In tokens mode, the first item must be prefixed with 'Total tokens '
+    tokens_lines = period_summary_lines(stats, "tokens", 120)
+    assert tokens_lines[0].plain.startswith("Total tokens ")
+
+    # In USD mode, the first item must be prefixed with 'Total cost '
+    usd_lines = period_summary_lines(stats, "usd", 120)
+    assert usd_lines[0].plain.startswith("Total cost ")
+
+    # Also holds at 80 cols and narrower
+    assert period_summary_lines(stats, "tokens", 80)[0].plain.startswith("Total tokens ")
+    assert period_summary_lines(stats, "usd", 80)[0].plain.startswith("Total cost ")
+
+
+def test_lifetime_breakdown_view(period_data):
+    report, now = period_data
+    nav = NavigationState(period="lifetime")
+
+    # Ensure lifetime period exists in report
+    p = report.period("lifetime")
+    assert p is not None
+    assert p.window.key == "lifetime"
+    assert p.window.label == "Lifetime"
+
+    # Frame rendering
+    header, panel = period_frame(report, nav, 44, 120, now=now)
+    assert "Lifetime" in header.plain
+    assert "all time" in header.plain
+    assert "Total" in header.plain
+
+    # Body sections
+    lines = _period_body(report, nav, 40, 116, now)
+    plain = "\n".join(line.plain for line in lines)
+    assert "Breakdown" in plain
+    assert "Total tokens" in plain
+    assert "Usage over time" in plain
+    assert "Providers & models" in plain
+    assert "Top threads" in plain
+
 
 
 
