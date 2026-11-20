@@ -207,3 +207,37 @@ def test_tiny_exposure_or_zero_lower_bound_stays_low_confidence():
     assert by_model[FLASH].solo_rows == 3
     assert by_model[FLASH].confidence == "low"
 
+
+def test_imprecise_weekly_buckets_quantized_deltas_and_prunes_outlier_models():
+    intervals = []
+    for i in range(6):
+        start = NOW + timedelta(minutes=10 * i)
+        end = start + timedelta(minutes=8)
+        cost = 1.0 + 0.1 * (i % 2)
+        intervals.append(Interval("codex", "all", "weekly", start, end, 0.02,
+                                  {("gpt-6.1-sol", "input"): 400_000, ("gpt-6.1-sol", "output"): 20_000},
+                                  {"gpt-6.1-sol": cost}, frozenset(), False))
+    for i in range(6, 10):
+        start = NOW + timedelta(minutes=30 * i)
+        end = start + timedelta(minutes=12)
+        intervals.append(Interval("codex", "all", "weekly", start, end, 0.02,
+                                  {("gpt-6.2-sol", "input"): 500_000, ("gpt-6.2-sol", "output"): 25_000},
+                                  {"gpt-6.2-sol": 1.35}, frozenset(), False))
+    # Outlier co-occurring model with <3 solo rows and an anomalous spike
+    intervals.append(Interval("codex", "all", "weekly", NOW + timedelta(hours=6),
+                              NOW + timedelta(hours=6, minutes=10), 0.02,
+                              {("gpt-6.1-terra", "input"): 300_000, ("gpt-6.1-sol", "input"): 100_000},
+                              {"gpt-6.1-terra": 1.5, "gpt-6.1-sol": 0.4}, frozenset(), False))
+    intervals.append(Interval("codex", "all", "weekly", NOW + timedelta(hours=7),
+                              NOW + timedelta(hours=7, minutes=10), 0.02,
+                              {("gpt-6.2-astra", "input"): 20_000, ("gpt-6.1-sol", "input"): 200_000},
+                              {"gpt-6.2-astra": 0.2, "gpt-6.1-sol": 0.8}, frozenset(), False))
+
+    fit = fit_pool(intervals, instance_id="codex", pool="all", win="weekly", lag_seconds=0, now=NOW)
+    assert fit is not None
+    assert fit.r2 > 0.9
+    fitted_names = [m.model for m in fit.models]
+    assert "gpt-6.1-sol" in fitted_names and "gpt-6.2-sol" in fitted_names
+    assert "gpt-6.1-terra" not in fitted_names and "gpt-6.2-astra" not in fitted_names
+
+
