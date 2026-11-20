@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import pytest
+from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
@@ -529,6 +530,9 @@ def test_inspector_lines():
     assert "1,204" in full_text
     assert "Steps" in full_text
     assert "Last 14 days" in full_text
+    assert sum(set(line.plain.strip("│ ")) == {"█"} for line in lines) == 1
+    total = next(line for line in lines if "Total tokens" in line.plain)
+    assert total.get_style_at_offset(Console(), total.plain.index("4.3k")).reverse
 
     # 3. height=6 clips without error
     lines_clipped = inspector_lines(
@@ -583,6 +587,8 @@ def test_inspector_lines():
     assert len(lines_usd) == 18
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
+    total = next(line for line in lines_usd if "Total cost" in line.plain)
+    assert total.get_style_at_offset(Console(), total.plain.index("$")).reverse
 
 
 def test_tab_title():
@@ -771,4 +777,4 @@ def test_subagent_inspector_uses_descendant_rollup():
     assert any("Total" in line.plain and "3.3k" in line.plain for line in inspector)
     assert any("thinking" in line.plain and "30" in line.plain for line in inspector)
     usd = subagent_inspector_lines(_session_node(), "usd", 36, 14)
-    assert any("$" in line.plain and "$0.00" not in line.plain for line in usd)
+    assert any("Total cost unpriced" in line.plain for line in usd)

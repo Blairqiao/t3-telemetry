@@ -92,6 +92,15 @@ CHART_VIOLET = "#af87ff"
 CHART_NEUTRAL = "#a8a8a8"
 
 PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
+_REASONING_STYLES = {
+    "minimal": CHART_BLUE,
+    "low": CHART_AQUA,
+    "medium": CHART_YELLOW,
+    "high": CHART_ORANGE,
+    "xhigh": CHART_MAGENTA,
+    "max": "bright_red",
+    "tiered": CHART_VIOLET,
+}
 
 # Millions and billions are bold so they stand out when scanning a column.
 TOKEN_MILLIONS_STYLE = "bold"
@@ -139,6 +148,20 @@ def model_pill(model: str | None, family: str | None = None) -> Text:
     """Formatted model badge with provider dot and short model name."""
     style = PROVIDER_STYLES.get(family, CHART_NEUTRAL)
     return Text(f"{MODEL_DOT} {short_model(split_model_reasoning(model)[0])}", style=style)
+
+
+def model_provider_line(model: str | None, family: str | None, provider_label: str | None = None) -> Text:
+    line = model_pill(model, family)
+    label = provider_label or family
+    if label:
+        line.append(" · ", style="dim")
+        line.append(label)
+    return line
+
+
+def reasoning_line(model: str | None, reasoning: str | None) -> Text:
+    level = display_reasoning_level(model, reasoning)
+    return Text.assemble(("reasoning: ", "dim"), (level, _REASONING_STYLES.get(level, "dim")))
 
 
 def magnitude_text(label: str) -> Text:
@@ -594,7 +617,10 @@ _PERIOD_HIT_STYLE = "bold bright_cyan"
 
 
 def _period_cost_text(cost: CostBreakdown) -> Text:
-    amount = "unpriced" if cost.unpriced_tokens and not cost.total else format_usd(cost.total)
+    total = getattr(cost, "total", None)
+    if total is None:
+        total = sum(getattr(cost, kind, 0.0) for kind in KINDS)
+    amount = "unpriced" if getattr(cost, "unpriced_tokens", 0) and not total else format_usd(total)
     return Text(amount, style=_PERIOD_COST_STYLE)
 
 
@@ -632,6 +658,8 @@ def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Te
     cost_is_known = not stats.cost.unpriced_tokens or stats.cost.total > 0
     tokens_text = Text(format_tokens(stats.tokens.total), style=_PERIOD_TOTAL_STYLE)
     cost_text = _period_cost_text(stats.cost)
+    tokens_text.stylize("reverse")
+    cost_text.stylize("reverse")
 
     def build(labels: str, total_style: str, sep: str) -> Text:
         first, second = (tokens_text, cost_text) if measure == "tokens" else (cost_text, tokens_text)
@@ -639,7 +667,7 @@ def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Te
             prefix = "Total "
         else:
             prefix = "Total tokens " if measure == "tokens" else "Total cost "
-        total = Text(prefix, style="dim")
+        total = Text.assemble((prefix, "dim"))
         total.append_text(first)
         if total_style == "full":
             if measure == "tokens":
@@ -757,9 +785,12 @@ def kind_bar_line(values: dict[str, float], width: int) -> Text:
 
 def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: bool) -> list[Text]:
     """Legend for token breakdown by kind in compact or detailed format."""
+    return _kind_legend_lines(kind_values(stats, measure), measure, width, detailed)
+
+
+def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detailed: bool) -> list[Text]:
     if detailed and width < 88:
         detailed = False
-    values = kind_values(stats, measure)
     total = sum(values.values())
 
     if detailed:
@@ -2208,6 +2239,22 @@ def kind_rows(tokens: TokenBreakdown | None, cost: CostBreakdown | None, measure
     return content
 
 
+def _inspector_breakdown_lines(tokens, cost, measure: str, width: int, thinking: int) -> list[Text]:
+    values = _kind_values_of(tokens, cost, measure)
+    if measure == "usd":
+        prefix = "Total cost "
+        amount = _period_cost_text(cost)
+    else:
+        prefix = "Total tokens "
+        amount = Text(format_tokens(getattr(tokens, "total", sum(values.values()))), style=_PERIOD_TOTAL_STYLE)
+    amount.stylize("reverse")
+    total = Text.assemble((prefix, "dim"), amount)
+    lines = [total, kind_bar_line(values, width), *_kind_legend_lines(values, measure, width, detailed=False)]
+    if thinking:
+        lines.append(Text(f"Output includes {format_tokens(thinking)} thinking tokens", style="dim"))
+    return lines
+
+
 def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: str, width: int, now: datetime) -> Text:
     """Render the session identity strip with its date at the right edge."""
     width = max(0, width)
@@ -2290,13 +2337,13 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     iw = max(0, width - 4)
     title = Text(child.title, style="bold", no_wrap=True)
     title.truncate(iw, overflow="ellipsis")
-    model = model_pill(child.model, family_label(provider_key(child.driver)))
-    level = display_reasoning_level(child.model, child.thinking_level)
+    family = family_label(child.provider or provider_key(child.driver, child.provider_instance_id))
+    model = model_provider_line(child.model, family)
     info = Text(child.status or "", style=get_status_style(child.status))
     info.append(f" · steps {child.rollup_metrics.step_count} · {format_duration(child.rollup_metrics.duration_seconds)}", style="dim")
     stats = stats_for_node(child)
-    content = [title, model, info, Text(f"reasoning: {level}", style="dim"), Text("")]
-    content.extend(kind_rows(stats.tokens, stats.cost, measure, iw, stats.thinking_tokens))
+    content = [title, model, info, reasoning_line(child.model, child.thinking_level), Text("")]
+    content.extend(_inspector_breakdown_lines(stats.tokens, stats.cost, measure, iw, stats.thinking_tokens))
     return boxed(content, width, title="Inspector", note="rollup", height=height)
 
 
@@ -2342,12 +2389,10 @@ def inspector_lines(
     content.append(line1)
 
     # 2. Model, provider family, and reasoning level.
-    line2 = model_pill(model, family)
-    if family:
-        line2.append(f" · {family}", style="dim")
+    line2 = model_provider_line(model, family)
     line2.no_wrap = True
     content.append(line2)
-    content.append(Text(f"reasoning: {display_reasoning_level(model, reasoning)}", style="dim"))
+    content.append(reasoning_line(model, reasoning))
 
     # 3. Status word styled with get_status_style(status) + dim " · created {created}"
     #    (from created_at ISO: datetime.fromisoformat(created_at.replace("Z","+00:00")) formatted %b %d;
@@ -2371,60 +2416,46 @@ def inspector_lines(
     line3.no_wrap = True
     content.append(line3)
 
-    if history is not None or show_history:
-        history_lines = model_history_lines(history, model, family, iw)
-        budget = max(0, height - 2 - len(content) - 2)
-        if len(history_lines) > budget and budget:
-            history_lines = [*history_lines[:budget - 1], Text("…", style="dim")]
-        content.extend(history_lines[:budget])
-
     # 4. A blank line
     content.append(Text(""))
 
-    # 5. When usage is None: one italic dim "No usage recorded" line, then stop.
     if usage is None:
         content.append(Text("No usage recorded", style="italic dim"))
-        return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
-
-    tokens_obj = getattr(usage, "tokens", None)
-    cost_obj = getattr(usage, "cost", None)
-    cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
-    if cost_obj and not hasattr(cost_obj, "total"):
-        cost_total = sum(getattr(cost_obj, k, 0.0) for k in ("input", "cache_read", "cache_write", "output"))
-    content.extend(kind_rows(tokens_obj, cost_obj, measure, iw, getattr(usage, "thinking_tokens", 0)))
-
-    unpriced_tokens = getattr(cost_obj, "unpriced_tokens", 0) if cost_obj else 0
-    if cost_total == 0 and unpriced_tokens:
-        cost_str = "unpriced"
     else:
-        cost_str = format_usd(cost_total)
-    cost_row = Text()
-    cost_row.append("Est. cost")
-    pad = max(1, iw - 9 - len(cost_str))
-    cost_row.append(" " * pad)
-    cost_row.append(cost_str)
-    cost_row.no_wrap = True
-    content.append(cost_row)
+        tokens = getattr(usage, "tokens", None) or TokenBreakdown()
+        cost = getattr(usage, "cost", None) or CostBreakdown()
+        content.extend(_inspector_breakdown_lines(tokens, cost, measure, iw, getattr(usage, "thinking_tokens", 0)))
 
-    steps = getattr(usage, "steps", 0) or 0
-    steps_str = f"{steps:,}"
-    steps_row = Text()
-    steps_row.append("Steps")
-    pad = max(1, iw - 5 - len(steps_str))
-    steps_row.append(" " * pad)
-    steps_row.append(steps_str)
-    steps_row.no_wrap = True
-    content.append(steps_row)
+        if measure != "usd":
+            cost_amount = _period_cost_text(cost)
+            content.append(Text.assemble("Est. cost", " " * max(1, iw - 9 - cost_amount.cell_len), cost_amount))
 
-    # 8. A blank line, then "Last 14 days " dim + sparkline(usage.recent_days, iw - 13) when usage.recent_days is non-empty.
-    recent_days = getattr(usage, "recent_days", None)
-    if recent_days:
-        content.append(Text(""))
-        spark_row = Text()
-        spark_row.append("Last 14 days ", style="dim")
-        spark_row.append_text(sparkline(recent_days, max(0, iw - 13)))
-        spark_row.no_wrap = True
-        content.append(spark_row)
+        steps = getattr(usage, "steps", 0) or 0
+        steps_str = f"{steps:,}"
+        steps_row = Text()
+        steps_row.append("Steps")
+        pad = max(1, iw - 5 - len(steps_str))
+        steps_row.append(" " * pad)
+        steps_row.append(steps_str)
+        steps_row.no_wrap = True
+        content.append(steps_row)
+
+        # 8. A blank line, then "Last 14 days " dim + sparkline(usage.recent_days, iw - 13) when usage.recent_days is non-empty.
+        recent_days = getattr(usage, "recent_days", None)
+        if recent_days:
+            content.append(Text(""))
+            spark_row = Text()
+            spark_row.append("Last 14 days ", style="dim")
+            spark_row.append_text(sparkline(recent_days, max(0, iw - 13)))
+            spark_row.no_wrap = True
+            content.append(spark_row)
+
+    if history is not None or show_history:
+        history_lines = model_history_lines(history, model, family, iw)
+        budget = max(0, height - 2 - len(content))
+        if len(history_lines) > budget and budget:
+            history_lines = [*history_lines[:budget - 1], Text("…", style="dim")]
+        content.extend(history_lines[:budget])
 
     return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
 

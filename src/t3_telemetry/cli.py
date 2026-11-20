@@ -855,7 +855,7 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
             history=chat.history, show_history=True,
         )
     if list_h < height:
-        return listing + details
+        return details + listing
     return hstack([listing, details], [list_w, iw], gap=1)
 
 
