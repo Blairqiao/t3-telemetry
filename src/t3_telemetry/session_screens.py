@@ -75,7 +75,7 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
         tail.append("  ·  ", style="dim")
         if m.startswith("reasoning: "):
             tail.append("reasoning: ", style="dim")
-            tail.append(m.removeprefix("reasoning: "), style="bold cyan")
+            tail.append(m.removeprefix("reasoning: "), style="bold bright_white")
         elif m == node.driver:
             tail.append(m, style="dim")
         else:
@@ -267,7 +267,9 @@ def _overview_body(
     if wide:
         about_width = inner_width - usage_width - 1
         model = model_pill(node.model, node.provider)
-        model.append(f" · {node.thinking_level or 'unknown'} · {node.driver}", style="dim")
+        model.append(" · ", style="dim")
+        model.append(node.thinking_level or "unknown", style="bold bright_white" if node.thinking_level else "dim")
+        model.append(f" · {node.driver}", style="dim")
         status = Text(node.status.upper(), style=get_status_style(node.status))
         status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")
         limit = node.context_limit or node.context_max_tokens

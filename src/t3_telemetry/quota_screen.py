@@ -234,8 +234,10 @@ def _model_effort_cell(
         top = max(ratios)
         style = "green" if top < 0.95 else "red" if top >= 1.5 else "yellow" if top > 1.05 else "dim"
         return Text(f"{top:.2f}×", style=style)
-    elif entry.levels:
-        return Text(entry.levels[0].level if len(entry.levels) == 1 else "no base", style="dim")
+    if len(entry.levels) == 1:
+        return Text(entry.levels[0].level, style="bold bright_white")
+    if entry.levels:
+        return Text("no base", style="dim")
     return Text("—", style="dim")
 
 
@@ -252,7 +254,8 @@ def _model_effort_levels_text(
         return None
     scale_label = "cost" if measure == "usd" else "tokens"
     scale_style = "dim green" if measure == "usd" else "dim cyan"
-    parts = Text("    effort (", style="dim")
+    parts = Text()
+    parts.append("    effort (", style="dim")
     parts.append(scale_label, style=scale_style)
     parts.append("): ", style="dim")
     for i, level in enumerate(entry.levels):
@@ -260,13 +263,12 @@ def _model_effort_levels_text(
             parts.append(" · ", style="dim")
         is_base = level.level == entry.baseline_level
         ratio = level.cost_ratio if measure == "usd" else level.total_ratio
+        parts.append(level.level, style="bold cyan" if is_base else "bold bright_white")
         if is_base:
-            parts.append(f"{level.level} (base)", style="dim cyan")
+            parts.append(" (base)", style="dim cyan")
         elif ratio is not None:
-            style = "green" if ratio < 0.95 else "red" if ratio >= 1.5 else "yellow" if ratio > 1.05 else ""
-            parts.append(f"{level.level} {ratio:.2f}×", style=style)
-        else:
-            parts.append(level.level, style="dim")
+            style = "dim green" if ratio < 0.95 else "dim red" if ratio >= 1.5 else "dim yellow" if ratio > 1.05 else "dim"
+            parts.append(f" {ratio:.2f}×", style=style)
     return parts
 
 

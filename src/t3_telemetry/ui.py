@@ -2289,7 +2289,8 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     title.truncate(iw, overflow="ellipsis")
     model = model_pill(child.model, family_label(provider_key(child.driver)))
     if child.thinking_level:
-        model.append(f" · reasoning {child.thinking_level}", style="dim")
+        model.append(" · reasoning ", style="dim")
+        model.append(child.thinking_level, style="bold bright_white")
     info = Text(child.status or "", style=get_status_style(child.status))
     info.append(f" · steps {child.rollup_metrics.step_count} · {format_duration(child.rollup_metrics.duration_seconds)}", style="dim")
     stats = stats_for_node(child)
@@ -2337,12 +2338,13 @@ def inspector_lines(
     line1.truncate(iw, overflow="ellipsis")
     content.append(line1)
 
-    # 2. model_pill(model, family) + dim " · {family}" + (dim " · reasoning {reasoning}" when given)
+    # 2. Model, provider family, and reasoning level when available.
     line2 = model_pill(model, family)
     if family:
         line2.append(f" · {family}", style="dim")
     if reasoning:
-        line2.append(f" · reasoning {reasoning}", style="dim")
+        line2.append(" · reasoning ", style="dim")
+        line2.append(reasoning, style="bold bright_white")
     line2.no_wrap = True
     content.append(line2)
 
