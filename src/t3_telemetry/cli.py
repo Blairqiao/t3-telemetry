@@ -84,7 +84,7 @@ from t3_telemetry.ui import (
     boxed, hstack, usage_card_lines, usage_row_line,
     limits_strip,
     format_tokens,
-    PROVIDER_STYLES, magnitude_text, model_pill, inspector_lines, model_history_lines, short_model, period_model_rows,
+    PROVIDER_STYLES, magnitude_text, model_pill, inspector_lines, short_model, period_model_rows,
     get_status_style,
 )
 from t3_telemetry.screen_common import (
@@ -440,7 +440,7 @@ def run_live_loop(
             nav.notice,
             nav.home_focus, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
-            nav.measure, nav.graph_split, nav.models_expanded, nav.inspector, nav.history_open, nav.history_scroll,
+            nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
             nav.period_focus, nav.period_model_key, nav.period_model_scroll,
             nav.quota_view, nav.quota_win, nav.quota_scroll, nav.quota_expanded,
             nav.quota_model_key, nav.quota_panel_family, tuple(sorted(nav.quota_effort_models)),
@@ -768,7 +768,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = f"W/S scroll  Tab prompt  {money}  Esc back  q quit"
         elif screen.focus == "overview":
             tabs = "1-3 tab" if node.subagents else "1-2 tab"
-            models = "M fewer models" if nav.models_expanded else "M models"
+            models = "M/F fewer models" if nav.models_expanded else "M/F models"
             keys = f"{tabs}  Tab activity  {money}  {models}  Esc back  q quit"
         elif screen.focus == "subagents":
             tabs = "1-3 tab" if node.subagents else "1-2 tab"
@@ -779,8 +779,6 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             next_tab = "subagents" if node.subagents else "overview"
             preview = "  I preview" if max(10, width - 4) >= 110 else ""
             keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
-    elif nav.history_open:
-        keys = "W/S scroll  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
         models = "M confident" if nav.quota_expanded else "M all"
         action = "W/S model  E effort" if nav.quota_model_keys else "W/S scroll"
@@ -790,17 +788,16 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         details = "M compact" if nav.reasoning_expanded else "M stats"
         keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
     elif nav.period and not nav.stack:
-        models = "" if nav.period_focus == "models" else ("M fewer models  " if nav.models_expanded else "M models  ")
+        models = "M/F fewer models" if nav.period_focus == "models" else "M/F models"
         cycle = "Tab period" if width < 72 else "Tab day/week/month"
-        switch = "F threads" if nav.period_focus == "models" else "F models"
         action = "E/Enter open"
-        keys = f"{switch}  {action}  W/S move  Esc home  {cycle}  A/D dates  1-4 provider  T now  {money}  {models}G split  q quit"
+        keys = f"{models}  {action}  W/S move  Esc home  {cycle}  A/D dates  1-4 provider  T now  {money}  G split  q quit"
     else:
         if nav.home_focus == "usage":
             keys = f"Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  {money}  q quit"
         else:
             inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"Tab usage  E/Enter open  W/S move  V history{inspector}  5 quota  1-4 provider  {money}  q quit"
+            keys = f"Tab usage  E/Enter open  W/S move{inspector}  5 quota  1-4 provider  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -1046,14 +1043,6 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     history = getattr(usage, "chat_history", None)
     nav.reconcile_roots(roots, external, history)
     chats = home_roots(home_chats(roots, external, history), nav.home_provider)
-    if nav.history_open:
-        chat = next((chat for chat in chats if chat.thread_id == nav.selected_id), None)
-        if chat:
-            lines = model_history_lines(chat.history, chat.model, family_label(chat.provider) if chat.provider else None, inner_width - 4)
-            rows = max(1, inner_height - 2)
-            nav.history_max_scroll = max(0, len(lines) - rows)
-            nav.history_scroll = min(nav.history_scroll, nav.history_max_scroll)
-            return boxed(lines[nav.history_scroll:nav.history_scroll + rows], inner_width, title="Inspector", height=inner_height)
 
     if limits is not None and nav.home_provider != "all":
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]

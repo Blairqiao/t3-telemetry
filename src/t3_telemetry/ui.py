@@ -2372,7 +2372,7 @@ def inspector_lines(
         history_lines = model_history_lines(history, model, family, iw)
         budget = max(0, height - 2 - len(content) - 2)
         if len(history_lines) > budget and budget:
-            history_lines = [*history_lines[:budget - 1], Text("… V full history", style="dim")]
+            history_lines = [*history_lines[:budget - 1], Text("…", style="dim")]
         content.extend(history_lines[:budget])
 
     # 4. A blank line
