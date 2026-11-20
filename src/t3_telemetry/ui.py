@@ -3266,7 +3266,8 @@ def _launch_detail_lines(entry: ActivityEntry, node: ThreadTelemetryNode | None,
     return lines
 
 
-def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: str = "tokens") -> list[Text]:
+def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: str = "tokens",
+                         *, thinking_min_width: int = 76) -> list[Text]:
     """Usage grid for an agent: its own work and its work plus subagents."""
     usd = measure == "usd"
 
@@ -3280,7 +3281,7 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
         return format_usd(cost.total)
 
     n_sub = node.rollup_metrics.total_subagents
-    show_thinking = width >= 76
+    show_thinking = width >= thinking_min_width
     th_self = getattr(node.self_metrics, "thinking_tokens", 0)
     th_self = th_self if isinstance(th_self, (int, float)) else 0
     th_roll = getattr(node.rollup_metrics, "thinking_tokens", 0)
