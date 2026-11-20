@@ -13,6 +13,7 @@ from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.limits import LimitRow
+from t3_telemetry.providers import provider_family
 from t3_telemetry.quota_fit import Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaReport, format_quota_cost, format_quota_tokens
 from t3_telemetry.reasoning_report import ReasoningReport
@@ -48,19 +49,7 @@ class QuotaPoolEntry:
     headroom: Headroom | None = None
 
 
-def _provider_family(instance_id: str, model: str | None = None) -> str:
-    low = (instance_id or "").lower()
-    if low.startswith("claude"):
-        return "Claude"
-    if low.startswith("codex"):
-        return "Codex"
-    if model:
-        m = model.lower()
-        if m.startswith("claude-"):
-            return "Claude"
-        if m.startswith("gpt-"):
-            return "Codex"
-    return "Antigravity"
+_provider_family = provider_family
 
 
 def _pool_base_label(
@@ -497,6 +486,17 @@ def _quota_body(
     provider_ranks = {"Antigravity": 0, "Claude": 1, "Codex": 2}
     families_present = {_provider_family(e.instance_id) for e in entries}
     ordered_families = sorted(families_present, key=lambda f: (provider_ranks.get(f, 99), f))
+    nav.quota_panel_families = list(ordered_families)
+
+    if not nav.quota_panel_family or nav.quota_panel_family not in ordered_families:
+        if nav.quota_model_key:
+            fam = _provider_family(nav.quota_model_key[0])
+            nav.quota_panel_family = fam if fam in ordered_families else (ordered_families[0] if ordered_families else None)
+        else:
+            nav.quota_panel_family = ordered_families[0] if ordered_families else None
+
+    panel_start_lines: dict[str, int] = {}
+    panel_end_lines: dict[str, int] = {}
 
     for family in ordered_families:
         fam_entries = [e for e in entries if _provider_family(e.instance_id) == family]
@@ -538,13 +538,39 @@ def _quota_body(
             current_body_len = len(body)
             for k, idx in panel_model_indices.items():
                 all_model_line_indices[k] = current_body_len + 1 + idx
-            body.extend(boxed(provider_lines, inner_width, title=title, note=note))
+            is_panel_focused = (family == nav.quota_panel_family)
+            p_start = len(body)
+            panel_start_lines[family] = p_start
+            body.extend(boxed(provider_lines, inner_width, title=title, note=note, focused=is_panel_focused))
+            panel_end_lines[family] = len(body)
 
     selected_line_idx = all_model_line_indices.get(nav.quota_model_key) if nav.quota_model_key else None
 
     def finish(lines: list[Text]) -> list[Text]:
         nav.quota_max_scroll = max(0, len(lines) - inner_height)
-        if selected_line_idx is not None:
+        active_fam = nav.quota_panel_family
+        if active_fam and active_fam in panel_start_lines:
+            p_start = panel_start_lines[active_fam]
+            p_end = panel_end_lines[active_fam]
+            if selected_line_idx is not None:
+                is_exp = nav.quota_model_key in nav.quota_effort_models
+                needed_bottom = selected_line_idx + (1 if is_exp else 0)
+                if p_end - p_start <= inner_height:
+                    if p_start < nav.quota_scroll:
+                        nav.quota_scroll = p_start
+                    elif p_end > nav.quota_scroll + inner_height:
+                        nav.quota_scroll = p_end - inner_height
+                else:
+                    if selected_line_idx < nav.quota_scroll:
+                        nav.quota_scroll = max(p_start, selected_line_idx - 1)
+                    elif needed_bottom >= nav.quota_scroll + inner_height:
+                        nav.quota_scroll = needed_bottom - inner_height + 1
+            else:
+                if p_start < nav.quota_scroll:
+                    nav.quota_scroll = p_start
+                elif p_end > nav.quota_scroll + inner_height:
+                    nav.quota_scroll = max(0, p_end - inner_height)
+        elif selected_line_idx is not None:
             is_exp = nav.quota_model_key in nav.quota_effort_models
             needed_bottom = selected_line_idx + (1 if is_exp else 0)
             if selected_line_idx < nav.quota_scroll:
