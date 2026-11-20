@@ -252,12 +252,14 @@ def test_period_summary_prefixes_total_tokens_and_cost(period_data):
     # In tokens mode, the first item must be prefixed with 'Total tokens '
     tokens_lines = period_summary_lines(stats, "tokens", 120)
     assert tokens_lines[0].plain.startswith("Total tokens ")
-    assert tokens_lines[0].get_style_at_offset(Console(), len("Total tokens ")).reverse
+    tokens_style = tokens_lines[0].get_style_at_offset(Console(), len("Total tokens "))
+    assert tokens_style.bold and not tokens_style.dim and not tokens_style.reverse
 
     # In USD mode, the first item must be prefixed with 'Total cost '
     usd_lines = period_summary_lines(stats, "usd", 120)
     assert usd_lines[0].plain.startswith("Total cost ")
-    assert usd_lines[0].get_style_at_offset(Console(), len("Total cost ")).reverse
+    usd_style = usd_lines[0].get_style_at_offset(Console(), len("Total cost "))
+    assert usd_style.bold and not usd_style.dim and not usd_style.reverse
 
     # Also holds at 80 cols and narrower
     assert period_summary_lines(stats, "tokens", 80)[0].plain.startswith("Total tokens ")

@@ -658,8 +658,6 @@ def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Te
     cost_is_known = not stats.cost.unpriced_tokens or stats.cost.total > 0
     tokens_text = Text(format_tokens(stats.tokens.total), style=_PERIOD_TOTAL_STYLE)
     cost_text = _period_cost_text(stats.cost)
-    tokens_text.stylize("reverse")
-    cost_text.stylize("reverse")
 
     def build(labels: str, total_style: str, sep: str) -> Text:
         first, second = (tokens_text, cost_text) if measure == "tokens" else (cost_text, tokens_text)
@@ -788,7 +786,8 @@ def kind_legend_lines(stats: UsageStats, measure: str, width: int, detailed: boo
     return _kind_legend_lines(kind_values(stats, measure), measure, width, detailed)
 
 
-def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detailed: bool) -> list[Text]:
+def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detailed: bool,
+                       *, marker: str | None = None) -> list[Text]:
     if detailed and width < 88:
         detailed = False
     total = sum(values.values())
@@ -829,7 +828,7 @@ def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detai
         pct = share_label(v, total)
         label = KIND_LABELS[kind]
         item = Text()
-        item.append(KIND_GLYPHS[kind], style=KIND_STYLES[kind])
+        item.append(marker or KIND_GLYPHS[kind], style=KIND_STYLES[kind])
         item.append(f" {label} {pct} {amount}")
         items.append(item)
 
@@ -2241,15 +2240,23 @@ def kind_rows(tokens: TokenBreakdown | None, cost: CostBreakdown | None, measure
 
 def _inspector_breakdown_lines(tokens, cost, measure: str, width: int, thinking: int) -> list[Text]:
     values = _kind_values_of(tokens, cost, measure)
+    token_total = getattr(tokens, "total", None)
+    if token_total is None:
+        token_total = sum(_kind_values_of(tokens, cost, "tokens").values())
+    tokens_text = Text(format_tokens(token_total), style=_PERIOD_TOTAL_STYLE)
+    cost_text = _period_cost_text(cost)
+    priced = cost_text.plain != "unpriced"
     if measure == "usd":
-        prefix = "Total cost "
-        amount = _period_cost_text(cost)
+        total = Text.assemble(
+            ("Total cost ", "dim"), cost_text,
+            (" est. / " if priced else " / ", "dim"), tokens_text, (" tokens", "dim"),
+        )
     else:
-        prefix = "Total tokens "
-        amount = Text(format_tokens(getattr(tokens, "total", sum(values.values()))), style=_PERIOD_TOTAL_STYLE)
-    amount.stylize("reverse")
-    total = Text.assemble((prefix, "dim"), amount)
-    lines = [total, kind_bar_line(values, width), *_kind_legend_lines(values, measure, width, detailed=False)]
+        total = Text.assemble(
+            ("Total tokens ", "dim"), tokens_text, (" / est. " if priced else " / ", "dim"), cost_text,
+        )
+    lines = [total, kind_bar_line(values, width),
+             *_kind_legend_lines(values, measure, width, detailed=False, marker="■")]
     if thinking:
         lines.append(Text(f"Output includes {format_tokens(thinking)} thinking tokens", style="dim"))
     return lines
@@ -2426,10 +2433,6 @@ def inspector_lines(
         cost = getattr(usage, "cost", None) or CostBreakdown()
         content.extend(_inspector_breakdown_lines(tokens, cost, measure, iw, getattr(usage, "thinking_tokens", 0)))
 
-        if measure != "usd":
-            cost_amount = _period_cost_text(cost)
-            content.append(Text.assemble("Est. cost", " " * max(1, iw - 9 - cost_amount.cell_len), cost_amount))
-
         steps = getattr(usage, "steps", 0) or 0
         steps_str = f"{steps:,}"
         steps_row = Text()
@@ -2439,16 +2442,6 @@ def inspector_lines(
         steps_row.append(steps_str)
         steps_row.no_wrap = True
         content.append(steps_row)
-
-        # 8. A blank line, then "Last 14 days " dim + sparkline(usage.recent_days, iw - 13) when usage.recent_days is non-empty.
-        recent_days = getattr(usage, "recent_days", None)
-        if recent_days:
-            content.append(Text(""))
-            spark_row = Text()
-            spark_row.append("Last 14 days ", style="dim")
-            spark_row.append_text(sparkline(recent_days, max(0, iw - 13)))
-            spark_row.no_wrap = True
-            content.append(spark_row)
 
     if history is not None or show_history:
         history_lines = model_history_lines(history, model, family, iw)

@@ -521,7 +521,7 @@ def test_inspector_lines():
         assert l.cell_len == 60
         assert l.no_wrap is True
 
-    # 2. Text includes Inspector, opus-5.5, Cache hit, Total, Steps 1,204-style formatting, and Last 14 days
+    # 2. The Inspector shows one bar, a square-marked legend, and both totals on one line.
     full_text = "\n".join(l.plain for l in lines)
     assert "Inspector" in full_text
     assert "opus-5.5" in full_text
@@ -529,10 +529,13 @@ def test_inspector_lines():
     assert "Total" in full_text
     assert "1,204" in full_text
     assert "Steps" in full_text
-    assert "Last 14 days" in full_text
+    assert "Last 14 days" not in full_text
+    assert "■ Cache hit" in full_text
     assert sum(set(line.plain.strip("│ ")) == {"█"} for line in lines) == 1
     total = next(line for line in lines if "Total tokens" in line.plain)
-    assert total.get_style_at_offset(Console(), total.plain.index("4.3k")).reverse
+    assert "Total tokens 4.3k / est. $0.02" in total.plain
+    style = total.get_style_at_offset(Console(), total.plain.index("4.3k"))
+    assert style.bold and not style.dim and not style.reverse
 
     # 3. height=6 clips without error
     lines_clipped = inspector_lines(
@@ -588,7 +591,9 @@ def test_inspector_lines():
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
     total = next(line for line in lines_usd if "Total cost" in line.plain)
-    assert total.get_style_at_offset(Console(), total.plain.index("$")).reverse
+    assert "4.3k tokens" in total.plain
+    style = total.get_style_at_offset(Console(), total.plain.index("$"))
+    assert style.bold and not style.dim and not style.reverse
 
 
 def test_tab_title():
