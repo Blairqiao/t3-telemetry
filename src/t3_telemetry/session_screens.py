@@ -14,6 +14,7 @@ from t3_telemetry.activity import build_activity_entries, launch_targets
 from t3_telemetry.detail_screens import _action_detail_body, _activity_detail_body
 from t3_telemetry.limits import LimitRow
 from t3_telemetry.models import ThreadTelemetryNode
+from t3_telemetry.reasoning import display_reasoning_level, split_model_reasoning
 from t3_telemetry.screen_common import _agent_total, _fit
 from t3_telemetry.thread_view import SESSION_PREFIX
 from t3_telemetry.tui import (
@@ -60,9 +61,11 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     total = _agent_total(node, measure)
     unit = (" est." if total.startswith("$") else "") if measure == "usd" else " tokens"
     total_text = f"  ·  Total {total}{unit}"
-    meta = [node.driver, node.model or "unknown"] if width >= 76 + len(total_text) else [node.model or "unknown"]
-    if getattr(node, "thinking_level", None) and width >= 76:
-        meta.append(f"reasoning: {node.thinking_level}")
+    model = split_model_reasoning(node.model)[0] or "unknown"
+    meta = [node.driver, model] if width >= 76 + len(total_text) else [model]
+    level = display_reasoning_level(node.model, node.thinking_level)
+    if level != "unknown" and width >= 76:
+        meta.append(f"reasoning: {level}")
     meta_text = "".join(f"  ·  {m}" for m in meta)
     # The total is shown only when the title still fits whole (or keeps 24 cells).
     show_total = width - tail.cell_len - len(meta_text) - len(total_text) >= min(title.cell_len, 24)
@@ -75,7 +78,7 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
         tail.append("  ·  ", style="dim")
         if m.startswith("reasoning: "):
             tail.append("reasoning: ", style="dim")
-            tail.append(m.removeprefix("reasoning: "), style="bold bright_white")
+            tail.append(m.removeprefix("reasoning: "), style="bold cyan")
         elif m == node.driver:
             tail.append(m, style="dim")
         else:
@@ -240,9 +243,8 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
 
 def _about_lines(node: ThreadTelemetryNode, width: int) -> list[Text]:
     model = model_pill(node.model, node.provider)
-    model.append(" · ", style="dim")
-    model.append(node.thinking_level or "unknown", style="bold bright_white" if node.thinking_level else "dim")
     model.append(f" · {node.driver}", style="dim")
+    level = Text(f"reasoning: {display_reasoning_level(node.model, node.thinking_level)}", style="dim")
     status = Text()
     status.append(node.status.upper(), style=get_status_style(node.status))
     status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")
@@ -251,7 +253,7 @@ def _about_lines(node: ThreadTelemetryNode, width: int) -> list[Text]:
     context = f"Context {used} / {format_tokens(limit)} ({node.context_pct:.0f}%)" if limit else f"Context {used} / unknown"
     steps = Text(f"Steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}")
     console = Console(width=width)
-    return [line for field in (model, status, steps, Text(context)) for line in field.wrap(console, width)]
+    return [line for field in (model, level, status, steps, Text(context)) for line in field.wrap(console, width)]
 
 
 def _overview_body(

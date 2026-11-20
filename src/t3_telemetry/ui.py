@@ -12,9 +12,12 @@ from typing import Any, Mapping
 from rich import box
 from rich.cells import cell_len
 from rich.console import Console, Group
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+
+from t3_telemetry.reasoning import display_reasoning_level, split_model_reasoning
 
 from t3_telemetry.activity import (
     DETAIL_FIELD_LABELS,
@@ -135,7 +138,7 @@ def short_model(model: str | None) -> str:
 def model_pill(model: str | None, family: str | None = None) -> Text:
     """Formatted model badge with provider dot and short model name."""
     style = PROVIDER_STYLES.get(family, CHART_NEUTRAL)
-    return Text(f"{MODEL_DOT} {short_model(model)}", style=style)
+    return Text(f"{MODEL_DOT} {short_model(split_model_reasoning(model)[0])}", style=style)
 
 
 def magnitude_text(label: str) -> Text:
@@ -1533,7 +1536,7 @@ def build_activity_table(
             else:
                 step = entry.detail
                 step_model = step.model or model
-                model_cell = step_model or ""
+                model_cell = split_model_reasoning(step_model)[0] or ""
                 step_tokens = TokenBreakdown()
                 step_tokens.add_step(step)
                 step_cost = step_usd(step_model, step)
@@ -2288,13 +2291,11 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     title = Text(child.title, style="bold", no_wrap=True)
     title.truncate(iw, overflow="ellipsis")
     model = model_pill(child.model, family_label(provider_key(child.driver)))
-    if child.thinking_level:
-        model.append(" · reasoning ", style="dim")
-        model.append(child.thinking_level, style="bold bright_white")
+    level = display_reasoning_level(child.model, child.thinking_level)
     info = Text(child.status or "", style=get_status_style(child.status))
     info.append(f" · steps {child.rollup_metrics.step_count} · {format_duration(child.rollup_metrics.duration_seconds)}", style="dim")
     stats = stats_for_node(child)
-    content = [title, model, info, Text("")]
+    content = [title, model, info, Text(f"reasoning: {level}", style="dim"), Text("")]
     content.extend(kind_rows(stats.tokens, stats.cost, measure, iw, stats.thinking_tokens))
     return boxed(content, width, title="Inspector", note="rollup", height=height)
 
@@ -2303,10 +2304,12 @@ def model_history_lines(history, model: str | None, family: str | None, width: i
     lines = [Text("Model history", style="bold")]
     if history and history.providers:
         for provider in history.providers:
-            models = history.models_by_provider.get(provider, ())
+            models = dict.fromkeys(split_model_reasoning(name)[0] or name
+                                   for name in history.models_by_provider.get(provider, ()))
             label = f"{family_label(provider)}: " + (", ".join(models) if models else "unknown model")
             lines.extend(Text(part) for part in wrap_cells(label, width))
     else:
+        model = split_model_reasoning(model)[0]
         label = f"Current: {model or family}" if model or family else "No model history recorded"
         lines.extend(Text(part, style="dim") for part in wrap_cells(label, width))
     return lines
@@ -2338,15 +2341,13 @@ def inspector_lines(
     line1.truncate(iw, overflow="ellipsis")
     content.append(line1)
 
-    # 2. Model, provider family, and reasoning level when available.
+    # 2. Model, provider family, and reasoning level.
     line2 = model_pill(model, family)
     if family:
         line2.append(f" · {family}", style="dim")
-    if reasoning:
-        line2.append(" · reasoning ", style="dim")
-        line2.append(reasoning, style="bold bright_white")
     line2.no_wrap = True
     content.append(line2)
+    content.append(Text(f"reasoning: {display_reasoning_level(model, reasoning)}", style="dim"))
 
     # 3. Status word styled with get_status_style(status) + dim " · created {created}"
     #    (from created_at ISO: datetime.fromisoformat(created_at.replace("Z","+00:00")) formatted %b %d;
@@ -2994,12 +2995,16 @@ def build_activity_detail_lines(
         when = f"{clean(format_clock(step.started_at))}–{clean(format_clock(step.completed_at))} · {when}"
 
     summary: list[tuple[str, str | Text]] = [
-        ("Model", clean(model or "unknown")),
+        ("Model", clean(split_model_reasoning(model)[0] or "unknown")),
         ("Provider", clean(family_label(provider))),
         ("Duration", when),
     ]
-    if node is not None and getattr(node, "thinking_level", None):
-        summary.append(("Reasoning", Text(clean(node.thinking_level), style="bold cyan")))
+    if model is not None:
+        level = step.reasoning_level if step is not None else None
+        if level is None and (step is None or step.model is None):
+            level = getattr(node, "thinking_level", None)
+        label = clean(display_reasoning_level(model, level))
+        summary.append(("Reasoning", Text(label, style="dim" if label == "unknown" else "bold cyan")))
     if cost.total > 0:
         summary.append(("Est. cost", f"{format_usd(cost.total)} at API list prices"))
     elif cost.unpriced_tokens > 0:
@@ -3368,9 +3373,9 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
 def build_dashboard_renderable(node: ThreadTelemetryNode, max_steps: int = 20) -> Group:
     """Build Rich renderable Group with Header, Metrics, Subagents, and Steps."""
     status_str = f"[{get_status_style(node.status) or 'bold'}]{node.status.upper()}[/]"
-    model_str = f"[bold yellow]{node.model}[/]"
-    if node.thinking_level:
-        model_str += f" [cyan]({node.thinking_level})[/]"
+    model = escape(split_model_reasoning(node.model)[0] or "unknown")
+    level = escape(display_reasoning_level(node.model, node.thinking_level))
+    model_str = f"[bold yellow]{model}[/]  ·  [dim]reasoning: {level}[/]"
     driver_str = f"[bold magenta]{node.driver}[/]"
 
     eff_limit = node.context_limit if (node.context_limit is not None and node.context_limit > 0) else (node.context_max_tokens if getattr(node, "context_limit_provenance", "") == "measured" else None)

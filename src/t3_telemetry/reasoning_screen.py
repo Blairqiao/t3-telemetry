@@ -71,7 +71,7 @@ def _model_detail_lines(
 
     for level in entry.levels:
         baseline = level.level == entry.baseline_level
-        level_name = Text(level.level, style="bold cyan" if baseline else "bold bright_white")
+        level_name = Text(level.level, style="bold cyan" if baseline else "bold")
         if baseline:
             level_name.append(" (base)", style="dim")
         count_cell = Text(f"{level.samples:,}", style="dim")
@@ -138,7 +138,7 @@ def _model_detail_lines(
     if expanded:
         lines.append(section_rule("Extended Statistics", width))
         for level in entry.levels:
-            lines.append(Text(level.level, style="bold bright_white"))
+            lines.append(Text(level.level, style="bold"))
             for label, output, total, cost in (
                 ("Median", level.median_output, level.median_total, level.median_cost),
                 ("Sum", level.sum_output, level.sum_total, level.sum_cost),

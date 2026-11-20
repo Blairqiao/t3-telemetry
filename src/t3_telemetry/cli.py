@@ -34,7 +34,7 @@ from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.quota_log import ingest_quota_files, record_observation
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
 from t3_telemetry.quota_screen import quota_frame
-from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
+from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL, split_model_reasoning
 from t3_telemetry.reasoning_report import ReasoningCache, ReasoningReport, ReasoningScope, build_period_reasoning_report, build_reasoning_report, render_reasoning_report
 from t3_telemetry.reasoning_screen import reasoning_frame
 from t3_telemetry.store import TelemetryStore, session_rows
@@ -831,7 +831,7 @@ def _chat_status(snapshot, chat) -> str:
     return "idle"
 
 
-def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, now=None):
+def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, now=None, node=None):
     if height <= 0:
         return []
     focused = nav.home_focus == "threads"
@@ -850,7 +850,14 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
     if chat is None:
         right = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=height)
     else:
-        right = inspector_lines(title=chat.title, status=_chat_status(snapshot, chat), model=chat.model, family=family_label(chat.provider), reasoning=chat.reasoning, created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None, measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc), history=chat.history, show_history=True)
+        selected = node if node is not None and node.thread_id == chat.thread_id else None
+        right = inspector_lines(
+            title=chat.title, status=_chat_status(snapshot, chat), model=selected.model if selected else chat.model,
+            family=family_label(chat.provider), reasoning=selected.thinking_level if selected else chat.reasoning,
+            created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None,
+            measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc),
+            history=chat.history, show_history=True,
+        )
     return hstack([left, right[:height]], [list_w, iw], gap=1)[:height]
 
 
@@ -867,7 +874,7 @@ def _home_model_label(chat, width: int | None = None) -> Text:
         if width is not None and label.cell_len > width and not model and family == "Antigravity":
             label = Text("Antig.", style=pill.style)
         return _fit(label, width) if width is not None else label
-    leading = Text(short_model(model) if model else family, style=pill.style)
+    leading = Text(short_model(split_model_reasoning(model)[0]) if model else family, style=pill.style)
     names = others
 
     def suffix_text(names: list[str], short: bool) -> Text:
@@ -1038,7 +1045,7 @@ CARDS_MIN_WIDTH = 96
 CHATS_MIN_LINES = 8
 
 
-def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None):
+def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None, node=None):
     external = usage.external if usage is not None else []
     history = getattr(usage, "chat_history", None)
     nav.reconcile_roots(roots, external, history)
@@ -1091,7 +1098,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
             top.extend(boxed(rows, inner_width, title="Limits", note="5 quota · 5h · week"))
     top.extend(usage_lines)
     chats_height = max(0, inner_height - len(top))
-    chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now)
+    chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now, node)
     result = top + list(chats[:chats_height])
     result.extend(Text() for _ in range(max(0, inner_height - len(result))))
     return [_fit(line, inner_width) for line in result[:inner_height]]
@@ -1140,7 +1147,7 @@ def _browser_frame(
         )
     else:
         body_panel = Panel(
-            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits)),
+            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits, node)),
             title=_provider_tabs_title(nav),
             title_align="left",
             box=box.ROUNDED,

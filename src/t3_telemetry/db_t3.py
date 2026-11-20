@@ -76,7 +76,7 @@ class T3StateSnapshot:
 
 
 def _extract_thinking_level(options: object) -> str | None:
-    keys = ("thinking_level", "reasoningEffort", "effort")
+    keys = ("thinking_level", "thought_level", "reasoningEffort", "effort")
     if isinstance(options, dict):
         candidates = (options.get(key) for key in keys)
     elif isinstance(options, list):

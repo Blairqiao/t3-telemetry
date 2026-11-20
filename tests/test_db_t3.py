@@ -503,7 +503,7 @@ def test_read_t3_state_run_levels_in_ordinal_order(tmp_path):
                 "completedAt": "2026-11-03T22:10:00Z",
             })),
             ("r1", "thread", None, 1, None, None, json.dumps({
-                "modelSelection": {"model": "gpt-x", "options": [{"id": "thinking_level", "value": "med"}]},
+                "modelSelection": {"model": "gpt-x", "options": [{"id": "thought_level", "value": "med"}]},
                 "startedAt": "2026-11-03T22:08:00Z",
             })),
             ("r3", "thread", None, 3, None, None, json.dumps({

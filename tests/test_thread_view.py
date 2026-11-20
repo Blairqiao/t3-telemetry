@@ -1,7 +1,7 @@
 from t3_telemetry.db_t3 import T3StateSnapshot
-from t3_telemetry.models import AppThreadRecord, ProviderThreadRecord
+from t3_telemetry.models import AppThreadRecord, ProviderRunRecord, ProviderThreadRecord
 from t3_telemetry.store import ItemRecord, SessionRecord, StepRecord, TelemetryStore, TurnRecord
-from t3_telemetry.thread_view import build_thread_node
+from t3_telemetry.thread_view import build_session_node, build_thread_node
 
 
 def setup_thread(tmp_path, provider="claude", status="idle"):
@@ -34,6 +34,28 @@ def test_provider_turns_and_sync_state(tmp_path):
     assert node.context_limit == 1_000_000
     assert node.context_limit_provenance == "measured"
     assert node.current_turn_metrics.turn_id == f"{key}|b"
+
+
+def test_reasoning_uses_the_current_models_recorded_level(tmp_path):
+    store, key, snapshot = setup_thread(tmp_path)
+    app = snapshot.threads["thread"]
+    app.model = "claude-opus-5-5"
+    store.upsert_sessions([SessionRecord(key, "claude", "native", model=app.model, reasoning_level="low")])
+    store.upsert_steps([StepRecord(key, "step", "2025-01-01T00:00:01Z", app.model, reasoning_level="low")])
+    assert build_session_node(f"session:{key}", store).thinking_level == "low"
+    node = build_thread_node("thread", snapshot, store)
+    assert node.thinking_level == node.steps[0].reasoning_level == "low"
+
+    snapshot.runs_by_thread["thread"] = [
+        ProviderRunRecord("run", "thread", "pt", 1, None, None, app.model, "high"),
+    ]
+    assert build_thread_node("thread", snapshot, store).thinking_level == "high"
+    app.thinking_level = "medium"
+    assert build_thread_node("thread", snapshot, store).thinking_level == "medium"
+
+    app.thinking_level = None
+    app.model = "claude-sonnet-5"
+    assert build_thread_node("thread", snapshot, store).thinking_level is None
 
 
 def test_antigravity_tool_details_and_orphan(tmp_path):

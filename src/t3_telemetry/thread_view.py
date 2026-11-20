@@ -15,6 +15,8 @@ from t3_telemetry.models import (
     TokenMetricsSummary, ToolCallDetail, TurnItem, TurnMetrics,
 )
 from t3_telemetry.providers import provider_key
+from t3_telemetry.prices import model_key
+from t3_telemetry.reasoning import extract_model_reasoning_level, normalize_reasoning_level, split_model_reasoning
 from t3_telemetry.store import TelemetryStore
 from t3_telemetry.usage import session_title
 
@@ -71,6 +73,7 @@ def _own_data(keys, ctx, running):
                          (session_key, identity) == newest_turn else "completed",
                          **totals, response_tokens=totals["output_tokens"] - totals["thinking_tokens"],
                          model=turn_rows[-1]["model"] if turn_rows else None,
+                         reasoning_level=turn_rows[-1]["reasoning_level"] if turn_rows else None,
                          provider=sessions[session_key].provider, started_at=started, completed_at=completed,
                          duration_seconds=parse_iso_duration(started, completed),
                          usage_status="complete" if turn_rows else "unavailable", usage_provenance="exact",
@@ -123,6 +126,36 @@ def build_thread_node(thread_id: str, snapshot: T3StateSnapshot, store: Telemetr
     return _build_thread_node(thread_id, snapshot, ctx, _visited if _visited is not None else set())
 
 
+def _reasoning_for_thread(model, app, pt, runs, bound_sessions) -> str | None:
+    level = normalize_reasoning_level(app.thinking_level if app else None) or extract_model_reasoning_level(model)
+    if level:
+        return level
+
+    def identity(name: str | None) -> str | None:
+        base, _ = split_model_reasoning(name)
+        return (model_key(base) or base.strip().lower()) if base and base != "unknown" else None
+
+    selected_model = identity(model)
+    if selected_model is None:
+        return None
+    run = next((run for run in reversed(runs)
+                if not pt or run.provider_thread_id in (None, pt.provider_thread_id)), None)
+    if run and identity(run.model) == selected_model:
+        level = normalize_reasoning_level(run.thinking_level) or extract_model_reasoning_level(run.model)
+        if level:
+            return level
+    session = max(
+        (session for session in bound_sessions
+         if (not pt or not pt.native_id or session.native_id == pt.native_id)
+         and identity(session.model) == selected_model),
+        key=lambda session: (session.last_ts or "", session.session_key),
+        default=None,
+    )
+    if session:
+        return normalize_reasoning_level(session.reasoning_level) or extract_model_reasoning_level(session.model)
+    return None
+
+
 def _build_thread_node(thread_id, snapshot, ctx, visited):
     if thread_id in visited:
         return ThreadTelemetryNode(thread_id=thread_id, title=thread_id, driver="",
@@ -153,7 +186,10 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
     node = ThreadTelemetryNode(
         thread_id=thread_id, title=app.title if app else thread_id,
         driver=app.default_provider if app else "", provider_instance_id=app.provider_instance_id if app else None,
-        model=thread_model, thinking_level=app.thinking_level if app else None,
+        model=thread_model, thinking_level=_reasoning_for_thread(
+            thread_model, app, pt, getattr(snapshot, "runs_by_thread", {}).get(thread_id, ()),
+            (sessions[key] for key in keys),
+        ),
         updated_at=app.updated_at if app else None, status=status, native_id=pt.native_id if pt else None,
         active_provider_thread_id=pt.provider_thread_id if pt else None,
         provider=provider_key(app.default_provider, app.provider_instance_id) if app else (sessions[keys[0]].provider if keys else None),
@@ -191,10 +227,13 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
             continue
         visited.add(session.native_id)
         child_steps, child_fields, child_metrics = _own_data([key], ctx, False)
+        child_model = session.model or next((step.model for step in reversed(child_steps) if step.model), None)
         child = ThreadTelemetryNode(
             thread_id=session.native_id, title=session.title or f"Native subagent {session.native_id[:8]}",
             driver=node.driver, provider_instance_id=node.provider_instance_id,
-            provider=session.provider, model=session.model or node.model, status="completed",
+            provider=session.provider, model=child_model or split_model_reasoning(node.model)[0] or "unknown",
+            status="completed",
+            thinking_level=normalize_reasoning_level(session.reasoning_level) or extract_model_reasoning_level(child_model),
             native_id=session.native_id, active_provider_thread_id=session.native_id,
             store_state=node.store_state, steps=child_steps, combined_steps=list(child_steps),
             self_metrics=child_metrics, rollup_metrics=replace(child_metrics), **child_fields,
@@ -258,10 +297,12 @@ def _build_session_node(key, ctx, children, visited, now):
     last = parse_iso_timestamp(session.last_ts)
     running = last is not None and now.timestamp() - last < RECENT_SECONDS
     steps, fields, metrics = _own_data([key], ctx, running)
+    model = session.model or next((step.model for step in reversed(steps) if step.model), None) or "unknown"
     node = ThreadTelemetryNode(
         thread_id=SESSION_PREFIX + key, title=session_title(session, ctx["prompts"].get(key)), driver=session.provider,
         provider_instance_id=None, provider=session.provider,
-        model=session.model or next((step.model for step in reversed(steps) if step.model), None) or "unknown",
+        model=model,
+        thinking_level=normalize_reasoning_level(session.reasoning_level) or extract_model_reasoning_level(model),
         updated_at=session.last_ts, status="running" if running else "idle",
         native_id=session.native_id, active_provider_thread_id=session.native_id,
         store_state="syncing" if ctx["syncing"] else "ready", steps=steps, combined_steps=list(steps),
