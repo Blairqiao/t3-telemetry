@@ -15,7 +15,10 @@ _ALIASES = {
     "very-high": "xhigh",
     "off": "none",
 }
-_SUFFIX_RE = re.compile(r"^.+-(" + "|".join(REASONING_LEVEL_ORDER) + r")$")
+_MODEL_LEVEL_RE = re.compile(
+    r"^(.+?)[\s_-]+(" + "|".join(REASONING_LEVEL_ORDER) + r")((?:-\d+(?:[.-]\d+)*)?)$",
+    re.IGNORECASE,
+)
 
 
 def normalize_reasoning_level(raw: object) -> str | None:
@@ -26,16 +29,26 @@ def normalize_reasoning_level(raw: object) -> str | None:
     return _ALIASES.get(level, level) if level else None
 
 
-def extract_model_reasoning_level(model: str | None) -> str | None:
-    """Extract a known trailing reasoning-level suffix from a model name."""
+def split_model_reasoning(model: str | None) -> tuple[str | None, str | None]:
+    """Separate a known level from a model name, preserving its version."""
     if not isinstance(model, str):
-        return None
-    model = model.strip()
-    if not model or model.startswith("<"):
-        return None
-    model = re.sub(r"\s*\([^)]*\)", "", model).strip()
-    match = _SUFFIX_RE.fullmatch(re.sub(r"[\s_]+", "-", model.lower()))
-    return match.group(1) if match else None
+        return model, None
+    cleaned = re.sub(r"\s*\([^)]*\)", "", model).strip()
+    match = _MODEL_LEVEL_RE.fullmatch(cleaned) if not cleaned.startswith("<") else None
+    if match is None:
+        return model, None
+    base, level, version = match.groups()
+    return base + version, level.lower()
+
+
+def extract_model_reasoning_level(model: str | None) -> str | None:
+    """Extract a known reasoning level embedded in a model name."""
+    return split_model_reasoning(model)[1]
+
+
+def display_reasoning_level(model: str | None, level: str | None) -> str:
+    """Use the recorded level, the model's embedded level, or an unknown label."""
+    return normalize_reasoning_level(level) or extract_model_reasoning_level(model) or "unknown"
 
 
 def reasoning_level_sort_key(level: str) -> tuple[int, str]:

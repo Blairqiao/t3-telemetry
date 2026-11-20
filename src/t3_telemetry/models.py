@@ -75,6 +75,7 @@ class ModelStep:
     provider: str | None = None
     turn_key: str | None = None
     user_turn_index: int | None = None
+    reasoning_level: str | None = None
 
     @property
     def kind(self) -> str:

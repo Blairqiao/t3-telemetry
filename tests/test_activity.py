@@ -232,6 +232,13 @@ def test_activity_detail_reasoning_level_rendered_prominently():
     reasoning_line = next(line for line in lines if line.plain.startswith("│") and "Reasoning" in line.plain)
     assert any(span.style == "bold cyan" and "high" in reasoning_line.plain[span.start:span.end] for span in reasoning_line.spans)
 
+    step.model = "gemini-3.8-flash-low"
+    entry = build_activity_entries(node)[0]
+    lines = build_activity_detail_lines(entry, node, width=80)
+    details = "\n".join(line.plain for line in lines)
+    assert "gemini-3.8-flash" in details and "gemini-3.8-flash-low" not in details
+    assert "low" in next(line.plain for line in lines if line.plain.startswith("│") and "Reasoning" in line.plain)
+
 
 def test_activity_detail_card_sections_and_prompt_before_timeline():
     """Verify segmented clean cards structure: Resource & Reasoning -> Execution Story (Prompt before timeline) -> Details."""
