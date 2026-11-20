@@ -520,12 +520,98 @@ def test_quota_screen_renders_inline_effort_and_expanded_levels():
     assert "2.10×" in text_compact
     assert "effort: low (base)" not in text_compact
 
-    # Expanded quota view (quota_expanded=True)
+    # Expanded quota view (quota_expanded=True) shows low-confidence models/pools
+    # but does NOT expand effort levels for all models automatically.
     nav_expanded = NavigationState(quota_view=True, quota_expanded=True)
     body_expanded = _quota_body(report, nav_expanded, 36, 100, now, limits=limits, effort=effort)
     text_expanded = "\n".join(line.plain for line in body_expanded)
 
     assert "Effort ×" in text_expanded
     assert "2.10×" in text_expanded
-    assert "effort: low (base) · medium 1.45× · high 2.10×" in text_expanded
+    assert "effort: low (base)" not in text_expanded
+
+    # Expanding effort for a specific model via toggle_quota_effort
+    opus_key = ("claudeAgent", "all", "weekly", "claude-opus-5-5")
+    nav_expanded.toggle_quota_effort(opus_key)
+    body_effort = _quota_body(report, nav_expanded, 36, 100, now, limits=limits, effort=effort)
+    text_effort = "\n".join(line.plain for line in body_effort)
+    assert "effort: low (base) · medium 1.45× · high 2.10×" in text_effort
+
+
+def test_quota_model_selection_and_effort_toggle():
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    report = _sample_report(now)
+    effort = _sample_effort_report(now)
+    limits = [
+        LimitRow("antigravity_gemini_main", "antigravity", "Gemini - Main"),
+        LimitRow("claudeAgent", "claude", "Claude"),
+        LimitRow("codex", "codex", "Codex"),
+    ]
+
+    nav = NavigationState(quota_view=True)
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    # Initial render populates model keys and defaults selection to the first model
+    body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    assert nav.quota_model_keys
+    first_key = nav.quota_model_keys[0]
+    assert nav.quota_model_key == first_key
+
+    # First model has selection marker ▶
+    text = "\n".join(line.plain for line in body)
+    assert f"▶ {first_key[3]}" in text
+
+    # Moving down selects second model
+    browser.handle_key("s")
+    second_key = nav.quota_model_keys[1]
+    assert nav.quota_model_key == second_key
+    body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    text = "\n".join(line.plain for line in body)
+    assert f"▶ {second_key[3]}" in text
+    assert f"▶ {first_key[3]}" not in text
+
+    # Moving up selects first model again
+    browser.handle_key("w")
+    assert nav.quota_model_key == first_key
+
+    # Navigate to claude-opus-5-5
+    opus_key = ("claudeAgent", "all", "weekly", "claude-opus-5-5")
+    while nav.quota_model_key != opus_key:
+        browser.handle_key("s")
+
+    # Pressing 'e' toggles effort for claude-opus-5-5 specifically
+    browser.handle_key("e")
+    assert opus_key in nav.quota_effort_models
+    body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    text = "\n".join(line.plain for line in body)
+    assert "effort: low (base) · medium 1.45× · high 2.10×" in text
+
+    # Pressing 'e' again collapses effort
+    browser.handle_key("e")
+    assert opus_key not in nav.quota_effort_models
+    body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    text = "\n".join(line.plain for line in body)
+    assert "effort: low (base)" not in text
+
+    # Enter also toggles effort for selected model
+    browser.handle_key("ENTER")
+    assert opus_key in nav.quota_effort_models
+    body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    text = "\n".join(line.plain for line in body)
+    assert "effort: low (base) · medium 1.45× · high 2.10×" in text
+
+    # Pressing 'M' expands pools/models but does NOT expand effort for other models
+    browser.handle_key("m")
+    assert nav.quota_expanded is True
+    body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    text = "\n".join(line.plain for line in body)
+    assert "claude-haiku-5-5" in text
+    # Only opus has effort expanded
+    assert nav.quota_effort_models == {opus_key}
+
+    # Esc closes quota view and resets selection/expanded effort
+    browser.handle_key("ESC")
+    assert nav.quota_view is False
+    assert nav.quota_model_key is None
+    assert len(nav.quota_effort_models) == 0
 

@@ -174,6 +174,9 @@ class NavigationState:
     quota_max_scroll: int = 0
     quota_expanded: bool = False
     quota_refresh_requested: bool = False
+    quota_model_keys: list[tuple[str, str, str, str]] = field(default_factory=list)
+    quota_model_key: tuple[str, str, str, str] | None = None
+    quota_effort_models: set[tuple[str, str, str, str]] = field(default_factory=set)
     reasoning_view: bool = False
     reasoning_scope: ReasoningScope | None = None
     reasoning_window_label: str = ""
@@ -330,6 +333,31 @@ class NavigationState:
         self.reasoning_detail_scroll = 0
         self.reasoning_view = True
 
+    @property
+    def quota_effort_model(self) -> tuple[str, str, str, str] | None:
+        return next(iter(self.quota_effort_models)) if self.quota_effort_models else None
+
+    @quota_effort_model.setter
+    def quota_effort_model(self, key: tuple[str, str, str, str] | None) -> None:
+        self.quota_effort_models.clear()
+        if key is not None:
+            self.quota_effort_models.add(key)
+
+    def sync_quota_models(self, keys: list[tuple[str, str, str, str]]) -> None:
+        self.quota_model_keys = keys
+        if self.quota_model_key not in keys:
+            self.quota_model_key = keys[0] if keys else None
+        self.quota_effort_models = {k for k in self.quota_effort_models if k in keys}
+
+    def toggle_quota_effort(self, key: tuple[str, str, str, str] | None = None) -> None:
+        target = key or self.quota_model_key
+        if not target:
+            return
+        if target in self.quota_effort_models:
+            self.quota_effort_models.remove(target)
+        else:
+            self.quota_effort_models.add(target)
+
     def _clamp_offset(self, key: str, offset: int) -> int:
         clamped = min(0, offset)
         min_bound = self.period_min_offsets.get(key)
@@ -405,7 +433,19 @@ class NavigationState:
         elif self.reasoning_view:
             self.reasoning_detail_scroll = max(0, min(self.reasoning_max_detail_scroll, self.reasoning_detail_scroll + delta))
         elif self.quota_view:
-            self.quota_scroll = max(0, min(self.quota_max_scroll, self.quota_scroll + delta))
+            if self.quota_model_keys:
+                idx = (
+                    self.quota_model_keys.index(self.quota_model_key)
+                    if (self.quota_model_key and self.quota_model_key in self.quota_model_keys)
+                    else 0
+                )
+                new_idx = max(0, min(len(self.quota_model_keys) - 1, idx + delta))
+                if new_idx != idx:
+                    self.quota_model_key = self.quota_model_keys[new_idx]
+                else:
+                    self.quota_scroll = max(0, min(self.quota_max_scroll, self.quota_scroll + delta))
+            else:
+                self.quota_scroll = max(0, min(self.quota_max_scroll, self.quota_scroll + delta))
         elif self.period:
             if self.period_focus == "models" and self.period_model_keys:
                 i = self.period_model_keys.index(self.period_model_key)
@@ -427,6 +467,7 @@ class NavigationState:
         idx = windows.index(self.quota_win) if self.quota_win in windows else 0
         self.quota_win = windows[(idx + delta) % len(windows)]
         self.quota_scroll = 0
+        self.quota_model_key = None
 
     def toggle_quota_expanded(self) -> None:
         self.quota_expanded = not self.quota_expanded
@@ -487,7 +528,10 @@ class NavigationState:
 
     def enter(self) -> None:
         if not self.stack:
-            if self.reasoning_view or self.quota_view or self.history_open:
+            if self.reasoning_view or self.history_open:
+                return
+            if self.quota_view:
+                self.toggle_quota_effort()
                 return
             if self.period:
                 if self.selected_top_id:
@@ -542,6 +586,8 @@ class NavigationState:
         elif self.quota_view:
             self.quota_view = False
             self.quota_scroll = 0
+            self.quota_model_key = None
+            self.quota_effort_models.clear()
         elif self.period:
             self.selected_period = self.period
             self.period_offset = 0
@@ -674,6 +720,8 @@ class TelemetryBrowser:
             nav.cycle_reasoning_baseline()
         elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("r", "R"):
             nav.quota_refresh_requested = True
+        elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("e", "E"):
+            nav.toggle_quota_effort()
         elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("u", "U"):
             nav.cycle_reasoning_unit()
         elif nav.quota_view and not nav.stack and not nav.reasoning_view and key in ("b", "B"):
