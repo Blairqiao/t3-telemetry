@@ -101,17 +101,12 @@ def rows_for_fit(intervals: list[Interval]) -> list[FitRow]:
     rows = []
     buckets = {}
     for interval in intervals:
-        if interval.precise:
-            end = interval.end
-            bucket = end.replace(minute=end.minute // 30 * 30, second=0, microsecond=0)
-            if bucket not in buckets:
-                buckets[bucket] = FitRow()
-                rows.append(buckets[bucket])
-            row = buckets[bucket]
-        else:
-            row = FitRow()
-            rows.append(row)
-        row.add(interval)
+        end = interval.end
+        bucket = end.replace(minute=end.minute // 30 * 30, second=0, microsecond=0)
+        if bucket not in buckets:
+            buckets[bucket] = FitRow()
+            rows.append(buckets[bucket])
+        buckets[bucket].add(interval)
     return [row for row in rows if row.hours <= 6]
 
 
@@ -201,17 +196,50 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
     # Quota from an unpriced model cannot be explained by cost or elapsed time.
     cost_rows = [row for row in rows if not row.unpriced]
     priced = {model for row in rows for model in row.cost}
-    cost_models = sorted({model for row in cost_rows for model in row.cost})
     totals = Counter()
     support = Counter()
+    model_support = Counter()
     for row in rows:
         totals.update(row.tokens)
         support.update(key for key, count in row.tokens.items() if count > 0)
+        model_support.update({model for model, cost in row.cost.items() if cost > 0}
+                             | {model for (model, _), count in row.tokens.items() if count > 0})
     model_totals = Counter()
     kind_totals = Counter()
     for (model, kind), count in totals.items():
         model_totals[model] += count
         kind_totals[kind] += count
+
+    initial_rows = rows
+    initial_cost_rows = cost_rows
+    supported_models = {
+        model for model in (model_totals.keys() | priced)
+        if (model in extra_models
+            or (model_support[model] >= 3
+                and (model_totals[model] >= 100_000 or model not in model_totals)
+                and _solo_rows(model, initial_cost_rows if model in priced else initial_rows,
+                               priced=model in priced) >= 3))
+    }
+    filtered_rows = [
+        row for row in rows
+        if (set(row.cost) | {model for model, _ in row.tokens}) <= supported_models
+    ]
+    if len(filtered_rows) >= 5 and fsum(row.delta for row in filtered_rows) > 0:
+        rows = filtered_rows
+        cost_rows = [row for row in rows if not row.unpriced]
+        priced = {model for row in rows for model in row.cost}
+        totals = Counter()
+        support = Counter()
+        for row in rows:
+            totals.update(row.tokens)
+            support.update(key for key, count in row.tokens.items() if count > 0)
+        model_totals = Counter()
+        kind_totals = Counter()
+        for (model, kind), count in totals.items():
+            model_totals[model] += count
+            kind_totals[kind] += count
+
+    cost_models = sorted({model for row in cost_rows for model in row.cost})
     token_keys = sorted(key for key, count in totals.items()
                         if support[key] >= 3 and count >= 0.01 * model_totals[key[0]])
 
@@ -246,7 +274,7 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
             mix_weight = dollar.value * sum(mix[kind] * getattr(rate, kind) for kind in KINDS)
         elif per_mtok and model not in priced:
             mix_weight = sum(mix[kind] * estimate.value for kind, estimate in per_mtok.items())
-        solo = _solo_rows(model, cost_rows if model in priced else rows, priced=model in priced)
+        solo = _solo_rows(model, initial_cost_rows if model in priced else initial_rows, priced=model in priced)
         estimate = dollar or max(per_mtok.values(), key=lambda e: e.value, default=None)
         model_tokens = model_totals[model]
         models.append(ModelFit(model, dollar, per_mtok, mix_weight, None, None, solo,
