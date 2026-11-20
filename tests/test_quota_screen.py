@@ -295,10 +295,12 @@ def test_quota_page_navigation_keys_and_scrolling():
     assert nav.quota_view is True
     browser.handle_key("d")
     assert nav.quota_win == "5h"
-    browser.handle_key("TAB")
+    browser.handle_key("d")
     assert nav.quota_win == "weekly"
     browser.handle_key("a")
     assert nav.quota_win == "5h"
+    browser.handle_key("a")
+    assert nav.quota_win == "all"
     browser.handle_key("2")
     assert nav.home_provider == "claude" and nav.quota_view is True
     browser.handle_key("m")
@@ -614,4 +616,55 @@ def test_quota_model_selection_and_effort_toggle():
     assert nav.quota_view is False
     assert nav.quota_model_key is None
     assert len(nav.quota_effort_models) == 0
+
+
+def test_quota_tab_switches_provider_panels():
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    report = _sample_report(now)
+    effort = _sample_effort_report(now)
+    limits = [
+        LimitRow("antigravity_gemini_main", "antigravity", "Gemini - Main"),
+        LimitRow("claudeAgent", "claude", "Claude"),
+        LimitRow("codex", "codex", "Codex"),
+    ]
+
+    nav = NavigationState(quota_view=True)
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+
+    # Initial frame sets up families: Antigravity, Claude, Codex
+    _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    assert nav.quota_panel_families == ["Antigravity", "Claude", "Codex"]
+    assert nav.quota_panel_family == "Antigravity"
+    assert nav.quota_model_key == ("antigravity_gemini_main", "gemini", "5h", "gemini-4-hydrogen")
+
+    # TAB does NOT scroll quota_win; it switches to Claude panel
+    browser.handle_key("TAB")
+    assert nav.quota_win == "all"
+    assert nav.quota_panel_family == "Claude"
+    assert nav.quota_model_key == ("claudeAgent", "all", "weekly", "claude-opus-5-5")
+
+    # TAB again switches to Codex panel
+    browser.handle_key("TAB")
+    assert nav.quota_win == "all"
+    assert nav.quota_panel_family == "Codex"
+
+    # TAB wraps back to Antigravity
+    browser.handle_key("TAB")
+    assert nav.quota_panel_family == "Antigravity"
+    assert nav.quota_model_key == ("antigravity_gemini_main", "gemini", "5h", "gemini-4-hydrogen")
+
+    # Shift-Tab (SHIFT_TAB) switches in reverse: Antigravity -> Codex -> Claude -> Antigravity
+    browser.handle_key("SHIFT_TAB")
+    assert nav.quota_panel_family == "Codex"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.quota_panel_family == "Claude"
+    assert nav.quota_model_key == ("claudeAgent", "all", "weekly", "claude-opus-5-5")
+
+    # A and D continue to switch quota_win
+    browser.handle_key("d")
+    assert nav.quota_win == "5h"
+    _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
+    assert nav.quota_win == "5h"
+    browser.handle_key("a")
+    assert nav.quota_win == "all"
 

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from t3_telemetry.context_history import ContextHistoryStore
-from t3_telemetry.providers import provider_key
+from t3_telemetry.providers import provider_family, provider_key
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
 from t3_telemetry.usage import PERIODS, ChatModelHistory, PeriodWindow, offset_for, period_window
 
@@ -176,6 +176,8 @@ class NavigationState:
     quota_refresh_requested: bool = False
     quota_model_keys: list[tuple[str, str, str, str]] = field(default_factory=list)
     quota_model_key: tuple[str, str, str, str] | None = None
+    quota_panel_families: list[str] = field(default_factory=list)
+    quota_panel_family: str | None = None
     quota_effort_models: set[tuple[str, str, str, str]] = field(default_factory=set)
     reasoning_view: bool = False
     reasoning_scope: ReasoningScope | None = None
@@ -442,6 +444,7 @@ class NavigationState:
                 new_idx = max(0, min(len(self.quota_model_keys) - 1, idx + delta))
                 if new_idx != idx:
                     self.quota_model_key = self.quota_model_keys[new_idx]
+                    self.quota_panel_family = provider_family(self.quota_model_key[0])
                 else:
                     self.quota_scroll = max(0, min(self.quota_max_scroll, self.quota_scroll + delta))
             else:
@@ -468,6 +471,38 @@ class NavigationState:
         self.quota_win = windows[(idx + delta) % len(windows)]
         self.quota_scroll = 0
         self.quota_model_key = None
+        self.quota_panel_family = None
+
+    def cycle_quota_panel(self, delta: int = 1) -> None:
+        if self.home_provider != "all":
+            providers = ("all", "claude", "codex", "antigravity")
+            idx = providers.index(self.home_provider) if self.home_provider in providers else 0
+            self.home_provider = providers[(idx + delta) % len(providers)]
+            self.quota_scroll = 0
+            self.quota_model_key = None
+            self.quota_panel_family = None
+            return
+
+        if not self.quota_panel_families:
+            return
+
+        cur_fam = self.quota_panel_family
+        if cur_fam not in self.quota_panel_families:
+            if self.quota_model_key:
+                fam = provider_family(self.quota_model_key[0])
+                cur_fam = fam if fam in self.quota_panel_families else self.quota_panel_families[0]
+            else:
+                cur_fam = self.quota_panel_families[0]
+
+        idx = self.quota_panel_families.index(cur_fam)
+        new_fam = self.quota_panel_families[(idx + delta) % len(self.quota_panel_families)]
+        self.quota_panel_family = new_fam
+
+        matching_models = [k for k in self.quota_model_keys if provider_family(k[0]) == new_fam]
+        if matching_models:
+            self.quota_model_key = matching_models[0]
+        else:
+            self.quota_model_key = None
 
     def toggle_quota_expanded(self) -> None:
         self.quota_expanded = not self.quota_expanded
@@ -522,7 +557,7 @@ class NavigationState:
         elif self.reasoning_view:
             return
         elif self.quota_view:
-            self.cycle_quota_win(-1 if reverse else 1)
+            self.cycle_quota_panel(-1 if reverse else 1)
         elif not self.period:
             self.home_focus = "threads" if self.home_focus == "usage" else "usage"
 
@@ -587,6 +622,7 @@ class NavigationState:
             self.quota_view = False
             self.quota_scroll = 0
             self.quota_model_key = None
+            self.quota_panel_family = None
             self.quota_effort_models.clear()
         elif self.period:
             self.selected_period = self.period
