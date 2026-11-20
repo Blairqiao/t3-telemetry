@@ -57,7 +57,8 @@ def effort_cells(report: ReasoningReport | None, unit: str, measure: str) -> dic
             provider_top[entry.provider] = max(top, provider_top.get(entry.provider, top))
             cell = ratio_cell(top)
         elif entry.levels:
-            cell = Text(entry.levels[0].level if len(entry.levels) == 1 else "no base", style="dim")
+            cell = (Text(entry.levels[0].level, style="bold bright_white") if len(entry.levels) == 1
+                    else Text("no base", style="dim"))
         else:
             continue
         cells[entry.provider, entry.model] = cell
