@@ -2238,7 +2238,7 @@ def kind_rows(tokens: TokenBreakdown | None, cost: CostBreakdown | None, measure
     return content
 
 
-def _inspector_breakdown_lines(tokens, cost, measure: str, width: int, thinking: int) -> list[Text]:
+def _inspector_breakdown_lines(tokens, cost, measure: str, width: int) -> list[Text]:
     values = _kind_values_of(tokens, cost, measure)
     token_total = getattr(tokens, "total", None)
     if token_total is None:
@@ -2255,11 +2255,8 @@ def _inspector_breakdown_lines(tokens, cost, measure: str, width: int, thinking:
         total = Text.assemble(
             ("Total tokens ", "dim"), tokens_text, (" / est. " if priced else " / ", "dim"), cost_text,
         )
-    lines = [total, kind_bar_line(values, width),
-             *_kind_legend_lines(values, measure, width, detailed=False, marker="■")]
-    if thinking:
-        lines.append(Text(f"Output includes {format_tokens(thinking)} thinking tokens", style="dim"))
-    return lines
+    return [total, kind_bar_line(values, width),
+            *_kind_legend_lines(values, measure, width, detailed=False, marker="■")]
 
 
 def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: str, width: int, now: datetime) -> Text:
@@ -2350,23 +2347,8 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     info.append(f" · steps {child.rollup_metrics.step_count} · {format_duration(child.rollup_metrics.duration_seconds)}", style="dim")
     stats = stats_for_node(child)
     content = [title, model, info, reasoning_line(child.model, child.thinking_level), Text("")]
-    content.extend(_inspector_breakdown_lines(stats.tokens, stats.cost, measure, iw, stats.thinking_tokens))
+    content.extend(_inspector_breakdown_lines(stats.tokens, stats.cost, measure, iw))
     return boxed(content, width, title="Inspector", note="rollup", height=height)
-
-
-def model_history_lines(history, model: str | None, family: str | None, width: int) -> list[Text]:
-    lines = [Text("Model history", style="bold")]
-    if history and history.providers:
-        for provider in history.providers:
-            models = dict.fromkeys(split_model_reasoning(name)[0] or name
-                                   for name in history.models_by_provider.get(provider, ()))
-            label = f"{family_label(provider)}: " + (", ".join(models) if models else "unknown model")
-            lines.extend(Text(part) for part in wrap_cells(label, width))
-    else:
-        model = split_model_reasoning(model)[0]
-        label = f"Current: {model or family}" if model or family else "No model history recorded"
-        lines.extend(Text(part, style="dim") for part in wrap_cells(label, width))
-    return lines
 
 
 def inspector_lines(
@@ -2382,10 +2364,9 @@ def inspector_lines(
     width: int,
     height: int,
     now: datetime,
-    history=None,
-    show_history: bool = False,
+    last_active: str | None = None,
 ) -> list[Text]:
-    """Thread usage inspector card (boxed to height lines)."""
+    """Render the Inspector at its content height, up to the available rows."""
     iw = max(0, width - 4)
     content: list[Text] = []
 
@@ -2401,56 +2382,35 @@ def inspector_lines(
     content.append(line2)
     content.append(reasoning_line(model, reasoning))
 
-    # 3. Status word styled with get_status_style(status) + dim " · created {created}"
-    #    (from created_at ISO: datetime.fromisoformat(created_at.replace("Z","+00:00")) formatted %b %d;
-    #     skipped when missing or unparseable) + dim " · active {format_ago(usage.last_ts, now)}" when usage has last_ts.
-    line3 = Text()
-    if status:
-        line3.append(status, style=get_status_style(status))
+    metadata = Text(no_wrap=True)
     if created_at:
         try:
             dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            created_str = dt.strftime("%b %d")
-            sep = " · " if line3.plain else ""
-            line3.append(f"{sep}created {created_str}", style="dim")
+            metadata.append(f"created {dt:%b %d} · ", style="dim")
         except (ValueError, TypeError):
             pass
-    last_ts = getattr(usage, "last_ts", None) if usage is not None else None
-    if last_ts is not None:
-        ago_str = format_ago(last_ts, now)
-        sep = " · " if line3.plain else ""
-        line3.append(f"{sep}active {ago_str}", style="dim")
-    line3.no_wrap = True
-    content.append(line3)
-
-    # 4. A blank line
-    content.append(Text(""))
+    last_ts = getattr(usage, "last_ts", None)
+    if last_active and last_ts is None:
+        try:
+            last_ts = datetime.fromisoformat(last_active)
+        except ValueError:
+            pass
+    running = status == "running"
+    ago = "now" if running else format_ago(last_ts, now)
+    metadata.append(f"active {ago}", style=CHART_AQUA if running else "dim")
+    if usage is not None:
+        steps = getattr(usage, "steps", 0) or 0
+        metadata.append(f" · steps {steps:,}", style="dim")
+    content.append(metadata)
 
     if usage is None:
         content.append(Text("No usage recorded", style="italic dim"))
     else:
         tokens = getattr(usage, "tokens", None) or TokenBreakdown()
         cost = getattr(usage, "cost", None) or CostBreakdown()
-        content.extend(_inspector_breakdown_lines(tokens, cost, measure, iw, getattr(usage, "thinking_tokens", 0)))
+        content.extend(_inspector_breakdown_lines(tokens, cost, measure, iw))
 
-        steps = getattr(usage, "steps", 0) or 0
-        steps_str = f"{steps:,}"
-        steps_row = Text()
-        steps_row.append("Steps")
-        pad = max(1, iw - 5 - len(steps_str))
-        steps_row.append(" " * pad)
-        steps_row.append(steps_str)
-        steps_row.no_wrap = True
-        content.append(steps_row)
-
-    if history is not None or show_history:
-        history_lines = model_history_lines(history, model, family, iw)
-        budget = max(0, height - 2 - len(content))
-        if len(history_lines) > budget and budget:
-            history_lines = [*history_lines[:budget - 1], Text("…", style="dim")]
-        content.extend(history_lines[:budget])
-
-    return boxed(content, width, title="Inspector", note="lifetime", focused=False, height=height)
+    return boxed(content, width, title="Inspector", note="lifetime", height=min(height, len(content) + 2))
 
 
 ORDERED_TIMELINE_KINDS = [

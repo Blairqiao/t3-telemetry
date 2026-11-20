@@ -834,27 +834,33 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
         return []
     focused = nav.home_focus == "threads"
     list_w, list_h, iw, ih = inspector_layout(width, height, nav.inspector)
+    stacked = list_h < height
+    details = []
+    if ih:
+        chat = next((c for c in chats if c.thread_id == nav.selected_id), None)
+        if chat is None:
+            details = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector")
+        else:
+            selected = node if node is not None and node.thread_id == chat.thread_id else None
+            status = selected.status if selected else _chat_status(snapshot, chat)
+            details = inspector_lines(
+                title=chat.title, status=status, model=selected.model if selected else chat.model,
+                family=family_label(chat.provider), reasoning=selected.thinking_level if selected else chat.reasoning,
+                created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None,
+                measure=nav.measure, width=iw, height=ih, now=now or datetime.now(timezone.utc),
+                last_active=chat.last_active,
+            )
+        if stacked:
+            list_h = height - len(details)
     visible = max(0, list_h - 2)
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
     rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing)
     note = activity_range_label(nav.list_scroll, min(visible, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
     title = Text(f"Chats {len(chats)}" if usage is not None else "Chats", style="bold cyan" if focused else "dim")
     listing = boxed(rows, list_w, title=title, note=note, focused=focused, height=list_h)[:list_h]
-    if not ih:
+    if not details:
         return listing
-    chat = next((c for c in chats if c.thread_id == nav.selected_id), None)
-    if chat is None:
-        details = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=ih)
-    else:
-        selected = node if node is not None and node.thread_id == chat.thread_id else None
-        details = inspector_lines(
-            title=chat.title, status=_chat_status(snapshot, chat), model=selected.model if selected else chat.model,
-            family=family_label(chat.provider), reasoning=selected.thinking_level if selected else chat.reasoning,
-            created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None,
-            measure=nav.measure, width=iw, height=ih, now=now or datetime.now(timezone.utc),
-            history=chat.history, show_history=True,
-        )
-    if list_h < height:
+    if stacked:
         return details + listing
     return hstack([listing, details], [list_w, iw], gap=1)
 

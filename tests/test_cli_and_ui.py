@@ -2802,7 +2802,8 @@ def test_home_chats_inspector():
     list_index = next(i for i, line in enumerate(stacked) if "Chats" in line)
     listing = stacked[list_index]
     assert "Inspector" not in listing
-    assert any(line.startswith("╭") and "Inspector" in line for line in stacked[:list_index])
+    inspector_index = next(i for i, line in enumerate(stacked) if line.startswith("╭") and "Inspector" in line)
+    assert list_index - inspector_index <= 10
     nav.move(1)
     assert "Chat 1" in render(160).split("Inspector", 1)[1]
     assert "Chat 1" in render(106).split("Inspector", 1)[1].split("Chats", 1)[0]
@@ -2821,6 +2822,7 @@ def test_home_header_and_inspector_count_t3_active_threads_as_running():
     from types import SimpleNamespace
     from t3_telemetry.cli import _chats_body, _home_header
     from t3_telemetry.tui import NavigationState
+    from t3_telemetry.ui import CHART_AQUA
 
     now = datetime(2026, 11, 4, 15, 30, tzinfo=timezone.utc)
     roots = [SimpleNamespace(thread_id="c1", title="Busy chat", default_provider="claudeAgent", model="claude-opus-5-5",
@@ -2836,9 +2838,15 @@ def test_home_header_and_inspector_count_t3_active_threads_as_running():
     nav = NavigationState(selected_id="c1")
     assert "1 running" in _home_header(roots, None, nav, snapshot, now, 120).plain
     from t3_telemetry.tui import home_chats
-    lines = _chats_body(home_chats(roots), nav, 12, 140, snapshot, usage=None, now=now)
-    inspector = "\n".join(line.plain for line in lines)
-    assert "running" in inspector and "active ·" not in inspector
+    chats = home_chats(roots)
+    lines = _chats_body(chats, nav, 12, 140, snapshot, usage=None, now=now)
+    active = next(line for line in lines if "active now" in line.plain)
+    style = active.get_style_at_offset(Console(), active.plain.index("active now"))
+    assert style.color == Console().get_style(CHART_AQUA).color and not style.dim
+    nav.selected_id = "c2"
+    lines = _chats_body(chats, nav, 12, 140, snapshot, usage=None, now=now)
+    inactive = next(line for line in lines if "active —" in line.plain)
+    assert inactive.get_style_at_offset(Console(), inactive.plain.index("active —")).dim
 
 
 def test_run_quota_poll_records_new_rows_per_round(tmp_path, monkeypatch):
