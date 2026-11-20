@@ -491,14 +491,13 @@ def test_home_footer_keys():
     nav_usage = NavigationState(home_focus="usage")
     assert _footer_line(nav_usage, None, 140).plain == "Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  $ cost  q quit"
 
-    # 2. Chats focused, T3 at width 140 (shows inspector) and width 90 (omits inspector)
+    # 2. The inspector toggle is available for side-by-side and stacked layouts.
     nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
     assert foot_140 == "Tab usage  E/Enter open  W/S move  I inspector  5 quota  1-4 provider  $ cost  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
-    assert "I inspector" not in foot_90
-    assert foot_90 == "Tab usage  E/Enter open  W/S move  5 quota  1-4 provider  $ cost  q quit"
+    assert foot_90 == foot_140
 
 
 
@@ -2300,9 +2299,11 @@ def test_activity_tab_body_detailed_at_120_and_compact_at_60():
     for item in body_60:
         c_60.print(item)
     out_60 = c_60.export_text()
-    assert "Cache hit" not in out_60
-    assert "Out" not in out_60
-    assert "Tokens" in out_60
+    listing, preview = out_60.split("Preview", 1)
+    assert "Cache hit" not in listing
+    assert "Out" not in listing
+    assert "Tokens" in listing
+    assert "Cache hit" in preview and "Total" in preview
 
 
 
@@ -2794,11 +2795,16 @@ def test_home_chats_inspector():
     assert "opus-5.5" in wide and "[claude" not in wide
     assert "Inspector" in wide and "Cache hit" in wide
     assert "T3" in wide and "of" in wide
-    assert "Inspector" not in render(100)
+    stacked = render(106).splitlines()
+    listing = next(line for line in stacked if "Chats" in line)
+    assert "Inspector" not in listing
+    assert any(line.startswith("╭") and "Inspector" in line for line in stacked)
     nav.move(1)
     assert "Chat 1" in render(160).split("Inspector", 1)[1]
+    assert "Chat 1" in render(106).split("Inspector", 1)[1]
     nav.inspector = False
     assert "Inspector" not in render(160)
+    assert "Inspector" not in render(106)
     usage.external.append(ExternalChat("session:cli", "Outside chat", "CLI", "Claude", None, None))
     nav.inspector = True
     nav.selected_id = "session:cli"

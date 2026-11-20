@@ -92,6 +92,7 @@ from t3_telemetry.screen_common import (
     _breadcrumb,
     _fit,
     _usage_label,
+    inspector_layout,
     provider_tabs_title as _provider_tabs_title,
 )
 from t3_telemetry.session_screens import (
@@ -772,13 +773,11 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = f"{tabs}  Tab activity  {money}  {models}  Esc back  q quit"
         elif screen.focus == "subagents":
             tabs = "1-3 tab" if node.subagents else "1-2 tab"
-            preview = "  I preview" if max(10, width - 4) >= 110 else ""
-            keys = f"{tabs}  Tab overview  W/S move  E/Enter open subagent{preview}  {money}  Esc back  q quit"
+            keys = f"{tabs}  Tab overview  W/S move  E/Enter open subagent  I preview  {money}  Esc back  q quit"
         else:
             tabs = "1-3 tab" if node.subagents else "1-2 tab"
             next_tab = "subagents" if node.subagents else "overview"
-            preview = "  I preview" if max(10, width - 4) >= 110 else ""
-            keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details{preview}  {money}  Esc back  q quit"
+            keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details  I preview  {money}  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
         models = "M confident" if nav.quota_expanded else "M all"
         action = "W/S model  E effort" if nav.quota_model_keys else "W/S scroll"
@@ -796,8 +795,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         if nav.home_focus == "usage":
             keys = f"Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  {money}  q quit"
         else:
-            inspector = "  I inspector" if width - 4 >= INSPECTOR_MIN_WIDTH else ""
-            keys = f"Tab usage  E/Enter open  W/S move{inspector}  5 quota  1-4 provider  {money}  q quit"
+            keys = f"Tab usage  E/Enter open  W/S move  I inspector  5 quota  1-4 provider  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -835,30 +833,30 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
     if height <= 0:
         return []
     focused = nav.home_focus == "threads"
-    split = nav.inspector and width >= INSPECTOR_MIN_WIDTH
-    list_w = round(width * INSPECTOR_SHARE) if split else width
-    visible = max(0, height - 2)
+    list_w, list_h, iw, ih = inspector_layout(width, height, nav.inspector)
+    visible = max(0, list_h - 2)
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
     rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing)
     note = activity_range_label(nav.list_scroll, min(visible, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
     title = Text(f"Chats {len(chats)}" if usage is not None else "Chats", style="bold cyan" if focused else "dim")
-    left = boxed(rows, list_w, title=title, note=note, focused=focused, height=height)[:height]
-    if not split:
-        return left
-    iw = width - list_w - 1
+    listing = boxed(rows, list_w, title=title, note=note, focused=focused, height=list_h)[:list_h]
+    if not ih:
+        return listing
     chat = next((c for c in chats if c.thread_id == nav.selected_id), None)
     if chat is None:
-        right = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=height)
+        details = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=ih)
     else:
         selected = node if node is not None and node.thread_id == chat.thread_id else None
-        right = inspector_lines(
+        details = inspector_lines(
             title=chat.title, status=_chat_status(snapshot, chat), model=selected.model if selected else chat.model,
             family=family_label(chat.provider), reasoning=selected.thinking_level if selected else chat.reasoning,
             created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None,
-            measure=nav.measure, width=iw, height=height, now=now or datetime.now(timezone.utc),
+            measure=nav.measure, width=iw, height=ih, now=now or datetime.now(timezone.utc),
             history=chat.history, show_history=True,
         )
-    return hstack([left, right[:height]], [list_w, iw], gap=1)[:height]
+    if list_h < height:
+        return listing + details
+    return hstack([listing, details], [list_w, iw], gap=1)
 
 
 def _home_model_label(chat, width: int | None = None) -> Text:
@@ -1039,8 +1037,6 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     return line
 
 
-INSPECTOR_MIN_WIDTH = 110
-INSPECTOR_SHARE = 0.6
 CARDS_MIN_WIDTH = 96
 CHATS_MIN_LINES = 8
 

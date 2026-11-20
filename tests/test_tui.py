@@ -1566,6 +1566,7 @@ def test_focus_switch_preserves_table_capacity_and_section_rules():
 def test_activity_tab_full_height_and_tab_strip():
     node = _activity_node(n_steps=20, n_children=5)
     nav = _open_overview(node)
+    nav.inspector = False
     # 1. On Activity tab at height 30, activity list fills body and shows 1–20 of 20
     nav.current_screen.focus = "activity"
     lines_act = _render_lines(node, nav, 30, 100)
@@ -2411,7 +2412,7 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 140).plain == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  G split  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  5 quota  1-4 provider  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  I inspector  5 quota  1-4 provider  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
@@ -2422,12 +2423,12 @@ def test_footer_line_cost_and_split():
 
     # Overview screens: with subagents, focus == "activity"
     nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I preview  $ cost  Esc back  q quit"
     assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I preview  $ cost  Esc back  q quit"
 
     # Overview screens: with subagents, focus == "subagents"
     nav_detail.stack = [ScreenState(node_id="p1", focus="subagents")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I preview  $ cost  Esc back  q quit"
     assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I preview  $ cost  Esc back  q quit"
 
     # Overview screens: without subagents
