@@ -2235,7 +2235,6 @@ def test_store_workers_are_nonblocking_and_join_before_close(tmp_path, monkeypat
 
     started = threading.Event()
     release = threading.Event()
-    reader_started = threading.Event()
     calls = []
     closed = []
     real_store = cli.TelemetryStore
@@ -2255,16 +2254,16 @@ def test_store_workers_are_nonblocking_and_join_before_close(tmp_path, monkeypat
             assert release.wait(2)
 
     def reader(store, snapshot):
-        reader_started.set()
-        assert release.wait(2)
+        assert release.is_set()
         reader_finished.set()
         raise OSError("test")
 
     class Adapter(ScriptedAdapter):
         def read_key(self, timeout):
-            assert started.wait(1) and reader_started.wait(1)
+            assert started.wait(1)
             if len(self.actions) == 1:
                 assert len(calls) == 1
+                assert not reader_finished.is_set()
                 release.set()
             return super().read_key(timeout)
 
@@ -2654,6 +2653,7 @@ def test_home_lists_outside_chats_with_origin_and_lifetime(tmp_path):
 
 def test_live_loop_opens_outside_chat_from_home(tmp_path: Path):
     from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, TurnRecord, utc_iso
+    from t3_telemetry.usage import UsageCache, build_store_usage_report
     from datetime import datetime, timezone
 
     setup_test_db(tmp_path / "statev2.sqlite").close()
@@ -2668,12 +2668,14 @@ def test_live_loop_opens_outside_chat_from_home(tmp_path: Path):
         StepRecord("claude:sub", "b", ts, output_tokens=600),
     ])
     store.upsert_turns([TurnRecord("claude:cli", "t1", started_at=ts, prompt="refactor the terminal")])
+    report = build_store_usage_report(store, datetime.now(timezone.utc))
     store.close()
 
     args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "--t3-dir", str(tmp_path), "--interval", "0.01"])
     capture = CaptureLive()
     adapter = ScriptedAdapter([None, "ENTER", "TAB", "TAB", "ENTER", "q"])
-    run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture)
+    run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture,
+                  _usage_cache=UsageCache(reader=lambda *_: report))
 
     def render(frame):
         buf = io.StringIO()

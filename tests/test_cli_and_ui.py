@@ -725,6 +725,7 @@ def test_event_loop_same_root_build_reuse(
 
 def test_event_loop_unchanged_poll_no_redraw(synthetic_t3_dir: Path):
     from t3_telemetry.quota_report import QuotaCache
+    from t3_telemetry.usage import UsageCache
 
     args = build_parser().parse_args(["--no-store", "--t3-dir", str(synthetic_t3_dir), "--interval", "1.0"])
     capture = CaptureLive()
@@ -739,7 +740,7 @@ def test_event_loop_unchanged_poll_no_redraw(synthetic_t3_dir: Path):
     adapter = ScriptedAdapter([None, None])
     code = run_live_loop(
         args, _adapter=adapter, _clock=clock, _max_iterations=2, _live_cls=lambda **kw: capture,
-        _quota_cache=QuotaCache()
+        _quota_cache=QuotaCache(), _usage_cache=UsageCache(reader=lambda *_: None)
     )
     assert code == 0
     # Redrawn on poll 1, but poll 2 has identical data so no redundant redraw

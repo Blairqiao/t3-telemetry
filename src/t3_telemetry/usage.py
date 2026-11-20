@@ -79,9 +79,10 @@ class UsageStats:
     provider_models: dict[str, dict[str, ModelUsage]] = field(default_factory=dict)
 
     def add(self, model: str | None, when: datetime | None, input: int, cache_read: int,
-            cache_write: int, output: int, subagent: bool, *, family: str = "Other", thinking: int = 0) -> None:
+            cache_write: int, output: int, subagent: bool, *, family: str = "Other", thinking: int = 0,
+            cost: CostBreakdown | None = None) -> None:
         self.tokens.add_counts(input, cache_read, cache_write, output)
-        c = step_cost(model, when, input, cache_read, cache_write, output)
+        c = cost if cost is not None else step_cost(model, when, input, cache_read, cache_write, output)
         self.cost.add(c)
         self.provider_tokens.setdefault(family, TokenBreakdown()).add_counts(input, cache_read, cache_write, output)
         self.provider_cost.setdefault(family, CostBreakdown()).add(c)
@@ -555,10 +556,12 @@ def build_period(window: PeriodWindow, steps: Sequence[UsageStep], provider: str
         if target_family is not None and step.family != target_family:
             continue
         usage.stats.add(step.model, step.t, *step.counts, subagent=step.subagent,
-                        family=step.family, thinking=step.thinking)
+                        family=step.family, thinking=step.thinking, cost=step.cost)
         _add_to_period(usage, bisect_right(utc_starts, step.t) - 1, step.family,
                        "Subagents" if step.subagent else "Main", step.counts, step.cost)
-        row, families = rows.setdefault(step.row_id, (ThreadUsage(step.row_id, step.title, step.status, [], TokenBreakdown()), set()))
+        if step.row_id not in rows:
+            rows[step.row_id] = (ThreadUsage(step.row_id, step.title, step.status, [], TokenBreakdown()), set())
+        row, families = rows[step.row_id]
         row.tokens.add_counts(*step.counts)
         row.cost.add(step.cost)
         row.thinking_tokens += step.thinking
@@ -647,7 +650,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         if sum(counts):
             life_families.add(family)
         lifetime_stats.add(model, t, *counts, subagent=is_subagent, family=family,
-                           thinking=thinking)
+                           thinking=thinking, cost=cost)
         steps.append(UsageStep(
             t=t, family=family, row_id=row_id, title=title, status=status,
             subagent=is_subagent, model=model, counts=counts, cost=cost, thinking=thinking,
@@ -682,8 +685,8 @@ class UsageCache:
     """Rebuild the usage report at most every ``max_age`` seconds.
 
     A failed read is also held for ``max_age`` so a broken database is not re-read on
-    every poll. With ``background=True``, refreshes after the first successful report
-    run on a daemon thread and ``get`` returns the previous report until it finishes.
+    every poll. With ``background=True``, refreshes run on a daemon thread and
+    ``get`` returns the previous report, if any, until it finishes.
     """
 
     def __init__(self, max_age: float = 5.0, clock: Callable[[], float] = clock_time.monotonic,
@@ -701,9 +704,8 @@ class UsageCache:
     def get(self, t3_dir: Path, snapshot: T3StateSnapshot, force: bool = False) -> UsageReport | None:
         with self._lock:
             stale = force or self.built_at is None or self.clock() - self.built_at >= self.max_age
-            have_report = self.report is not None
         if stale:
-            if self.background and have_report:
+            if self.background:
                 self._start_worker(t3_dir, snapshot)
             else:
                 self._refresh(t3_dir, snapshot)

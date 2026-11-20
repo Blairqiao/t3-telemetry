@@ -6,6 +6,7 @@
 # https://aitokenprice.com/pricing/gpt-6 (third-party, verify).
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import lru_cache
 import re
 
 # Display order everywhere (bars, legends, tables): the prompt kinds, then output.
@@ -34,8 +35,11 @@ class CostBreakdown:
         return self.input + self.cache_read + self.cache_write + self.output
 
     def add(self, other: "CostBreakdown") -> None:
-        for kind in (*KINDS, "unpriced_tokens"):
-            setattr(self, kind, getattr(self, kind) + getattr(other, kind))
+        self.input += other.input
+        self.cache_read += other.cache_read
+        self.cache_write += other.cache_write
+        self.output += other.output
+        self.unpriced_tokens += other.unpriced_tokens
 
 
 _TABLE: dict[str, list[tuple[date | None, Rate]]] = {
@@ -115,6 +119,7 @@ _MODEL_ALIASES: dict[str, str] = {
 }
 
 
+@lru_cache(maxsize=512)
 def model_key(model: str | None) -> str | None:
     if not model or model.startswith("<"):
         return None
