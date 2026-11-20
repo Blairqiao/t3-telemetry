@@ -69,18 +69,25 @@ def test_overview_geometry_and_graph_growth():
     from t3_telemetry.session_screens import _overview_body
 
     thread = node()
+    thread.status = "running"
+    thread.updated_at = "2026-11-19T15:20:00Z"
+    thread.thinking_level = "high"
     nav = NavigationState(stack=[ScreenState(thread.thread_id)])
-    for width in (80, 109, 110, 120):
+    for width in (56, 75, 76, 106, 116):
         graph_heights = []
-        for height in (20, 30, 40, 60):
+        for height in (20, 30, 40, 57):
             lines = _overview_body(thread, nav, nav.stack[-1], [], height, width, width + 4)
             assert len(lines) == height
             assert all(line.cell_len == width for line in lines)
             text = [line.plain for line in lines]
-            assert any("Usage" in line for line in text)
+            usage_heading = next(line for line in text if "Usage" in line)
             assert any("Context" in line for line in text)
             assert any("Providers & models" in line for line in text)
-            assert any("About" in line for line in text) == (width >= 110)
+            assert any("About" in line for line in text)
+            assert ("About" in usage_heading) == (width >= 76)
+            if width == 106:
+                assert any("Thinking" in line for line in text)
+            assert any(thread.updated_at in line for line in text)
             graph_start = next(i for i, line in enumerate(text) if "Context" in line and line.startswith("╭"))
             provider_start = next(i for i, line in enumerate(text) if "Providers & models" in line)
             graph_heights.append(provider_start - graph_start)

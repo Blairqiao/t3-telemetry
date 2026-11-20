@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from rich import box
-from rich.console import Group
+from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -238,6 +238,22 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
                 headline=headline, legend=legend, spare=spare)
 
 
+def _about_lines(node: ThreadTelemetryNode, width: int) -> list[Text]:
+    model = model_pill(node.model, node.provider)
+    model.append(" · ", style="dim")
+    model.append(node.thinking_level or "unknown", style="bold bright_white" if node.thinking_level else "dim")
+    model.append(f" · {node.driver}", style="dim")
+    status = Text()
+    status.append(node.status.upper(), style=get_status_style(node.status))
+    status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")
+    limit = node.context_limit or node.context_max_tokens
+    used = format_tokens(node.context_used_tokens)
+    context = f"Context {used} / {format_tokens(limit)} ({node.context_pct:.0f}%)" if limit else f"Context {used} / unknown"
+    steps = Text(f"Steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}")
+    console = Console(width=width)
+    return [line for field in (model, status, steps, Text(context)) for line in field.wrap(console, width)]
+
+
 def _overview_body(
     node: ThreadTelemetryNode,
     nav: NavigationState,
@@ -249,38 +265,36 @@ def _overview_body(
 ) -> list:
     stats = stats_for_node(node)
     syncing = node.store_state == "syncing"
-    wide = inner_width >= 110
-    usage_width = round((inner_width - 1) * 0.6) if wide else inner_width
+    side_by_side = inner_width >= 76
+    usage_width = round((inner_width - 1) * 0.58) if side_by_side else inner_width
+    about_width = inner_width - usage_width - 1 if side_by_side else inner_width
     content_width = max(1, usage_width - 4)
+    about = _about_lines(node, max(1, about_width - 4))
+    usage = build_scopes_summary(node, width=content_width, measure=nav.measure,
+                                 thinking_min_width=52 if side_by_side else 76)
+    if side_by_side:
+        # About only needs extra rows when it exceeds the compact Usage panel.
+        about_extra = max(0, len(about) - len(usage) - int(not syncing))
+    else:
+        about_extra = len(about) + 2
     graph_width = max(1, inner_width - 4)
     graph_min = context_graph_min_height(node, graph_width, 3)
     graph_full = max(graph_min, len(context_graph_lines(node, graph_width, 3)))
     legend_count = len(breakdown_lines(stats, nav.measure, content_width, scope="this chat's", headline_on=False, legend="compact")) - 1
-    alloc = _overview_budget(inner_height, stats, legend_count, graph_min, graph_full,
+    alloc = _overview_budget(inner_height - about_extra, stats, legend_count, graph_min, graph_full,
                              graph_full, len(node.subagents), bool(node.context_samples), syncing,
                              expanded=nav.models_expanded)
-    usage = build_scopes_summary(node, width=content_width, measure=nav.measure)
     if not syncing:
         usage += breakdown_lines(stats, nav.measure, content_width, scope="this chat's",
                                  headline_on=alloc["headline"],
                                  legend="compact" if alloc["legend"] else "none")
-    if wide:
-        about_width = inner_width - usage_width - 1
-        model = model_pill(node.model, node.provider)
-        model.append(" · ", style="dim")
-        model.append(node.thinking_level or "unknown", style="bold bright_white" if node.thinking_level else "dim")
-        model.append(f" · {node.driver}", style="dim")
-        status = Text(node.status.upper(), style=get_status_style(node.status))
-        status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")
-        limit = node.context_limit or node.context_max_tokens
-        context = f"Context {format_tokens(node.context_used_tokens)} / {format_tokens(limit)} ({node.context_pct:.0f}%)" if limit else f"Context {format_tokens(node.context_used_tokens)} / unknown"
-        about = [model, status, Text(f"Steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}"), Text(context)]
+    if side_by_side:
         usage_height = max(len(usage), len(about)) + 2
         top = hstack([boxed(usage, usage_width, title="Usage", height=usage_height),
                       boxed(about, about_width, title="About", height=usage_height)],
                      [usage_width, about_width])
     else:
-        top = boxed(usage, usage_width, title="Usage")
+        top = boxed(usage, usage_width, title="Usage") + boxed(about, about_width, title="About")
     if syncing:
         providers = [Text("syncing…", style="dim")]
     else:

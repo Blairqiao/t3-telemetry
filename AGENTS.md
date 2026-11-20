@@ -16,6 +16,7 @@ Always follow [.agent-docs/CONTEXT.md](/.agent-docs/CONTEXT.md) for binding defi
 
 ## 2. TUI Architecture & Live Loop Discipline
 
+- **Reference terminal size**: Design and verify TUI layouts at 110 columns × 61 rows. Also check a narrower terminal when changing responsive layout.
 - **`_browser_frame` argument compatibility**: In [/src/t3_telemetry/cli.py](/src/t3_telemetry/cli.py), `_browser_frame(...)` is invoked across multiple event loop paths (periodic deadline refresh, keypress handling, terminal resize) and across various screen states (Home, Session Detail, Quota, Reasoning, Period).
   - `_browser_frame` MUST accept `**extra: Any` and support backward-compatible argument aliases (such as `quota_effort`, `period_effort`, and `effort`).
   - Never allow strict keyword constraints on `_browser_frame` that crash the live event loop with `TypeError: _browser_frame() got an unexpected keyword argument` when screen metrics or cache parameters are modified.
