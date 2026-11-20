@@ -215,8 +215,8 @@ def _find_effort_entry(
 
 
 def _effort_ratio_text(ratio: float) -> Text:
-    color = "green" if ratio < 0.95 else "bright_red" if ratio >= 1.5 else "yellow" if ratio > 1.05 else "bright_white"
-    return Text(f"{ratio:.2f}×", style=f"bold {color}")
+    color = "green" if ratio < 0.95 else "red" if ratio >= 1.5 else "yellow" if ratio > 1.05 else "grey70"
+    return Text(f"{ratio:.2f}×", style=color)
 
 
 def _model_effort_cell(
