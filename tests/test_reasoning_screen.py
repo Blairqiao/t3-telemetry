@@ -1,10 +1,12 @@
-"""Tests for Tab 6 (Reasoning) screen, ReasoningCache, and TUI navigation."""
+"""Tests for calendar effort detail, ReasoningCache, and TUI navigation."""
 
 from __future__ import annotations
 
 import io
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from dataclasses import replace
+from threading import Event
 
 import pytest
 from rich.console import Console
@@ -15,16 +17,11 @@ from t3_telemetry.reasoning_report import (
     ModelReasoningComparison,
     ReasoningCache,
     ReasoningReport,
+    ReasoningScope,
     build_reasoning_report,
 )
-from t3_telemetry.reasoning_screen import (
-    ReasoningModelEntry,
-    _build_models_table,
-    _model_detail_lines,
-    _reasoning_body,
-    reasoning_frame,
-    reasoning_model_entries,
-)
+from t3_telemetry.reasoning_screen import _model_detail_lines, reasoning_frame
+from t3_telemetry.usage import period_window
 from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
 from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter
 
@@ -152,218 +149,90 @@ def _sample_report(now: datetime) -> ReasoningReport:
     )
 
 
-def test_reasoning_cache_sync_and_invalidation(tmp_path: Path):
+def test_reasoning_cache_sync_and_invalidation():
     now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
-    calls = 0
+    scope = ReasoningScope(now - timedelta(days=7), now, "codex", "gpt-6.2-sol")
     tick = 100.0
+    calls = []
 
-    def reader(days=14, baseline="medium", provider="all") -> ReasoningReport:
-        nonlocal calls
-        calls += 1
-        return ReasoningReport(
-            generated_at=now + timedelta(seconds=calls),
-            days=days,
-            provider_filter=provider,
-            baseline_level=baseline,
-            total_steps=100,
-            labeled_steps=100,
-            unlabeled_steps=0,
-            ungrouped_turn_steps=0,
-            per_turn=(),
-            per_step=(),
-        )
+    def reader(scope, baseline):
+        calls.append((scope, baseline))
+        return replace(_sample_report(now), provider_filter=scope.provider, baseline_level=baseline)
 
-    cache = ReasoningCache(max_age=15.0, clock=lambda: tick, reader=reader, background=False)
-
-    # First call builds cache
-    r1 = cache.get(days=14, baseline="medium", provider="all")
-    assert calls == 1 and r1 is not None
-
-    # Repeated call with same params returns cached
-    r2 = cache.get(days=14, baseline="medium", provider="all")
-    assert calls == 1 and r2 == r1
-
-    # Invalidation on changed param
-    r3 = cache.get(days=7, baseline="medium", provider="all")
-    assert calls == 2 and r3.days == 7
-
-    r4 = cache.get(days=7, baseline="low", provider="all")
-    assert calls == 3 and r4.baseline_level == "low"
-
-    r5 = cache.get(days=7, baseline="low", provider="claude")
-    assert calls == 4 and r5.provider_filter == "claude"
-
-    # Force refresh
-    tick += 5.0
-    r6 = cache.get(days=7, baseline="low", provider="claude", force=True)
-    assert calls == 5 and r6 != r5
+    cache = ReasoningCache(max_age=15.0, clock=lambda: tick, reader=reader)
+    first = cache.get(scope=scope)
+    assert cache.get(scope=scope) is first
+    assert len(calls) == 1
+    earlier = replace(scope, start=scope.start - timedelta(days=7), end=scope.start)
+    assert cache.get(scope=earlier) is not first
+    assert cache.get(scope=earlier, baseline="low").baseline_level == "low"
+    other = replace(earlier, provider="claude")
+    assert cache.get(scope=other, baseline="low").provider_filter == "claude"
+    cache.get(scope=other, baseline="low", force=True)
+    assert calls == [(scope, "medium"), (earlier, "medium"), (earlier, "low"), (other, "low"), (other, "low")]
+    tick += 16
+    cache.get(scope=other, baseline="low")
+    assert len(calls) == 6
 
 
-def test_tab6_navigation_keys():
-    nav = NavigationState(home_provider="claude", period="week")
-    nav.reconcile(["thread-1"])
+def test_reasoning_cache_worker_ignores_reports_for_previous_key():
+    now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
+    scope = ReasoningScope(now - timedelta(days=7), now, "codex", "gpt-6.2-sol")
+    release = Event()
+    calls = []
+
+    def reader(scope, baseline):
+        calls.append((scope, baseline))
+        assert release.wait(3)
+        return replace(_sample_report(now), baseline_level=baseline)
+
+    cache = ReasoningCache(reader=reader, background=True)
+    assert cache.get(scope=scope) is None
+    assert cache.get(scope=scope, baseline="low") is None
+    release.set()
+    cache._worker.join(3)
+    assert cache.get(scope=scope, baseline="low") is None
+    cache._worker.join(3)
+    assert cache.get(scope=scope, baseline="low").baseline_level == "low"
+    assert calls == [(scope, "medium"), (scope, "low")]
+    assert cache.get(scope=scope, baseline="low", force=True).baseline_level == "low"
+    cache._worker.join(3)
+    assert len(calls) == 3
+
+
+def test_period_effort_navigation_keys():
+    now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
+    nav = NavigationState(quota_view=True, home_provider="codex")
     browser = TelemetryBrowser(TerminalAdapter(), nav)
-
-    # Pressing 6 opens Reasoning tab and clears period & quota
     browser.handle_key("6")
-    assert nav.reasoning_view is True
-    assert nav.quota_view is False
-    assert nav.period is None
+    assert not nav.reasoning_view
+    # In Quota view, E does NOT open a new reasoning page
+    browser.handle_key("E")
+    assert not nav.reasoning_view
+    assert nav.quota_view is True
 
-    # Enter does not navigate into thread detail
-    browser.handle_key("ENTER")
-    assert nav.detail_id is None
-
-    # Sync reasoning models and navigate
-    nav.sync_reasoning_models([("Codex", "gpt-6.2-sol"), ("Claude", "claude-sonnet-5-5")])
-    assert nav.reasoning_model_key == ("Codex", "gpt-6.2-sol")
-    browser.handle_key("s")
-    assert nav.reasoning_model_key == ("Claude", "claude-sonnet-5-5")
-    browser.handle_key("w")
-    assert nav.reasoning_model_key == ("Codex", "gpt-6.2-sol")
-
-    # Tab toggles focus between models and detail
-    browser.handle_key("TAB")
-    assert nav.reasoning_focus == "detail"
-    nav.reasoning_max_detail_scroll = 5
-    browser.handle_key("s")
-    assert nav.reasoning_detail_scroll == 1
-    browser.handle_key("TAB")
-    assert nav.reasoning_focus == "models"
-
-    # U cycles unit (turn -> step -> turn)
-    assert nav.reasoning_unit == "turn"
-    browser.handle_key("u")
+    # Quota view directly handles U, B, M, $, R without navigating away
+    browser.handle_key("U")
     assert nav.reasoning_unit == "step"
-    browser.handle_key("u")
-    assert nav.reasoning_unit == "turn"
-
-    # B cycles baseline (medium -> low -> high -> none -> medium)
-    assert nav.reasoning_baseline == "medium"
-    browser.handle_key("b")
+    browser.handle_key("B")
     assert nav.reasoning_baseline == "low"
-    browser.handle_key("b")
-    assert nav.reasoning_baseline == "high"
-    browser.handle_key("b")
-    assert nav.reasoning_baseline == "none"
-    browser.handle_key("b")
-    assert nav.reasoning_baseline == "medium"
-
-    # A/D cycles days: (None, 30, 14, 7)
-    assert nav.reasoning_days is None
-    browser.handle_key("d")
-    assert nav.reasoning_days == 30
-    browser.handle_key("d")
-    assert nav.reasoning_days == 14
-    browser.handle_key("d")
-    assert nav.reasoning_days == 7
-    browser.handle_key("a")
-    assert nav.reasoning_days == 14
-
-    # P cycles provider (all -> claude -> codex -> antigravity -> all)
-    assert nav.reasoning_provider == "all"
-    browser.handle_key("p")
-    assert nav.reasoning_provider == "claude"
-    browser.handle_key("p")
-    assert nav.reasoning_provider == "codex"
-    browser.handle_key("p")
-    assert nav.reasoning_provider == "antigravity"
-    browser.handle_key("p")
-    assert nav.reasoning_provider == "all"
-
-    # M toggles detail expansion
-    assert nav.reasoning_expanded is False
-    browser.handle_key("m")
-    assert nav.reasoning_expanded is True
-
-    # $ toggles measure (tokens -> usd -> tokens)
-    assert nav.measure == "tokens"
+    browser.handle_key("M")
+    assert nav.quota_expanded is True
     browser.handle_key("$")
     assert nav.measure == "usd"
-    browser.handle_key("$")
-    assert nav.measure == "tokens"
+    browser.handle_key("R")
+    assert nav.quota_refresh_requested is True
 
-    # R requests refresh
-    assert nav.reasoning_refresh_requested is False
-    browser.handle_key("r")
-    assert nav.reasoning_refresh_requested is True
-
-    # Esc returns to previous provider tab
-    browser.handle_key("ESC")
-    assert nav.reasoning_view is False
-    assert nav.home_provider == "claude"
-
-    # 6 -> 3 switches directly to codex
-    browser.handle_key("6")
-    assert nav.reasoning_view is True
-    browser.handle_key("3")
-    assert nav.reasoning_view is False
-    assert nav.home_provider == "codex"
-
-
-def test_reasoning_model_entries_extraction():
-    now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
-    report = _sample_report(now)
-
-    # Unit 'turn' with tokens measure (multipliers based on tokens)
-    entries_tokens = reasoning_model_entries(report, unit="turn", measure="tokens")
-    assert len(entries_tokens) == 2
-    sol_entry = entries_tokens[0]
-    assert sol_entry.model == "gpt-6.2-sol"
-    assert sol_entry.provider == "codex"
-    assert sol_entry.total_samples == 45  # 10 + 20 + 15
-    assert sol_entry.total_tokens == 172_500
-    assert sol_entry.total_thinking == 62_500
-    assert sol_entry.total_output == 110_000
-    assert sol_entry.total_cost == pytest.approx(1.725)
-    assert sol_entry.max_ratio == 2.17
-    assert len(sol_entry.levels) == 3
-
-    # Unit 'turn' with usd measure (multipliers based on cost!)
-    entries_usd = reasoning_model_entries(report, unit="turn", measure="usd")
-    assert entries_usd[0].max_ratio == 3.50
-
-    # Unit 'step'
-    entries_step = reasoning_model_entries(report, unit="step")
-    assert len(entries_step) == 1
-    assert entries_step[0].model == "gpt-6.2-sol"
-
-
-def test_reasoning_models_table_responsiveness():
-    now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
-    report = _sample_report(now)
-    entries = reasoning_model_entries(report, unit="turn")
-
-    # Narrow width 60
-    table_60 = _build_models_table(entries, selected_key=("Codex", "gpt-6.2-sol"), focused=True, show_header=True, width=60)
-    out_60 = _render(table_60, 60, 10)
-    assert "gpt-6.2-sol" in out_60
-    assert max(len(line) for line in out_60.splitlines()) <= 60
-
-    # Medium width 80
-    table_80 = _build_models_table(entries, selected_key=("Codex", "gpt-6.2-sol"), focused=False, show_header=True, width=80)
-    out_80 = _render(table_80, 80, 10)
-    assert "gpt-6.2-sol" in out_80
-    assert "cost" in out_80 or "Est. $" in out_80
-    assert max(len(line) for line in out_80.splitlines()) <= 80
-
-    # Wide width 120
-    table_120 = _build_models_table(entries, selected_key=("Claude", "claude-sonnet-5-5"), focused=True, show_header=True, width=120)
-    out_120 = _render(table_120, 120, 10)
-    assert "Think" in out_120
-    assert "Output" in out_120
-    assert "Est. $" in out_120
-    assert "Levels" not in out_120
-    assert max(len(line) for line in out_120.splitlines()) <= 120
-
-    # Measure = USD (headers remain stable without shifting columns, ratios flip to cost)
-    entries_usd = reasoning_model_entries(report, unit="turn", measure="usd")
-    table_usd = _build_models_table(entries_usd, selected_key=("Codex", "gpt-6.2-sol"), focused=False, show_header=True, width=120, measure="usd")
-    out_usd = _render(table_usd, 120, 10)
-    assert "Max ×" in out_usd
-    assert "3.50×" in out_usd
-    assert "Est. $" in out_usd
-    assert "Levels" not in out_usd
+    # In period view, F and ENTER on models does NOT open reasoning
+    window = period_window("week", now, -1)
+    nav_p = NavigationState(period="week", period_offset=-1, selected_top_id="thread-1")
+    models = [("codex", "gpt-6.2"), ("codex", "gpt-6.2-sol")]
+    nav_p.sync_period_models(models, window)
+    browser_p = TelemetryBrowser(TerminalAdapter(), nav_p)
+    browser_p.handle_key("F")
+    browser_p.handle_key("ENTER")
+    assert not nav_p.reasoning_view
+    assert nav_p.detail_id == "thread-1"
 
 
 def test_model_detail_lines_compact_and_expanded():
@@ -394,17 +263,15 @@ def test_model_detail_lines_compact_and_expanded():
     assert "Est. $" in rendered_usd
     assert "3.50×" in rendered_usd
     assert "+250%" in rendered_usd
-    assert "62.5k" in rendered_usd  # Tokens remain visible
+    assert "6.5k" in rendered_usd  # Tokens remain visible
     assert "172k" in rendered_usd
 
     # Expanded mode
     lines_exp = _model_detail_lines(model, unit="turn", expanded=True, width=120, measure="tokens")
     rendered_exp = "\n".join(line.plain for line in lines_exp)
-    assert "med.think" in rendered_exp
-    assert "med.output" in rendered_exp
-    assert "med.total" in rendered_exp
-    assert "med.cost" in rendered_exp
-    assert "sum:" in rendered_exp
+    assert "Think" not in rendered_exp
+    assert "Median" in rendered_exp and "Sum" in rendered_exp
+    assert "Output" in rendered_exp and "Total tok" in rendered_exp
 
 
 def test_reasoning_frame_loading_and_empty():
@@ -414,15 +281,15 @@ def test_reasoning_frame_loading_and_empty():
     # Loading / refreshing state
     header_load, panel_load = reasoning_frame(None, nav, 24, 80, now=now, refreshing=True)
     out_load = _render(panel_load, 80, 22)
-    assert "6 ● Reasoning" in out_load
+    assert "Models › Effort" in out_load
     assert "Building reasoning efficiency report" in out_load
-    assert "building…" in header_load.plain
+    assert "Effort" in header_load.plain
 
     # Empty report
     empty = ReasoningReport(now, 14, "all", "medium", 0, 0, 0, 0, (), ())
     _, panel_empty = reasoning_frame(empty, nav, 24, 80, now=now)
     out_empty = _render(panel_empty, 80, 22)
-    assert "No labeled reasoning steps recorded yet" in out_empty
+    assert "No labeled samples for this model and unit" in out_empty
 
 
 def test_reasoning_frame_renders_and_fits_geometries():
@@ -430,11 +297,15 @@ def test_reasoning_frame_renders_and_fits_geometries():
     report = _sample_report(now)
 
     for h, w in [(24, 60), (24, 80), (40, 120)]:
-        nav = NavigationState(reasoning_view=True)
-        nav.sync_reasoning_models([e.key for e in reasoning_model_entries(report, unit="turn")])
+        scope = ReasoningScope(now - timedelta(days=7), now, "codex", "gpt-6.2-sol")
+        nav = NavigationState(reasoning_view=True, reasoning_scope=scope, reasoning_window_label="Last week")
+        report = replace(report, per_turn=(replace(report.per_turn[0], has_baseline=False), report.per_turn[1]))
         frame = _browser_frame([], None, nav, h, w, reasoning=report, now=now)
         out = _render(frame, w, h)
-        assert "Reasoning" in out
+        assert "Last week › Models › Effort" in out
+        assert "No medium baseline samples" in out
+        assert "without an end-user turn" in out
+        assert "claude-sonnet" not in out and "Think" not in out
         assert "gpt-6.2-sol" in out
         lines = out.splitlines()
         assert len(lines) <= h, f"Height exceeded at {w}x{h}: got {len(lines)}"
@@ -442,17 +313,72 @@ def test_reasoning_frame_renders_and_fits_geometries():
 
 
 def test_footer_line_for_reasoning_view():
-    nav = NavigationState(reasoning_view=True)
-    foot_80 = _footer_line(nav, None, 80)
-    assert "1-4 provider" in foot_80.plain
-    assert "5 quota" in foot_80.plain
-    assert "U turn" in foot_80.plain
-    assert "Tab detail" in foot_80.plain
-    assert "W/S move" in foot_80.plain
-    assert "$ cost" in foot_80.plain
-    assert "Esc home" in foot_80.plain
-    assert "q quit" in foot_80.plain
+    nav = NavigationState(reasoning_view=True, period="week")
+    footer = _footer_line(nav, None, 110).plain
+    for hint in ("U turn", "B baseline", "W/S scroll", "$ cost", "Esc back", "M stats", "R refresh"):
+        assert hint in footer
+    nav.measure = "usd"
+    assert "$ tokens" in _footer_line(nav, None, 80).plain
 
-    nav_usd = NavigationState(reasoning_view=True, measure="usd")
-    foot_usd = _footer_line(nav_usd, None, 80)
-    assert "$ tokens" in foot_usd.plain
+
+def test_live_loop_opens_historical_model_effort_and_returns(tmp_path):
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from t3_telemetry.cli import run_live_loop
+    from t3_telemetry.prices import CostBreakdown
+    from t3_telemetry.quota_report import QuotaCache
+    from t3_telemetry.usage import UsageStep, build_store_usage_report
+
+    now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
+    store = TelemetryStore(":memory:")
+    try:
+        usage = build_store_usage_report(store, now)
+    finally:
+        store.close()
+    window = period_window("week", now, -1)
+    usage.steps.append(UsageStep(window.start, "Codex", "historical", "Historical chat", "idle",
+                                 False, "gpt-6.2-sol", (100, 0, 0, 50), CostBreakdown(), 0))
+    usage_cache = SimpleNamespace(get=lambda *args, **kwargs: usage)
+    calls = []
+
+    def reader(scope, baseline):
+        calls.append((scope, baseline))
+        report = _sample_report(now)
+        comparison = replace(report.per_turn[0], baseline_level=baseline, has_baseline=(baseline == "medium"))
+        return replace(report, baseline_level=baseline, per_turn=(comparison,), per_step=(comparison,))
+
+    from test_quota_screen import _sample_report as _sample_quota_report
+
+    reasoning_cache = ReasoningCache(reader=reader)
+    quota_cache = QuotaCache(reader=lambda d: _sample_quota_report(now), background=False)
+    frames = []
+
+    class CaptureLive:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def update(self, frame, refresh=True):
+            frames.append(_render(frame, 80, 24))
+
+    keys = iter(["5", None, "B", "U", "M", "$", "R", "ESC", "q"])
+
+    class Adapter(TerminalAdapter):
+        def read_key(self, timeout):
+            return next(keys)
+
+        def size(self):
+            return 24, 80
+
+    args = Namespace(interval=1.0, t3_dir=tmp_path, store=tmp_path / "store.db",
+                     no_store=True, offline=True, max_steps=20, thread_query=None)
+    assert run_live_loop(args, console=Console(file=io.StringIO(), width=80, height=24),
+                         _adapter=Adapter(), _clock=lambda: 0.0, _live_cls=lambda **kwargs: CaptureLive(),
+                         _usage_cache=usage_cache, _quota_cache=quota_cache,
+                         _reasoning_cache=reasoning_cache) == 0
+    # Quota page asks for reasoning report to populate effort column and inline levels
+    assert any(call[0].model is None for call in calls)
+    assert any("Quota" in frame and "Effort" in frame for frame in frames)

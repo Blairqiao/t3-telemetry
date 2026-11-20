@@ -1997,7 +1997,7 @@ def test_usage_navigation_clamps_and_tabs():
     nav.move(-10)
     assert nav.selected_period == "today"
     nav.move(10)
-    assert nav.selected_period == "month"
+    assert nav.selected_period == "lifetime"
     nav.tab()
     assert nav.home_focus == "threads"
     nav.tab()
@@ -2082,7 +2082,7 @@ def test_period_live_flow_and_frame_size(monkeypatch):
         assert "Breakdown" in output and "Top threads" in output
         assert "█" in output
         if width == 120:
-            assert "Cache hit" in output and "went to subagents" in output
+            assert "Cache hit 2.0k" in output and "Hit % 61%" in output
         nav.measure = "usd"
         output = render(cli._browser_frame([], None, nav, height, width, usage=report, now=now), width, height)
         assert "est. $" in output and "Top threads" in output
@@ -2123,7 +2123,7 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
     nav = NavigationState(period="month")
     collapsed = render(cli._browser_frame([], None, nav, 40, 120, usage=report, now=now), 120, 40)
     assert "▸ Claude · 2 models" in collapsed and "claude-sonnet-4-5" not in collapsed
-    assert "M models" in collapsed
+    assert "M/F models" in collapsed
     nav.models_expanded = True
     frame40 = cli._browser_frame([], None, nav, 40, 120, usage=report, now=now)
     out40 = render(frame40, 120, 40)
@@ -2131,11 +2131,10 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
     assert "Providers & models" in out40
     assert "├ claude-sonnet-4-5" in out40
     assert "└ claude-haiku-3-5" in out40
-    assert "M fewer models" in out40
     assert "Codex · o3" in out40
     for col in ("Cache hit", "Cache write", "Uncached", "Output", "Total", "Hit %"):
         assert col in out40
-    assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out40
+    assert "Thinking" not in out40
 
     frame24 = cli._browser_frame([], None, nav, 24, 80, usage=report, now=now)
     out24 = render(frame24, 80, 24)
@@ -2143,7 +2142,7 @@ def test_period_provider_model_table_expansion_and_top_threads_budget():
     assert "Providers & models" in out24
     assert "▸ Claude · 2 models" in out24  # no room to expand at this height
     assert "Codex · o3" in out24
-    assert "Thinking 40 (included in output) · Claude 25 · Codex 15" in out24
+    assert "Thinking" not in out24
     thread_rows = [l for l in out24.splitlines() if "Thread " in l]
     assert len(thread_rows) >= 3
 
@@ -2293,6 +2292,31 @@ def test_models_toggle_key_handling():
     assert browser.navigation.models_expanded is False
 
 
+def test_f_is_an_alias_for_m():
+    from datetime import datetime, timezone
+    from t3_telemetry.tui import ScreenState
+    from t3_telemetry.usage import period_window
+
+    session = TelemetryBrowser(TerminalAdapter(), NavigationState())
+    session.navigation.stack = [ScreenState(node_id="p1", focus="overview")]
+    session.handle_key("f")
+    assert session.navigation.models_expanded is True
+    session.handle_key("F")
+    assert session.navigation.models_expanded is False
+
+    nav = NavigationState(period="week")
+    nav.sync_period_models([("claude", "opus"), ("codex", "gpt")], period_window("week", datetime.now(timezone.utc)))
+    period = TelemetryBrowser(TerminalAdapter(), nav)
+    period.handle_key("F")
+    assert nav.period_focus == "models" and nav.models_expanded
+    period.handle_key("M")
+    assert nav.period_focus == "threads" and not nav.models_expanded
+
+    quota = TelemetryBrowser(TerminalAdapter(), NavigationState(quota_view=True))
+    quota.handle_key("f")
+    assert quota.navigation.quota_expanded is True
+
+
 def test_m_on_home_leaves_models_collapsed():
     browser = TelemetryBrowser(TerminalAdapter())
     browser.handle_key("m")
@@ -2384,18 +2408,18 @@ def test_footer_line_cost_and_split():
 
     # Period screen with empty stack
     nav = NavigationState(period="week")
-    assert _footer_line(nav, None, 140).plain == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 140).plain == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ cost  G split  q quit"
     nav.measure = "usd"
-    assert _footer_line(nav, None, 140).plain == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit"
+    assert _footer_line(nav, None, 140).plain == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  G split  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "1-4 provider  5 quota  Tab usage  W/S move  E/Enter open  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  5 quota  1-4 provider  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
     parent = ThreadTelemetryNode(thread_id="p1", title="Parent", driver="codex", provider_instance_id="codex", model="m", subagents=[child])
     nav_detail = NavigationState()
     nav_detail.stack = [ScreenState(node_id="p1", focus="overview")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab activity  $ cost  M models  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab activity  $ cost  M/F models  Esc back  q quit"
 
     # Overview screens: with subagents, focus == "activity"
     nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
@@ -2411,7 +2435,7 @@ def test_footer_line_cost_and_split():
     lone = ThreadTelemetryNode(thread_id="l1", title="Lone", driver="codex", provider_instance_id="codex", model="m")
     nav_lone = NavigationState()
     nav_lone.stack = [ScreenState(node_id="l1")]
-    assert _footer_line(nav_lone, lone, 100).plain == "1-2 tab  Tab activity  $ cost  M models  Esc back  q quit"
+    assert _footer_line(nav_lone, lone, 100).plain == "1-2 tab  Tab activity  $ cost  M/F models  Esc back  q quit"
 
 
 def _priced_tree():
@@ -3039,18 +3063,22 @@ def test_home_usage_period_navigation_and_clamping():
         browser.handle_key(key)
         assert nav.selected_period == "today"
 
-    # Moving right: today -> week -> month
+    # Moving right: today -> week -> month -> lifetime
     browser.handle_key("RIGHT")
     assert nav.selected_period == "week"
     browser.handle_key("d")
     assert nav.selected_period == "month"
+    browser.handle_key("d")
+    assert nav.selected_period == "lifetime"
 
-    # Clamping at right end: month
-    for key in ("RIGHT", "d", "D", "l"):
+    # Clamping at right end: lifetime
+    for key in ("RIGHT", "d", "D"):
         browser.handle_key(key)
-        assert nav.selected_period == "month"
+        assert nav.selected_period == "lifetime"
 
-    # Moving left: month -> week -> today
+    # Moving left: lifetime -> month -> week -> today
+    browser.handle_key("LEFT")
+    assert nav.selected_period == "month"
     browser.handle_key("LEFT")
     assert nav.selected_period == "week"
     browser.handle_key("a")
@@ -3171,13 +3199,17 @@ def test_period_granularity_cycling_and_anchors():
     assert nav.period == "week"
     assert nav.period_offset == 0
 
-    # Tab from month at offset -1 gives today at the offset of that month's first day
+    # Tab from month at offset -1 gives lifetime at offset 0
     nav.period = "month"
     nav.period_offset = -1
     browser.handle_key("TAB")
+    assert nav.period == "lifetime"
+    assert nav.period_offset == 0
+
+    # Tab from lifetime gives today at offset 0
+    browser.handle_key("TAB")
     assert nav.period == "today"
-    # Month at offset -1 is March 2026. First day is Mar 1 2026. Mar 1 - Apr 15 = -45 days.
-    assert nav.period_offset == -45
+    assert nav.period_offset == 0
 
 
 def test_period_provider_keys_and_escape():
@@ -3240,3 +3272,40 @@ def test_home_keys_unaffected_by_period_navigation():
     browser.handle_key("ENTER")
     assert nav.period == "today"
     assert nav.period_offset == 0
+
+
+def test_home_mixed_chat_survives_filter_refresh():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _home_body, _home_model_label
+    from t3_telemetry.tui import home_chats
+    from t3_telemetry.usage import ChatModelHistory
+
+    root = SimpleNamespace(thread_id="mixed", title="日本語 🧪", model="gemini-neon", driver="antigravity")
+    models = ("gemini-4-argon", "gemini-neon", "gemini-flash")
+    history = {"mixed": ChatModelHistory("antigravity", models[0], ("antigravity", "codex", "claude"),
+                                        {"antigravity": models, "codex": ("gpt-5",), "claude": ("claude-opus",)})}
+    chat = home_chats([root], history=history)[0]
+    assert _home_model_label(chat).plain == "argon-4+Codex+Claude"
+    assert _home_model_label(home_chats([root])[0]).plain.endswith("neon")
+    child_only = {"mixed": ChatModelHistory(None, None, ("codex",), {"codex": ("gpt-5",)})}
+    assert _home_model_label(home_chats([root], history=child_only)[0]).plain == "neon+Codex"
+    # Narrow rows shorten the starter, then drop providers, but never erase the starter.
+    assert _home_model_label(chat, 14).plain == "argon-4+Codex"
+    assert _home_model_label(chat, 10).plain == "arg…+Codex"
+    unknown = {"mixed": ChatModelHistory("antigravity", None, ("antigravity", "codex"), {"codex": ("gpt-5",)})}
+    assert _home_model_label(home_chats([root], history=unknown)[0], 14).plain == "Antig.+Codex"
+    nav = NavigationState()
+    browser = TelemetryBrowser(None, nav)
+    nav.reconcile_roots([root], history=history)
+    for key in "234":
+        browser.handle_key(key)
+        nav.reconcile_roots([root], history=history)
+        assert nav.ids == ["mixed"]
+        browser.handle_key("ENTER")
+        assert nav.detail_id == "mixed"
+        browser.handle_key("ESC")
+    usage = SimpleNamespace(external=[], chat_history=history)
+    lines = _home_body([root], usage, nav, None, 4, 56, now := datetime.now(timezone.utc))
+    browser.handle_key("V")  # no history page: V is inert
+    assert nav.selected_id == "mixed" and not nav.stack
