@@ -712,10 +712,11 @@ def test_offset_for_round_trips():
     from t3_telemetry.usage import PERIODS, offset_for
 
     for ref in (NOW, datetime(2027, 1, 15, 12, tzinfo=ZONE)):
-        for key in PERIODS:
+        for key in (p for p in PERIODS if p != "lifetime"):
             for offset in range(0, -6, -1):
                 win = period_window(key, ref, offset)
                 assert offset_for(key, win.start, ref) == offset
+        assert offset_for("lifetime", ref, ref) == 0
 
 
 def test_report_period_provider_history_and_cache(tmp_path):

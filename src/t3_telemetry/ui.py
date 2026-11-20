@@ -608,8 +608,14 @@ def _period_metric_cells(tokens: TokenBreakdown, cost: CostBreakdown, measure: s
 _SHORT_KIND_LABELS = {"cache_read": "Read", "cache_write": "Write", "input": "Uncached", "output": "Out"}
 # (kind labels, total style, separator), richest first. Kind labels: full, short or none.
 _SUMMARY_LEVELS = (
-    ("full", "full", " · "), ("full", "short", "  "), ("short", "short", "  "),
-    ("short", "bare", "  "), ("none", "bare", "  "),
+    ("full", "full", " · "),
+    ("full", "short", " · "),
+    ("full", "short", "  "),
+    ("short", "short", "  "),
+    ("short", "bare", "  "),
+    ("none", "bare", "  "),
+    ("none", "bare", " "),
+    ("none", "compact", " "),
 )
 
 
@@ -626,11 +632,15 @@ def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Te
 
     def build(labels: str, total_style: str, sep: str) -> Text:
         first, second = (tokens_text, cost_text) if measure == "tokens" else (cost_text, tokens_text)
-        total = Text("Total ", style="dim") if total_style == "full" else Text()
+        if total_style == "compact":
+            prefix = "Total "
+        else:
+            prefix = "Total tokens " if measure == "tokens" else "Total cost "
+        total = Text(prefix, style="dim")
         total.append_text(first)
         if total_style == "full":
             if measure == "tokens":
-                total.append(" tokens / est. " if cost_is_known else " tokens / ", style="dim")
+                total.append(" / est. " if cost_is_known else " / ", style="dim")
                 total.append_text(second)
             else:
                 total.append(" est. / " if cost_is_known else " / ", style="dim")
@@ -999,6 +1009,11 @@ def usage_graph_lines(
             return str(start.hour) if start.hour in (0, 6, 12, 18) else ""
         if period.window.key == "week":
             return start.strftime("%a")
+        if period.window.key == "lifetime":
+            span_days = len(period.window.bucket_starts)
+            if span_days > 60:
+                return start.strftime("%b")
+            return f"{start:%b} {start.day}"
         return str(start.day)
 
     # One fixed stride for every label, wide enough for the longest label plus a

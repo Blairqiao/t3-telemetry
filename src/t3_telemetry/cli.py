@@ -1058,29 +1058,37 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     unit_note = "est. $" if nav.measure == "usd" else "tokens"
     periods = []
     for key in PERIODS:
-        period = usage.periods[key] if usage is not None else None
-        stats = filter_period_stats(period.stats, nav.home_provider) if period else None
-        date_label = ""
-        if period:
-            start = period.window.start
-            last = period.window.end - timedelta(days=1)
-            date_label = f"{start:%b %d}" if key == "today" else f"{start:%b %d}–{last:%b %d}"
+        period = usage.periods[key] if (usage is not None and hasattr(usage, "periods") and key in usage.periods) else None
+        if key == "lifetime" and period is None and usage is not None and hasattr(usage, "lifetime_stats"):
+            stats = filter_period_stats(usage.lifetime_stats, nav.home_provider)
+            date_label = "all time"
+        else:
+            stats = filter_period_stats(period.stats, nav.home_provider) if period else None
+            date_label = ""
+            if period:
+                if key == "lifetime":
+                    date_label = "all time"
+                elif key == "today":
+                    date_label = f"{period.window.start:%b %d}"
+                else:
+                    start = period.window.start
+                    last = period.window.end - timedelta(days=1)
+                    date_label = f"{start:%b %d}–{last:%b %d}"
         periods.append((key, period, stats, date_label))
-    periods.append(("lifetime", None, filter_period_stats(usage.lifetime_stats, nav.home_provider) if usage is not None else None, "all time"))
     if inner_width >= CARDS_MIN_WIDTH and inner_height >= 6 + CHATS_MIN_LINES:
-        cw = (inner_width - 3) // 4
-        widths = [cw, cw, cw, inner_width - 3 - 3 * cw]
+        cw = (inner_width - 3) // len(periods)
+        widths = [cw] * (len(periods) - 1) + [inner_width - 3 - (len(periods) - 1) * cw]
         usage_lines = hstack([
             usage_card_lines(stats, nav.measure, width, title=PERIOD_LABELS.get(key, "Lifetime"),
                              date_label=date_label, spark=period_spark(period, nav.measure, now, nav.home_provider) if period else [],
-                             focused=focused, selected=key != "lifetime" and key == nav.selected_period)
+                             focused=focused, selected=key == nav.selected_period)
             for (key, period, stats, date_label), width in zip(periods, widths)
         ], widths, gap=1)
     else:
         use_box = inner_height >= 6 + CHATS_MIN_LINES
         row_width = inner_width - 4 if use_box else inner_width
         rows = [usage_row_line(PERIOD_LABELS.get(key, "Lifetime"), "" if key == "lifetime" else date_label, stats, nav.measure, row_width,
-                               pointed=key != "lifetime" and key == nav.selected_period, focused=focused)
+                               pointed=key == nav.selected_period, focused=focused)
                 for key, _, stats, date_label in periods]
         usage_lines = (boxed(rows, inner_width, title="Usage", note=unit_note, focused=focused)
                        if use_box else [section_rule("Usage", inner_width, note=unit_note, focused=focused), *rows])

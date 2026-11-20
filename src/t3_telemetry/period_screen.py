@@ -200,7 +200,7 @@ def period_frame(
     if p is not None:
         start, end = p.window.start, p.window.end - timedelta(days=1)
         date = lambda d: f"{d:%a} {d.day} {d:%b}"
-        label = date(start) if nav.period == "today" else f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}"
+        label = "all time" if nav.period == "lifetime" else (date(start) if nav.period == "today" else (f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}"))
         total = Text("Total ", style="dim")
         amount = _period_cost_text(p.stats.cost) if nav.measure == "usd" else magnitude_text(format_measure(p.total_value(nav.measure), nav.measure))
         total.append_text(amount)

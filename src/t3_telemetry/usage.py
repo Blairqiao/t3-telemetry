@@ -17,8 +17,8 @@ from .prices import CostBreakdown, model_key, step_cost
 from .providers import FAMILY_LABELS, family_label, provider_key
 from .store import TelemetryStore, attribute_session, utc_iso
 
-PERIODS = ("today", "week", "month")
-PERIOD_LABELS = {"today": "Today", "week": "This week", "month": "This month"}
+PERIODS = ("today", "week", "month", "lifetime")
+PERIOD_LABELS = {"today": "Today", "week": "This week", "month": "This month", "lifetime": "Lifetime"}
 PROVIDER_ORDER = ("Claude", "Codex", "Antigravity", "Other")
 LARGE_CONTEXT_TOKENS = 200_000
 SCOPE_ORDER: tuple[str, ...] = ("Main", "Subagents")
@@ -237,7 +237,7 @@ class PeriodUsage:
     scope_cost_buckets: list[dict[str, float]] = field(default_factory=list)
 
     def total_value(self, measure: str) -> float:
-        return self.stats.cost.total if measure == "usd" else self.total.total
+        return self.stats.cost.total if measure == "usd" else (self.stats.tokens.total or self.total.total)
 
     def top(self, measure: str = "tokens", n: int = 10) -> list[ThreadUsage]:
         """Largest threads by the active measure (``threads`` stays in token order)."""
@@ -366,12 +366,15 @@ class UsageReport:
         cached = self._period_cache.get(cache_key)
         if cached is not None:
             return cached
-        built = build_period(period_window(key, self.generated_at, offset), self.steps, provider)
+        first_date = None
+        if key == "lifetime" and self.steps:
+            first_date = _to_local(self.steps[0].t, self.generated_at.tzinfo).date()
+        built = build_period(period_window(key, self.generated_at, offset, first_date=first_date), self.steps, provider)
         self._period_cache[cache_key] = built
         return built
 
     def min_offset(self, key: str) -> int:
-        if not self.steps:
+        if not self.steps or key == "lifetime":
             return 0
         return min(0, offset_for(key, self.steps[0].t, self.generated_at))
 
@@ -457,6 +460,8 @@ def period_label(key: str, offset: int, first: date, now: datetime) -> str:
         if offset == -1:
             return "Last month"
         return f"{first:%B %Y}"
+    if key == "lifetime":
+        return "Lifetime"
     raise ValueError(f"unknown period: {key}")
 
 
@@ -478,7 +483,7 @@ def _local_midnight(d: date, zone) -> datetime:
     return naive.astimezone() if _is_system_zone(zone) else naive.replace(tzinfo=zone)
 
 
-def period_window(key: str, now: datetime, offset: int = 0) -> PeriodWindow:
+def period_window(key: str, now: datetime, offset: int = 0, first_date: date | None = None) -> PeriodWindow:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     zone = now.tzinfo
@@ -496,6 +501,12 @@ def period_window(key: str, now: datetime, offset: int = 0) -> PeriodWindow:
         first = date(year, month_zero + 1, 1)
         next_year, next_month_zero = divmod(total_months + 1, 12)
         end_date = date(next_year, next_month_zero + 1, 1)
+    elif key == "lifetime":
+        end_date = day + timedelta(days=1)
+        if first_date is not None:
+            first = max(date(2020, 1, 1), min(first_date, day))
+        else:
+            first = day - timedelta(days=29)
     else:
         raise ValueError(f"unknown period: {key}")
     midnight = lambda d: _local_midnight(d, zone)
@@ -507,7 +518,7 @@ def period_window(key: str, now: datetime, offset: int = 0) -> PeriodWindow:
             starts.append(_to_local(cursor, zone))
             cursor += timedelta(hours=1)
     else:
-        starts = [midnight(first + timedelta(days=i)) for i in range((end_date - first).days)]
+        starts = [midnight(first + timedelta(days=i)) for i in range(max(1, (end_date - first).days))]
     return PeriodWindow(key, period_label(key, offset, first, now), start, end,
                         "hour" if key == "today" else "day", starts)
 
@@ -526,6 +537,8 @@ def offset_for(key: str, moment: datetime, now: datetime) -> int:
         return (m1 - m0).days // 7
     if key == "month":
         return (d1.year * 12 + d1.month) - (d0.year * 12 + d0.month)
+    if key == "lifetime":
+        return 0
     raise ValueError(f"unknown period: {key}")
 
 
@@ -640,6 +653,9 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             subagent=is_subagent, model=model, counts=counts, cost=cost, thinking=thinking,
         ))
     steps.sort(key=lambda s: s.t)
+    if "lifetime" in windows and steps:
+        earliest = _to_local(steps[0].t, now.tzinfo).date()
+        windows["lifetime"] = period_window("lifetime", now, first_date=earliest)
     periods = {key: build_period(windows[key], steps) for key in PERIODS}
     lifetime = {}
     for row_id, (row, families) in all_time.items():
