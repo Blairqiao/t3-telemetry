@@ -5,8 +5,14 @@ import pytest
 from t3_telemetry.period_screen import _period_body, period_frame
 from t3_telemetry.store import TelemetryStore
 from t3_telemetry.tui import NavigationState
-from t3_telemetry.ui import PROVIDER_STYLES
-from t3_telemetry.usage import ThreadUsage, TokenBreakdown, build_store_usage_report
+from t3_telemetry.ui import (
+    KIND_STYLES,
+    PROVIDER_STYLES,
+    build_period_model_table,
+    period_model_rows,
+    renderable_lines,
+)
+from t3_telemetry.usage import ThreadUsage, TokenBreakdown, UsageStats, build_store_usage_report
 
 
 @pytest.fixture
@@ -21,15 +27,28 @@ def period_data():
     return report, now
 
 
-@pytest.mark.parametrize("width", [80, 120])
+@pytest.mark.parametrize("measure", ["tokens", "usd"])
+@pytest.mark.parametrize("width", [60, 80, 120])
 @pytest.mark.parametrize("height", [24, 44])
-def test_period_boxes_fill_body(period_data, width, height):
+def test_period_boxes_fill_body(period_data, width, height, measure):
     report, now = period_data
-    lines = _period_body(report, NavigationState(period="week"), height - 4, width - 4, now)
+    nav = NavigationState(period="week", measure=measure)
+    lines = _period_body(report, nav, height - 4, width - 4, now)
     assert len(lines) == height - 4
     assert all(line.cell_len == width - 4 for line in lines)
     text = "\n".join(line.plain for line in lines)
     assert all(title in text for title in ("Breakdown", "Usage over time", "Providers & models", "Top threads"))
+    # The summary is one line, with the kind bar right under it.
+    summary, bar = lines[1].plain, lines[2].plain
+    assert summary.count("■") == 4 and "Hit" in summary and not summary.rstrip(" │").endswith("…")
+    assert set(bar.strip("│ ")) == {"█"}
+    assert "Usage over time" in lines[4].plain
+    if width >= 120:
+        labels = ("Cache hit", "Cache write", "Uncached", "Output", "Hit %")
+        indices = [summary.index(label) for label in labels]
+        assert indices == sorted(indices)
+        assert "$" in summary
+    assert text.count("Thread ") >= 3
     assert lines[-1].plain.startswith("╰")
 
 
@@ -45,13 +64,9 @@ def test_selection_scrolls_and_clamps(period_data):
     assert any("Thread 0" in line.plain for line in lines)
 
 
-def test_breakdown_shrinks_and_header_drops_segments(period_data):
+def test_header_drops_segments_at_narrow_width(period_data):
     report, now = period_data
     nav = NavigationState(period="week")
-    def breakdown_height(height):
-        lines = _period_body(report, nav, height, 116, now)
-        return next(i for i, line in enumerate(lines) if "Usage over time" in line.plain)
-    assert breakdown_height(40) > breakdown_height(20)
     wide, _ = period_frame(report, nav, 44, 120, now=now)
     narrow, _ = period_frame(report, nav, 24, 60, now=now)
     assert "Total" in wide.plain and "Total" not in narrow.plain
@@ -69,6 +84,81 @@ def test_usd_note_and_provider_colors(period_data):
         assert any(span.start <= start and span.end >= start + len(provider) and span.style == PROVIDER_STYLES[provider] for span in row.spans)
     header, _ = period_frame(report, nav, 44, 120, now=now)
     assert "Total $" in header.plain
+
+
+@pytest.mark.parametrize("measure", ["tokens", "usd"])
+def test_summary_styles_and_cache_hit_use_prompt_tokens(period_data, measure):
+    report, now = period_data
+    stats = report.periods["week"].stats
+    stats.add("claude-sonnet-4-5", now, 0, 1_000_000, 200_000, 0, False, family="Claude")
+    stats.add("experimental-output-model", now, 0, 0, 0, 800, False, family="Other", thinking=450)
+    lines = _period_body(report, NavigationState(period="week", measure=measure), 20, 140, now)
+    end = next(i for i, line in enumerate(lines) if "Usage over time" in line.plain)
+    summary = lines[:end]
+    plain = " ".join(line.plain for line in summary)
+    assert plain.count("Hit %") == 1
+    assert "Hit % 46%" in plain and "6.7k tokens unpriced" in plain
+    if measure == "tokens":
+        assert "Output 1.7k" in plain
+    styles = {
+        (line.plain[span.start:span.end], span.style)
+        for line in summary
+        for span in line.spans
+        if isinstance(span.style, str) and span.style != "dim"
+    }
+    assert set(KIND_STYLES.values()) <= {style for _, style in styles}
+    assert ("46%", "bold bright_cyan") in styles
+    assert any(value.startswith("$") and style == "bold bright_green" for value, style in styles)
+    assert ("2.21M", "bold bright_white") in styles
+
+
+def test_output_only_unpriced_summary_and_row(period_data):
+    report, now = period_data
+    period = report.periods["week"]
+    period.stats = stats = UsageStats()
+    stats.add("experimental-output-model", now, 0, 0, 0, 750, False, family="Other")
+    period.by_provider = stats.provider_tokens
+    period.cost_by_provider = stats.provider_cost
+    nav = NavigationState(period="week", measure="usd")
+    lines = _period_body(report, nav, 20, 120, now)
+    plain = "\n".join(line.plain for line in lines)
+    assert "Total cost unpriced" in plain
+    assert "750 tokens" in plain and "750 tokens unpriced" in plain
+    assert "Hit % —" in plain
+    row = next(line.plain for line in lines if "experimental-output-model" in line.plain)
+    assert "unpriced" in row and "—" in row
+    header, _ = period_frame(report, nav, 40, 120, now=now)
+    assert "Total unpriced" in header.plain
+
+
+def test_model_keys_and_table_columns(period_data):
+    report, now = period_data
+    stats = report.periods["week"].stats
+    stats.add("claude-haiku-3-5", now, 100, 300, 100, 400, False, family="Claude", thinking=100)
+    stats.add(None, now, 0, 0, 0, 50, False, family="Other")
+    collapsed = period_model_rows(stats, expanded=False)
+    expanded = period_model_rows(stats, expanded=True)
+    assert [row.key for row in collapsed] == [None, ("codex", "o3"), None]
+    assert [row.key for row in expanded] == [
+        None, ("claude", "claude-sonnet-4-5"), ("claude", "claude-haiku-3-5"),
+        ("codex", "o3"), None,
+    ]
+    assert "unknown" in expanded[-1].label
+    for width, headers in [
+        (32, ["Name", "Total", "Hit %"]),
+        (59, ["Name", "Total", "Read", "Write", "Input", "Out", "Hit %"]),
+        (112, ["Name", "Mix", "Total", "Cache hit", "Cache write", "Uncached", "Output", "Hit %"]),
+    ]:
+        table = build_period_model_table(expanded, "tokens", width, selected=("claude", "claude-haiku-3-5"))
+        assert [col.header for col in table.columns] == headers
+        lines = [line.plain for line in renderable_lines(table, width)]
+        selected = [line for line in lines if "▶" in line]
+        assert len(selected) == 1 and "60%" in selected[0]
+        # Unselected rows keep the marker column so names stay aligned.
+        body = lines[1:]
+        assert all(line.startswith(("▶ ", "  ")) for line in body)
+        assert len({line[2:].index(next(ch for ch in line[2:] if ch in "▾├└")) for line in body
+                    if any(ch in line for ch in "▾├└")}) == 2  # headings and children, each aligned
 
 
 def test_period_frame_provider_filter_and_offset_history(tmp_path):
@@ -128,11 +218,11 @@ def test_period_screen_footer_line():
 
     nav = NavigationState(period="week")
     foot = _footer_line(nav, None, 140).plain
-    assert foot == "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ cost  M models  G split  Esc home  q quit"
+    assert foot == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ cost  G split  q quit"
 
     nav.measure = "usd"
     foot_usd = _footer_line(nav, None, 140).plain
-    assert "1-4 provider  5 quota  A/D prev/next  T now  Tab day/week/month  W/S move  E/Enter open  $ tokens  M models  G split  Esc home  q quit" in foot_usd
+    assert "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  G split  q quit" in foot_usd
 
 
 def test_scope_phrase():
@@ -149,6 +239,77 @@ def test_scope_phrase():
     assert scope_phrase("today", -2) == "that day's"
     assert scope_phrase("week", -5) == "that week's"
     assert scope_phrase("month", 1) == "that month's"
+    assert scope_phrase("lifetime", 0) == "lifetime"
+
+
+def test_period_summary_prefixes_total_tokens_and_cost(period_data):
+    from t3_telemetry.ui import period_summary_lines
+
+    report, now = period_data
+    stats = report.periods["week"].stats
+
+    # In tokens mode, the first item must be prefixed with 'Total tokens '
+    tokens_lines = period_summary_lines(stats, "tokens", 120)
+    assert tokens_lines[0].plain.startswith("Total tokens ")
+
+    # In USD mode, the first item must be prefixed with 'Total cost '
+    usd_lines = period_summary_lines(stats, "usd", 120)
+    assert usd_lines[0].plain.startswith("Total cost ")
+
+    # Also holds at 80 cols and narrower
+    assert period_summary_lines(stats, "tokens", 80)[0].plain.startswith("Total tokens ")
+    assert period_summary_lines(stats, "usd", 80)[0].plain.startswith("Total cost ")
+
+
+def test_lifetime_breakdown_view(period_data):
+    report, now = period_data
+    nav = NavigationState(period="lifetime")
+
+    # Ensure lifetime period exists in report
+    p = report.period("lifetime")
+    assert p is not None
+    assert p.window.key == "lifetime"
+    assert p.window.label == "Lifetime"
+
+    # Frame rendering
+    header, panel = period_frame(report, nav, 44, 120, now=now)
+    assert "Lifetime" in header.plain
+    assert "all time" in header.plain
+    assert "Total" in header.plain
+
+    # Body sections
+    lines = _period_body(report, nav, 40, 116, now)
+    plain = "\n".join(line.plain for line in lines)
+    assert "Breakdown" in plain
+    assert "Total tokens" in plain
+    assert "Usage over time" in plain
+    assert "Providers & models" in plain
+    assert "Top threads" in plain
 
 
 
+
+
+
+@pytest.mark.parametrize("height", [24, 40])
+def test_period_models_scroll_to_selection_and_leave_threads_available(period_data, height):
+    from t3_telemetry.tui import TelemetryBrowser
+
+    report, now = period_data
+    stats = report.periods["week"].stats
+    for i in range(25):
+        stats.add(f"example-{i:02}", now, 1_000, 200, 30, 40, False, family="Other")
+    nav = NavigationState(period="week", selected_top_id="t0")
+    browser = TelemetryBrowser(None, nav)
+    _period_body(report, nav, height - 4, 56, now)
+    browser.handle_key("F")
+    for _ in nav.period_model_keys:
+        browser.handle_key("S")
+    lines = _period_body(report, nav, height - 4, 56, now)
+    assert nav.period_model_scroll > 0
+    assert any("▶" in line.plain and "example-" in line.plain for line in lines)
+    assert any("Thread 0" in line.plain for line in lines)
+    nav.home_provider = "antigravity"
+    lines = _period_body(report, nav, height - 4, 56, now)
+    assert any("No model usage recorded" in line.plain for line in lines)
+    assert nav.period_model_key is None and nav.period_focus == "threads"

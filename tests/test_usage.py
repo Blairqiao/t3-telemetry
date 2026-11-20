@@ -174,6 +174,83 @@ def test_store_report_attribution_and_boundaries(tmp_path):
     store.close()
 
 
+def test_chat_history_orders_observations_and_keeps_first_root_model(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore
+    from t3_telemetry.usage import ChatModelHistory, build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "chat-history.sqlite")
+    store.upsert_sessions([
+        SessionRecord("agy:root", "antigravity_main", "a"),
+        SessionRecord("agy:later", "antigravity_secondary", "b"),
+        SessionRecord("codex:early", "codex", "c"),
+        SessionRecord("claude:root", "claude", "d"),
+        SessionRecord("codex:child-only", "codex", "e"),
+    ])
+    store.replace_t3_graph([
+        {"thread_id": "root"},
+        {"thread_id": "early-child", "parent_thread_id": "root"},
+        {"thread_id": "child-only-root"},
+        {"thread_id": "only-child", "parent_thread_id": "child-only-root"},
+    ], [
+        {"session_key": "agy:root", "thread_id": "root"},
+        {"session_key": "agy:later", "thread_id": "root"},
+        {"session_key": "codex:early", "thread_id": "early-child"},
+        {"session_key": "claude:root", "thread_id": "root"},
+        {"session_key": "codex:child-only", "thread_id": "only-child"},
+    ])
+    tied_ts = "2026-11-04T12:00:00Z"
+    store.upsert_steps([
+        StepRecord("agy:root", "a", tied_ts, "Flash", input_tokens=3),
+        StepRecord("agy:later", "z", tied_ts, "Neon", input_tokens=5),
+        StepRecord("agy:later", "a", "2026-11-04T13:00:00+01:00", " Argon ", input_tokens=7),
+        StepRecord("agy:root", "later", "2026-11-04T13:00:00Z", "gemini-4-argon", input_tokens=11),
+        StepRecord("codex:early", "child", "2026-11-04T11:00:00Z", "gpt-6.2-sol", input_tokens=13),
+        StepRecord("claude:root", "zero", "2026-11-04T14:00:00Z", "Opus"),
+        StepRecord("codex:child-only", "child", tied_ts, "gpt-6.2-sol", input_tokens=17),
+    ])
+    store.upsert_sessions([SessionRecord("agy:later", "antigravity_secondary", "b", model="Neon")])
+
+    report = build_store_usage_report(store, NOW)
+    assert report.chat_history["root"] == ChatModelHistory(
+        "antigravity", "Argon", ("codex", "antigravity", "claude"),
+        {"codex": ("gpt-6.2-sol",), "antigravity": ("Argon", "Neon", "Flash"), "claude": ("Opus",)},
+    )
+    assert report.chat_history["child-only-root"] == ChatModelHistory(
+        None, None, ("codex",), {"codex": ("gpt-6.2-sol",)},
+    )
+    assert report.lifetime("root") == 39
+    assert report.all_time["root"].providers == ["Codex", "Antigravity"]
+    assert report.periods["today"].threads[0].providers == ["Codex", "Antigravity"]
+    store.close()
+
+
+@pytest.mark.parametrize("missing_model", [None, "  ", " Unknown ", "<synthetic>"])
+def test_external_chat_history_keeps_provider_with_missing_starter_model(tmp_path, missing_model):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore
+    from t3_telemetry.usage import ChatModelHistory, build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "external-history.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:cli", "claude", "root", model="Opus", origin_hint="cli"),
+        SessionRecord("native:child", "native", "child", parent_session_key="claude:cli"),
+    ])
+    store.upsert_steps([
+        StepRecord("native:child", "a", "2026-11-04T11:00:00Z", "  custom-model  ", input_tokens=2),
+        StepRecord("native:child", "b", "2026-11-04T11:30:00Z", "custom-model"),
+        StepRecord("claude:cli", "a", "2026-11-04T12:00:00Z", missing_model, input_tokens=3),
+        StepRecord("claude:cli", "b", "2026-11-04T13:00:00Z", "Opus", input_tokens=5),
+    ])
+
+    report = build_store_usage_report(store, NOW)
+    row_id = report.external[0].thread_id
+    assert row_id == "session:claude:cli"
+    assert report.chat_history[row_id] == ChatModelHistory(
+        "claude", None, ("other", "claude"), {"other": ("custom-model",), "claude": ("Opus",)},
+    )
+    assert report.lifetime(row_id) == 10
+    store.close()
+
+
 def test_store_week_spans_month_and_cycles(tmp_path):
     from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
     from t3_telemetry.usage import build_store_usage_report
@@ -635,10 +712,11 @@ def test_offset_for_round_trips():
     from t3_telemetry.usage import PERIODS, offset_for
 
     for ref in (NOW, datetime(2027, 1, 15, 12, tzinfo=ZONE)):
-        for key in PERIODS:
+        for key in (p for p in PERIODS if p != "lifetime"):
             for offset in range(0, -6, -1):
                 win = period_window(key, ref, offset)
                 assert offset_for(key, win.start, ref) == offset
+        assert offset_for("lifetime", ref, ref) == 0
 
 
 def test_report_period_provider_history_and_cache(tmp_path):

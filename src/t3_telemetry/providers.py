@@ -32,3 +32,19 @@ def family_label(key: str | None) -> str:
     if key is None:
         return "Other"
     return FAMILY_LABELS.get(key, "Other")
+
+
+def provider_family(instance_id: str, model: str | None = None) -> str:
+    """Return provider family ('Antigravity', 'Claude', 'Codex') from an instance id or model."""
+    low = (instance_id or "").lower()
+    if low.startswith("claude"):
+        return "Claude"
+    if low.startswith("codex"):
+        return "Codex"
+    if model:
+        m = model.lower()
+        if m.startswith("claude-"):
+            return "Claude"
+        if m.startswith("gpt-"):
+            return "Codex"
+    return "Antigravity"
