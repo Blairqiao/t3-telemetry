@@ -14,6 +14,7 @@ from t3_telemetry.activity import build_activity_entries, launch_targets
 from t3_telemetry.detail_screens import _action_detail_body, _activity_detail_body
 from t3_telemetry.limits import LimitRow
 from t3_telemetry.models import ThreadTelemetryNode
+from t3_telemetry.providers import family_label, provider_key
 from t3_telemetry.reasoning import display_reasoning_level, split_model_reasoning
 from t3_telemetry.screen_common import _agent_total, _fit
 from t3_telemetry.thread_view import SESSION_PREFIX
@@ -24,6 +25,13 @@ from t3_telemetry.tui import (
     window_start,
 )
 from t3_telemetry.ui import (
+    CHART_AQUA,
+    CHART_BLUE,
+    CHART_MAGENTA,
+    CHART_ORANGE,
+    CHART_VIOLET,
+    CHART_YELLOW,
+    PROVIDER_STYLES,
     SELECTED_ROW_STYLE,
     activity_range_label,
     activity_preview_lines,
@@ -48,6 +56,17 @@ from t3_telemetry.ui import (
     tab_title,
 )
 from t3_telemetry.usage import PERIOD_LABELS, stats_for_node
+
+
+_REASONING_STYLES = {
+    "minimal": CHART_BLUE,
+    "low": CHART_AQUA,
+    "medium": CHART_YELLOW,
+    "high": CHART_ORANGE,
+    "xhigh": CHART_MAGENTA,
+    "max": "bright_red",
+    "tiered": CHART_VIOLET,
+}
 
 
 def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens") -> Text:
@@ -242,9 +261,14 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
 
 
 def _about_lines(node: ThreadTelemetryNode, width: int) -> list[Text]:
-    model = model_pill(node.model, node.provider)
-    model.append(f" · {node.driver}", style="dim")
-    level = Text(f"reasoning: {display_reasoning_level(node.model, node.thinking_level)}", style="dim")
+    family = family_label(node.provider or provider_key(node.driver, node.provider_instance_id))
+    model = model_pill(node.model, family)
+    model.append(" · ", style="dim")
+    model.append(family if family != "Other" else node.driver or family, style=PROVIDER_STYLES[family])
+    reasoning = display_reasoning_level(node.model, node.thinking_level)
+    level = Text()
+    level.append("reasoning: ", style="dim")
+    level.append(reasoning, style=_REASONING_STYLES.get(reasoning, "dim"))
     status = Text()
     status.append(node.status.upper(), style=get_status_style(node.status))
     status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")

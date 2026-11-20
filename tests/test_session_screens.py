@@ -94,6 +94,34 @@ def test_overview_geometry_and_graph_growth():
         assert all(a < b for a, b in zip(graph_heights, graph_heights[1:]))
 
 
+def test_about_uses_provider_and_reasoning_colors():
+    from rich.console import Console
+
+    from t3_telemetry.session_screens import _about_lines
+    from t3_telemetry.ui import CHART_AQUA, CHART_ORANGE, PROVIDER_STYLES
+
+    thread = node()
+    console = Console()
+    for provider, family, reasoning, color in (
+        ("antigravity", "Antigravity", "low", CHART_AQUA),
+        ("claude", "Claude", "high", CHART_ORANGE),
+        ("codex", "Codex", None, None),
+    ):
+        thread.provider = provider
+        thread.driver = provider
+        thread.thinking_level = reasoning
+        identity, level, *_ = _about_lines(thread, 40)
+        expected = console.get_style(PROVIDER_STYLES[family]).color
+        assert identity.get_style_at_offset(console, identity.plain.index("model")).color == expected
+        assert identity.get_style_at_offset(console, identity.plain.index(family)).color == expected
+        assert level.get_style_at_offset(console, 0).dim
+        value_style = level.get_style_at_offset(console, level.plain.index(reasoning or "unknown"))
+        if color:
+            assert value_style.color == console.get_style(color).color and not value_style.dim
+        else:
+            assert value_style.dim
+
+
 def test_list_tabs_geometry_selection_and_preview():
     from t3_telemetry.session_screens import _activity_tab_body, _subagents_tab_body
 
