@@ -502,7 +502,7 @@ def test_inspector_lines():
         recent_days=[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],
     )
 
-    # 1. returns exactly height lines of width with duck-typed SimpleNamespace
+    # 1. Uses its content height and keeps each line within the requested width.
     lines = inspector_lines(
         title="My Thread",
         status="running",
@@ -516,7 +516,7 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    assert len(lines) == 18
+    assert len(lines) == 10
     for l in lines:
         assert l.cell_len == 60
         assert l.no_wrap is True
@@ -527,8 +527,8 @@ def test_inspector_lines():
     assert "opus-5.5" in full_text
     assert "Cache hit" in full_text
     assert "Total" in full_text
-    assert "1,204" in full_text
-    assert "Steps" in full_text
+    assert "created Nov 14 · active now · steps 1,204" in full_text
+    assert "Model history" not in full_text and "thinking tokens" not in full_text
     assert "Last 14 days" not in full_text
     assert "■ Cache hit" in full_text
     assert sum(set(line.plain.strip("│ ")) == {"█"} for line in lines) == 1
@@ -569,7 +569,7 @@ def test_inspector_lines():
         height=10,
         now=now,
     )
-    assert len(lines_none) == 10
+    assert len(lines_none) == 7
     full_none = "\n".join(l.plain for l in lines_none)
     assert "No usage recorded" in full_none
 
@@ -587,7 +587,7 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    assert len(lines_usd) == 18
+    assert len(lines_usd) == 10
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
     total = next(line for line in lines_usd if "Total cost" in line.plain)
@@ -780,6 +780,6 @@ def test_subagent_inspector_uses_descendant_rollup():
     assert len(inspector) == 14 and all(line.cell_len == 36 for line in inspector)
     assert "Child" in inspector[1].plain and "steps 2" in inspector[3].plain
     assert any("Total" in line.plain and "3.3k" in line.plain for line in inspector)
-    assert any("thinking" in line.plain and "30" in line.plain for line in inspector)
+    assert not any("thinking tokens" in line.plain for line in inspector)
     usd = subagent_inspector_lines(_session_node(), "usd", 36, 14)
     assert any("Total cost unpriced" in line.plain for line in usd)
