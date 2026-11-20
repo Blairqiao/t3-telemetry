@@ -250,7 +250,11 @@ def _model_effort_levels_text(
     entry = _find_effort_entry(effort, provider, model_name, unit=unit)
     if entry is None or not entry.levels or len(entry.levels) <= 1:
         return None
-    parts = Text("    effort: ", style="dim")
+    scale_label = "cost" if measure == "usd" else "tokens"
+    scale_style = "dim green" if measure == "usd" else "dim cyan"
+    parts = Text("    effort (", style="dim")
+    parts.append(scale_label, style=scale_style)
+    parts.append("): ", style="dim")
     for i, level in enumerate(entry.levels):
         if i:
             parts.append(" · ", style="dim")
@@ -364,7 +368,9 @@ def _window_section_lines(
                 stats.append_text(_tokens_text(_left_tokens_str(entry, model, now), dimmed=low))
                 eff_cell = _model_effort_cell(effort, fam, model.model, measure=measure, unit=unit)
                 if eff_cell.plain != "—":
-                    stats.append(" · eff ", style="dim")
+                    scale_tag = "$" if measure == "usd" else "tok"
+                    stats.append(" · eff", style="dim")
+                    stats.append(f"({scale_tag}) ", style="dim green" if measure == "usd" else "dim cyan")
                     stats.append_text(eff_cell)
                 fitted_stats = _fit(stats, width)
                 if is_selected:
@@ -373,7 +379,11 @@ def _window_section_lines(
                 if is_expanded:
                     levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
                     if levels_line is None:
-                        levels_line = Text("    effort: (no reasoning levels to compare)", style="dim")
+                        scale_label = "cost" if measure == "usd" else "tokens"
+                        scale_style = "dim green" if measure == "usd" else "dim cyan"
+                        levels_line = Text("    effort (", style="dim")
+                        levels_line.append(scale_label, style=scale_style)
+                        levels_line.append("): (no reasoning levels to compare)", style="dim")
                     lines.append(_fit(levels_line, width))
         return lines, hidden_models, hidden_pools, model_line_indices
 
@@ -392,7 +402,11 @@ def _window_section_lines(
     table.add_column("Tokens left" if width >= 76 else "Left", justify="right", no_wrap=True)
     table.add_column("Rel / tok" if width >= 76 else "Rel", justify="right", no_wrap=True)
     if show_effort:
-        table.add_column("Effort ×" if width >= 80 else "Effort", justify="right", no_wrap=True)
+        scale_tag = "$" if measure == "usd" else "tok"
+        scale_style = "dim green" if measure == "usd" else "dim cyan"
+        eff_hdr = Text("Effort ×" if width >= 80 else "Effort")
+        eff_hdr.append(f" ({scale_tag})", style=scale_style)
+        table.add_column(eff_hdr, justify="right", no_wrap=True)
 
     pad_cols = ("", "", "", "", "") if show_effort else ("", "", "", "")
     post_row_lines: dict[int, Text] = {}
@@ -438,7 +452,11 @@ def _window_section_lines(
             if is_expanded:
                 levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
                 if levels_line is None:
-                    levels_line = Text("    effort: (no reasoning levels to compare)", style="dim")
+                    scale_label = "cost" if measure == "usd" else "tokens"
+                    scale_style = "dim green" if measure == "usd" else "dim cyan"
+                    levels_line = Text("    effort (", style="dim")
+                    levels_line.append(scale_label, style=scale_style)
+                    levels_line.append("): (no reasoning levels to compare)", style="dim")
                 post_row_lines[row_index] = _fit(levels_line, width)
             row_index += 1
 
@@ -605,7 +623,13 @@ def _quota_body(
         if hidden_parts:
             suffix = "(M to show)" if inner_width < 68 else "(M to show all)"
             body.append(Text(f"  {' · '.join(hidden_parts)} hidden  {suffix}", style="dim"))
-        body.append(Text("  100% quota and left estimates use each window's observed token mix.  Effort × compares thinking levels.", style="dim"))
+        eff_scale_note = "by cost ($ for tokens)" if nav.measure == "usd" else "by tokens ($ for cost)"
+        if inner_width >= 115:
+            body.append(Text(f"  100% quota and left estimates use each window's observed token mix.  Effort × compares thinking levels {eff_scale_note}.", style="dim"))
+        elif inner_width >= 80:
+            body.append(Text(f"  100% quota uses observed mix.  Effort × compares thinking levels {eff_scale_note}.", style="dim"))
+        else:
+            body.append(Text(f"  Effort × compares thinking levels {eff_scale_note}.", style="dim"))
 
     return finish(body)
 

@@ -495,10 +495,14 @@ def test_quota_effort_helpers():
     # Expanded levels text
     levels_text = _model_effort_levels_text(effort, "claudeAgent", "claude-opus-5-5")
     assert levels_text is not None
-    assert "effort:" in levels_text.plain
+    assert "effort (tokens):" in levels_text.plain
     assert "low (base)" in levels_text.plain
     assert "medium 1.45×" in levels_text.plain
     assert "high 2.10×" in levels_text.plain
+
+    levels_usd = _model_effort_levels_text(effort, "claudeAgent", "claude-opus-5-5", measure="usd")
+    assert levels_usd is not None
+    assert "effort (cost):" in levels_usd.plain
 
     # None when no effort or single level
     assert _model_effort_levels_text(None, "claudeAgent", "claude-opus-5-5") is None
@@ -518,9 +522,10 @@ def test_quota_screen_renders_inline_effort_and_expanded_levels():
     body_compact = _quota_body(report, nav_compact, 36, 100, now, limits=limits, effort=effort)
     text_compact = "\n".join(line.plain for line in body_compact)
 
-    assert "Effort ×" in text_compact
+    assert "Effort × (tok)" in text_compact
     assert "2.10×" in text_compact
-    assert "effort: low (base)" not in text_compact
+    assert "effort (" not in text_compact
+    assert "Effort × compares thinking levels by tokens ($ for cost)." in text_compact
 
     # Expanded quota view (quota_expanded=True) shows low-confidence models/pools
     # but does NOT expand effort levels for all models automatically.
@@ -528,16 +533,25 @@ def test_quota_screen_renders_inline_effort_and_expanded_levels():
     body_expanded = _quota_body(report, nav_expanded, 36, 100, now, limits=limits, effort=effort)
     text_expanded = "\n".join(line.plain for line in body_expanded)
 
-    assert "Effort ×" in text_expanded
+    assert "Effort × (tok)" in text_expanded
     assert "2.10×" in text_expanded
-    assert "effort: low (base)" not in text_expanded
+    assert "effort (" not in text_expanded
 
     # Expanding effort for a specific model via toggle_quota_effort
     opus_key = ("claudeAgent", "all", "weekly", "claude-opus-5-5")
     nav_expanded.toggle_quota_effort(opus_key)
     body_effort = _quota_body(report, nav_expanded, 36, 100, now, limits=limits, effort=effort)
     text_effort = "\n".join(line.plain for line in body_effort)
-    assert "effort: low (base) · medium 1.45× · high 2.10×" in text_effort
+    assert "effort (tokens): low (base) · medium 1.45× · high 2.10×" in text_effort
+
+    # Measure toggle ($) switches scale to cost
+    nav_expanded.toggle_measure()
+    assert nav_expanded.measure == "usd"
+    body_usd = _quota_body(report, nav_expanded, 36, 100, now, limits=limits, effort=effort)
+    text_usd = "\n".join(line.plain for line in body_usd)
+    assert "Effort × ($)" in text_usd
+    assert "effort (cost): low (base) · medium 1.45× · high 2.10×" in text_usd
+    assert "Effort × compares thinking levels by cost ($ for tokens)." in text_usd
 
 
 def test_quota_model_selection_and_effort_toggle():
@@ -586,21 +600,21 @@ def test_quota_model_selection_and_effort_toggle():
     assert opus_key in nav.quota_effort_models
     body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
     text = "\n".join(line.plain for line in body)
-    assert "effort: low (base) · medium 1.45× · high 2.10×" in text
+    assert "effort (tokens): low (base) · medium 1.45× · high 2.10×" in text
 
     # Pressing 'e' again collapses effort
     browser.handle_key("e")
     assert opus_key not in nav.quota_effort_models
     body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
     text = "\n".join(line.plain for line in body)
-    assert "effort: low (base)" not in text
+    assert "effort (" not in text
 
     # Enter also toggles effort for selected model
     browser.handle_key("ENTER")
     assert opus_key in nav.quota_effort_models
     body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
     text = "\n".join(line.plain for line in body)
-    assert "effort: low (base) · medium 1.45× · high 2.10×" in text
+    assert "effort (tokens): low (base) · medium 1.45× · high 2.10×" in text
 
     # Pressing 'M' expands pools/models but does NOT expand effort for other models
     browser.handle_key("m")
