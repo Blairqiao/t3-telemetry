@@ -443,6 +443,7 @@ def run_live_loop(
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector, nav.history_open, nav.history_scroll,
             nav.period_focus, nav.period_model_key, nav.period_model_scroll,
             nav.quota_view, nav.quota_win, nav.quota_scroll, nav.quota_expanded,
+            nav.quota_model_key, tuple(sorted(nav.quota_effort_models)),
             nav.reasoning_scope, nav.reasoning_detail_scroll, nav.reasoning_unit,
             nav.reasoning_baseline, nav.reasoning_expanded,
         )
@@ -782,7 +783,8 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         keys = "W/S scroll  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
         models = "M confident" if nav.quota_expanded else "M all"
-        keys = f"W/S scroll  Esc home  A/D win:{nav.quota_win}  1-4 provider  U {nav.reasoning_unit}  B base:{nav.reasoning_baseline}  {money}  {models}  R refresh  q quit"
+        action = "W/S model  E effort" if nav.quota_model_keys else "W/S scroll"
+        keys = f"{action}  Esc home  A/D win:{nav.quota_win}  1-4 provider  U {nav.reasoning_unit}  B base:{nav.reasoning_baseline}  {money}  {models}  R refresh  q quit"
     elif nav.reasoning_view:
         details = "M compact" if nav.reasoning_expanded else "M stats"
         keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"

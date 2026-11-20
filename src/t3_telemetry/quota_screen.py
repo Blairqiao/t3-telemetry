@@ -21,6 +21,7 @@ from t3_telemetry.tui import NavigationState
 from t3_telemetry.ui import (
     PROVIDER_STYLES,
     _PERIOD_COST_STYLE,
+    SELECTED_ROW_STYLE,
     boxed,
     format_tokens,
     magnitude_text,
@@ -30,6 +31,7 @@ from t3_telemetry.ui import (
 )
 
 PoolKey = tuple[str, str, str]
+QuotaModelKey = tuple[str, str, str, str]  # (instance_id, pool, win, model)
 
 _WIN_TITLES = {"5h": "5-hour quota", "weekly": "Weekly quota"}
 _WIN_LABELS = {"all": "5h · weekly", "5h": "5-hour", "weekly": "weekly"}
@@ -128,6 +130,33 @@ def quota_pool_entries(
         )
         for key in sorted(all_keys, key=sort_key)
     ]
+
+
+def quota_model_keys_for_entries(
+    entries: list[QuotaPoolEntry],
+    windows: Sequence[str],
+    *,
+    expanded: bool,
+) -> list[QuotaModelKey]:
+    provider_ranks = {"Antigravity": 0, "Claude": 1, "Codex": 2}
+    families_present = {_provider_family(e.instance_id) for e in entries}
+    ordered_families = sorted(families_present, key=lambda f: (provider_ranks.get(f, 99), f))
+    keys: list[QuotaModelKey] = []
+    for family in ordered_families:
+        fam_entries = [e for e in entries if _provider_family(e.instance_id) == family]
+        for win in windows:
+            win_entries = [e for e in fam_entries if e.win == win]
+            for entry in win_entries:
+                fit = entry.fit
+                if fit is not None and fit.r2 > 0:
+                    models = list(fit.models) if expanded else [m for m in fit.models if m.confidence in ("medium", "high")]
+                elif fit is not None and expanded:
+                    models = list(fit.models)
+                else:
+                    models = []
+                for m in models:
+                    keys.append((entry.instance_id, entry.pool, entry.win, m.model))
+    return keys
 
 
 def _relative_text(relative: float | None, *, dimmed: bool = False) -> Text:
@@ -258,10 +287,12 @@ def _window_section_lines(
     effort: ReasoningReport | None = None,
     measure: str = "tokens",
     unit: str = "turn",
-) -> tuple[list[Text], int, int]:
+    selected_model_key: QuotaModelKey | None = None,
+    expanded_model_keys: set[QuotaModelKey] | None = None,
+) -> tuple[list[Text], int, int, dict[QuotaModelKey, int]]:
     """Build lines for one quota window (5h or weekly).
 
-    Returns ``(lines, hidden_models, hidden_pools)``.
+    Returns ``(lines, hidden_models, hidden_pools, model_line_indices)``.
     """
     hidden_models = 0
     hidden_pools = 0
@@ -301,11 +332,12 @@ def _window_section_lines(
                 hidden_pools += 1
 
     if not rows_to_render:
-        return [], hidden_models, hidden_pools
+        return [], hidden_models, hidden_pools, {}
 
     compact_names = width < 76
     if width < 56:
         lines: list[Text] = []
+        model_line_indices: dict[QuotaModelKey, int] = {}
         for entry, models, status_note in rows_to_render:
             fam = _provider_family(entry.instance_id)
             label = _pool_base_label(
@@ -318,14 +350,21 @@ def _window_section_lines(
                 header.append(f"  ({status_note})", style="dim")
             lines.append(_fit(header, width))
             for model in models:
+                m_key = (entry.instance_id, entry.pool, entry.win, model.model)
+                is_selected = selected_model_key is not None and m_key == selected_model_key
+                is_expanded = expanded_model_keys is not None and m_key in expanded_model_keys
                 low = model.confidence == "low"
-                m_line = Text("  ", no_wrap=True)
+                m_line = Text("▶ " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
                 m_line.append(short_model(model.model), style="dim" if low else "bold")
                 if low:
                     m_line.append(" (low)", style="dim")
                 m_line.append("  ")
                 m_line.append_text(_relative_text(model.relative, dimmed=low))
-                lines.append(_fit(m_line, width))
+                fitted_m_line = _fit(m_line, width)
+                if is_selected:
+                    fitted_m_line.stylize(SELECTED_ROW_STYLE)
+                model_line_indices[m_key] = len(lines)
+                lines.append(fitted_m_line)
 
                 stats = Text("    ", no_wrap=True)
                 stats.append("100% ", style="dim")
@@ -338,12 +377,16 @@ def _window_section_lines(
                 if eff_cell.plain != "—":
                     stats.append(" · eff ", style="dim")
                     stats.append_text(eff_cell)
-                lines.append(_fit(stats, width))
-                if expanded:
+                fitted_stats = _fit(stats, width)
+                if is_selected:
+                    fitted_stats.stylize(SELECTED_ROW_STYLE)
+                lines.append(fitted_stats)
+                if is_expanded:
                     levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
-                    if levels_line:
-                        lines.append(_fit(levels_line, width))
-        return lines, hidden_models, hidden_pools
+                    if levels_line is None:
+                        levels_line = Text("    effort: (no reasoning levels to compare)", style="dim")
+                    lines.append(_fit(levels_line, width))
+        return lines, hidden_models, hidden_pools, model_line_indices
 
     show_effort = width >= 66
     table = Table(
@@ -364,6 +407,7 @@ def _window_section_lines(
 
     pad_cols = ("", "", "", "", "") if show_effort else ("", "", "", "")
     post_row_lines: dict[int, Text] = {}
+    row_to_model_key: dict[int, QuotaModelKey] = {}
     row_index = 0
     for entry, models, status_note in rows_to_render:
         fam = _provider_family(entry.instance_id)
@@ -380,8 +424,11 @@ def _window_section_lines(
 
         fit = entry.fit
         for model in models:
+            m_key = (entry.instance_id, entry.pool, entry.win, model.model)
+            is_selected = selected_model_key is not None and m_key == selected_model_key
+            is_expanded = expanded_model_keys is not None and m_key in expanded_model_keys
             low = model.confidence == "low"
-            m_name = Text("  ", no_wrap=True)
+            m_name = Text("▶ " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
             m_name.append(short_model(model.model) if compact_names else model.model, style="dim" if low else "")
             if low:
                 m_name.append(" (low)", style="dim")
@@ -397,27 +444,29 @@ def _window_section_lines(
             ]
             if show_effort:
                 row_cells.append(_model_effort_cell(effort, fam, model.model, measure=measure, unit=unit))
-            table.add_row(*row_cells)
-            if expanded:
+            table.add_row(*row_cells, style=SELECTED_ROW_STYLE if is_selected else None)
+            row_to_model_key[row_index] = m_key
+            if is_expanded:
                 levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
-                if levels_line:
-                    post_row_lines[row_index] = _fit(levels_line, width)
+                if levels_line is None:
+                    levels_line = Text("    effort: (no reasoning levels to compare)", style="dim")
+                post_row_lines[row_index] = _fit(levels_line, width)
             row_index += 1
 
     rendered = renderable_lines(table, width)
-    if not post_row_lines:
-        return rendered, hidden_models, hidden_pools
-
     out_lines: list[Text] = []
+    model_line_indices: dict[QuotaModelKey, int] = {}
     if rendered:
         out_lines.append(rendered[0])
     for i in range(row_index):
+        if i in row_to_model_key:
+            model_line_indices[row_to_model_key[i]] = len(out_lines)
         if 1 + i < len(rendered):
             out_lines.append(rendered[1 + i])
         if i in post_row_lines:
             out_lines.append(post_row_lines[i])
 
-    return out_lines, hidden_models, hidden_pools
+    return out_lines, hidden_models, hidden_pools, model_line_indices
 
 
 def _quota_body(
@@ -431,8 +480,77 @@ def _quota_body(
     limits: list[LimitRow] | None = None,
     effort: ReasoningReport | None = None,
 ) -> list[Text]:
+    account_labels = {row.instance_id: row.label for row in limits or () if row.label}
+    entries = quota_pool_entries(report, nav.quota_win, provider=nav.home_provider)
+    windows = ("5h", "weekly") if nav.quota_win == "all" else (nav.quota_win,)
+    content_width = max(1, inner_width - 4)
+
+    visible_keys = quota_model_keys_for_entries(entries, windows, expanded=nav.quota_expanded)
+    nav.sync_quota_models(visible_keys)
+
+    body: list[Text] = []
+    total_hidden_models = 0
+    total_hidden_pools = 0
+    all_model_line_indices: dict[QuotaModelKey, int] = {}
+
+    # Group entries by provider family
+    provider_ranks = {"Antigravity": 0, "Claude": 1, "Codex": 2}
+    families_present = {_provider_family(e.instance_id) for e in entries}
+    ordered_families = sorted(families_present, key=lambda f: (provider_ranks.get(f, 99), f))
+
+    for family in ordered_families:
+        fam_entries = [e for e in entries if _provider_family(e.instance_id) == family]
+        provider_lines: list[Text] = []
+        panel_model_indices: dict[QuotaModelKey, int] = {}
+        for win in windows:
+            win_entries = [e for e in fam_entries if e.win == win]
+            if not win_entries:
+                continue
+            section_lines, h_models, h_pools, sec_indices = _window_section_lines(
+                win_entries,
+                content_width,
+                now,
+                expanded=nav.quota_expanded,
+                account_labels=account_labels,
+                effort=effort,
+                measure=nav.measure,
+                unit=nav.reasoning_unit,
+                selected_model_key=nav.quota_model_key,
+                expanded_model_keys=nav.quota_effort_models,
+            )
+            total_hidden_models += h_models
+            total_hidden_pools += h_pools
+            if section_lines:
+                if provider_lines:
+                    provider_lines.append(Text())
+                provider_lines.append(section_rule(_WIN_TITLES[win], content_width))
+                rule_idx = len(provider_lines)
+                for k, idx in sec_indices.items():
+                    panel_model_indices[k] = rule_idx + idx
+                provider_lines.extend(section_lines)
+
+        if provider_lines:
+            note = "all models" if nav.quota_expanded else "confident fits"
+            title = Text.assemble(
+                ("● ", PROVIDER_STYLES.get(family, "dim")),
+                (family, f"bold {PROVIDER_STYLES.get(family, 'cyan')}"),
+            )
+            current_body_len = len(body)
+            for k, idx in panel_model_indices.items():
+                all_model_line_indices[k] = current_body_len + 1 + idx
+            body.extend(boxed(provider_lines, inner_width, title=title, note=note))
+
+    selected_line_idx = all_model_line_indices.get(nav.quota_model_key) if nav.quota_model_key else None
+
     def finish(lines: list[Text]) -> list[Text]:
         nav.quota_max_scroll = max(0, len(lines) - inner_height)
+        if selected_line_idx is not None:
+            is_exp = nav.quota_model_key in nav.quota_effort_models
+            needed_bottom = selected_line_idx + (1 if is_exp else 0)
+            if selected_line_idx < nav.quota_scroll:
+                nav.quota_scroll = selected_line_idx
+            elif needed_bottom >= nav.quota_scroll + inner_height:
+                nav.quota_scroll = needed_bottom - inner_height + 1
         nav.quota_scroll = max(0, min(nav.quota_scroll, nav.quota_max_scroll))
         visible = list(lines[nav.quota_scroll:nav.quota_scroll + inner_height])
         visible.extend(Text() for _ in range(max(0, inner_height - len(visible))))
@@ -444,53 +562,6 @@ def _quota_body(
     if report is None:
         msg = "Loading quota…" if refreshing else "No quota data yet — keep t3-top open or run t3-top --quota-poll."
         return finish([Text(msg, style="italic" if refreshing else "dim italic")])
-
-    account_labels = {row.instance_id: row.label for row in limits or () if row.label}
-    entries = quota_pool_entries(report, nav.quota_win, provider=nav.home_provider)
-    windows = ("5h", "weekly") if nav.quota_win == "all" else (nav.quota_win,)
-    content_width = max(1, inner_width - 4)
-
-    body: list[Text] = []
-    total_hidden_models = 0
-    total_hidden_pools = 0
-
-    # Group entries by provider family
-    provider_ranks = {"Antigravity": 0, "Claude": 1, "Codex": 2}
-    families_present = {_provider_family(e.instance_id) for e in entries}
-    ordered_families = sorted(families_present, key=lambda f: (provider_ranks.get(f, 99), f))
-
-    for family in ordered_families:
-        fam_entries = [e for e in entries if _provider_family(e.instance_id) == family]
-        provider_lines: list[Text] = []
-        for win in windows:
-            win_entries = [e for e in fam_entries if e.win == win]
-            if not win_entries:
-                continue
-            section_lines, h_models, h_pools = _window_section_lines(
-                win_entries,
-                content_width,
-                now,
-                expanded=nav.quota_expanded,
-                account_labels=account_labels,
-                effort=effort,
-                measure=nav.measure,
-                unit=nav.reasoning_unit,
-            )
-            total_hidden_models += h_models
-            total_hidden_pools += h_pools
-            if section_lines:
-                if provider_lines:
-                    provider_lines.append(Text())
-                provider_lines.append(section_rule(_WIN_TITLES[win], content_width))
-                provider_lines.extend(section_lines)
-
-        if provider_lines:
-            note = "all models" if nav.quota_expanded else "confident fits"
-            title = Text.assemble(
-                ("● ", PROVIDER_STYLES.get(family, "dim")),
-                (family, f"bold {PROVIDER_STYLES.get(family, 'cyan')}"),
-            )
-            body.extend(boxed(provider_lines, inner_width, title=title, note=note))
 
     if not body:
         if total_hidden_models or total_hidden_pools:
