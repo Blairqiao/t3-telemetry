@@ -16,7 +16,7 @@ from t3_telemetry.limits import LimitRow
 from t3_telemetry.models import ThreadTelemetryNode
 from t3_telemetry.providers import family_label, provider_key
 from t3_telemetry.reasoning import display_reasoning_level, split_model_reasoning
-from t3_telemetry.screen_common import _agent_total, _fit
+from t3_telemetry.screen_common import _agent_total, _fit, inspector_layout
 from t3_telemetry.thread_view import SESSION_PREFIX
 from t3_telemetry.tui import (
     NavigationState,
@@ -150,10 +150,9 @@ def _activity_tab_body(
     """Render the windowed activity list and its optional preview."""
     if inner_height <= 0:
         return []
-    split = nav.inspector and inner_width >= 110
-    list_w = round(inner_width * 0.6) if split else inner_width
+    list_w, list_h, preview_w, preview_h = inspector_layout(inner_width, inner_height, nav.inspector)
     table_w = max(1, list_w - 4)
-    header, rows = table_geometry(max(0, inner_height - 2))
+    header, rows = table_geometry(max(0, list_h - 2))
     ids = [entry.entry_id for entry in entries]
     selected = ids.index(screen.selected_activity_id) if screen.selected_activity_id in ids else max(0, len(entries) - 1)
     start = window_start(len(entries), selected, screen.activity_offset, rows)
@@ -169,12 +168,13 @@ def _activity_tab_body(
         content = renderable_lines(table, table_w)
     else:
         content = [Text("No recorded activity for this agent.", style="dim italic")]
-    left = boxed(content, list_w, title="Activity", note=note, focused=True, height=inner_height)[:inner_height]
-    if not split:
-        return left
-    right_w = inner_width - list_w - 1
-    right = activity_preview_lines(entries[selected] if entries else None, nav.measure, right_w, inner_height)
-    return hstack([left, right[:inner_height]], [list_w, right_w], gap=1)[:inner_height]
+    listing = boxed(content, list_w, title="Activity", note=note, focused=True, height=list_h)[:list_h]
+    if not preview_h:
+        return listing
+    preview = activity_preview_lines(entries[selected] if entries else None, nav.measure, preview_w, preview_h)
+    if list_h < inner_height:
+        return listing + preview
+    return hstack([listing, preview], [list_w, preview_w], gap=1)
 
 
 def _subagents_tab_body(
@@ -189,10 +189,9 @@ def _subagents_tab_body(
     if inner_height <= 0:
         return []
     children = list(node.subagents)
-    split = nav.inspector and inner_width >= 110
-    list_w = round(inner_width * 0.6) if split else inner_width
+    list_w, list_h, inspector_w, inspector_h = inspector_layout(inner_width, inner_height, nav.inspector)
     table_w = max(1, list_w - 4)
-    header, rows = table_geometry(max(0, inner_height - 2))
+    header, rows = table_geometry(max(0, list_h - 2))
     ids = [child.thread_id for child in children]
     selected = ids.index(screen.selected_child_id) if screen.selected_child_id in ids else 0
     start = window_start(len(children), selected, screen.child_scroll, rows)
@@ -205,12 +204,13 @@ def _subagents_tab_body(
         content = renderable_lines(table, table_w)
     else:
         content = [Text("No subagents.", style="dim italic")]
-    left = boxed(content, list_w, title="Subagents", note=note, focused=True, height=inner_height)[:inner_height]
-    if not split:
-        return left
-    right_w = inner_width - list_w - 1
-    right = subagent_inspector_lines(children[selected] if children else None, nav.measure, right_w, inner_height)
-    return hstack([left, right[:inner_height]], [list_w, right_w], gap=1)[:inner_height]
+    listing = boxed(content, list_w, title="Subagents", note=note, focused=True, height=list_h)[:list_h]
+    if not inspector_h:
+        return listing
+    details = subagent_inspector_lines(children[selected] if children else None, nav.measure, inspector_w, inspector_h)
+    if list_h < inner_height:
+        return listing + details
+    return hstack([listing, details], [list_w, inspector_w], gap=1)
 
 
 def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int,

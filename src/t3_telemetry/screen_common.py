@@ -10,6 +10,19 @@ from t3_telemetry.ui import format_measure
 from t3_telemetry.usage import PERIOD_LABELS, node_cost
 
 
+def inspector_layout(width: int, height: int, enabled: bool) -> tuple[int, int, int, int]:
+    """Return list width and height followed by inspector width and height."""
+    if not enabled:
+        return width, height, 0, 0
+    if width >= 110:
+        list_width = round(width * 0.6)
+        return list_width, height, width - list_width - 1, height
+    if height >= 12:
+        inspector_height = min(20, height - 4, max(11, height * 2 // 5))
+        return width, height - inspector_height, width, inspector_height
+    return width, height, 0, 0
+
+
 def provider_tabs_title(nav: NavigationState) -> Text:
     title = Text()
     title.append(" ")

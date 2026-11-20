@@ -133,7 +133,7 @@ def test_list_tabs_geometry_selection_and_preview():
     screen = ScreenState(thread.thread_id, selected_activity_id=entries[0].entry_id,
                          selected_child_id=children[0].thread_id)
     nav = NavigationState(stack=[screen])
-    for width in (80, 109, 110, 120):
+    for width in (80, 106, 110, 120):
         for inspector in (False, True):
             nav.inspector = inspector
             for render in (lambda: _activity_tab_body(thread, nav, screen, entries, 20, width),
@@ -142,9 +142,13 @@ def test_list_tabs_geometry_selection_and_preview():
                 assert len(lines) == 20
                 assert all(line.cell_len == width for line in lines)
             text = '\n'.join(line.plain for line in _activity_tab_body(thread, nav, screen, entries, 20, width))
-            assert ('Preview' in text) == (inspector and width >= 110)
+            assert ('Preview' in text) == inspector
+            if inspector:
+                assert ('Preview' in text.splitlines()[0]) == (width >= 110)
             text = '\n'.join(line.plain for line in _subagents_tab_body(thread, nav, screen, 20, width))
-            assert ('Inspector' in text) == (inspector and width >= 110)
+            assert ('Inspector' in text) == inspector
+            if inspector:
+                assert ('Inspector' in text.splitlines()[0]) == (width >= 110)
 
     nav.inspector = True
     for child in children:
