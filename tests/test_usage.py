@@ -94,21 +94,25 @@ def test_usage_cache_background_refresh_keeps_old_report(tmp_path):
     from t3_telemetry.usage import UsageCache
 
     now = [0.0]
-    release = threading.Event()
-    reports = iter(["first", "second"])
+    release_first = threading.Event()
+    release_second = threading.Event()
+    reports = iter([("first", release_first), ("second", release_second)])
 
     def reader(*_):
-        report = next(reports)
-        if report == "second":
-            release.wait(5)
+        report, ready = next(reports)
+        ready.wait(5)
         return report
 
     cache = UsageCache(max_age=5, clock=lambda: now[0], reader=reader, background=True)
-    assert cache.get(tmp_path, None) == "first"  # no report yet: synchronous
+    assert cache.get(tmp_path, None) is None
+    assert cache.get(tmp_path, None) is None  # only one initial worker
+    release_first.set()
+    cache._worker.join(5)
+    assert cache.get(tmp_path, None) == "first"
     now[0] = 6
     assert cache.get(tmp_path, None) == "first"  # refresh runs in the background
     assert cache.get(tmp_path, None) == "first"  # one worker at a time
-    release.set()
+    release_second.set()
     cache._worker.join(5)
     assert cache.get(tmp_path, None) == "second"
 
@@ -127,6 +131,7 @@ def test_usage_cache_background_worker_swallows_unexpected_errors(tmp_path):
 
     cache = UsageCache(max_age=5, clock=lambda: now[0], reader=reader, background=True)
     cache.get(tmp_path, None)
+    cache._worker.join(5)
     now[0] = 6
     cache.get(tmp_path, None)
     cache._worker.join(5)

@@ -300,8 +300,17 @@ def run_live_loop(
         # First run: backfill before the full-screen view opens, with visible progress,
         # so the Usage section doesn't start from partial totals.
         _sync_with_progress(collector, _read_t3_or_empty(t3_dir))
+    sync_worker: threading.Thread | None = None
+
+    def read_live_usage(_t3_dir: Path, snapshot: T3StateSnapshot) -> UsageReport:
+        # Let the current collection pass finish before reading its rows.
+        worker = sync_worker
+        if worker is not None:
+            worker.join()
+        return read_store_usage_report(store, snapshot)
+
     usage_cache = _usage_cache if _usage_cache is not None else UsageCache(
-        background=True, reader=lambda d, s: read_store_usage_report(store, s)
+        background=True, reader=read_live_usage,
     )
     quota_cache = _quota_cache if _quota_cache is not None else QuotaCache(
         max_age=15.0,
@@ -317,7 +326,6 @@ def run_live_loop(
     )
     # Effort multipliers for every model in the open period, built like the per-model report.
     effort_cache = ReasoningCache(max_age=15.0, background=_reasoning_cache is None, reader=reasoning_cache.reader)
-    sync_worker = None
     last_sync = None
     poller = _agy_poller
     # Test-driven loops (_adapter or _max_iterations) never start the real CLIs.
@@ -349,7 +357,6 @@ def run_live_loop(
     quota = None
     reasoning = None
     quota_effort = None
-    last_period = None
     cached_snapshot = None
     cached_roots: list[AppThreadRecord] = []
     tree_node_cache: dict[str, ThreadTelemetryNode] = {}
@@ -482,14 +489,7 @@ def run_live_loop(
                             collector.sync(snapshot)
                             last_sync = now
                         start_sync(snapshot, now)
-                        if _usage_cache is None and not args.no_store and usage_cache.report is None:
-                            # UsageCache normally reads its first report synchronously.
-                            if (usage_cache.built_at is None or
-                                    usage_cache.clock() - usage_cache.built_at >= usage_cache.max_age):
-                                usage_cache._start_worker(t3_dir, snapshot)
-                        else:
-                            usage = usage_cache.get(t3_dir, snapshot, force=polls == 1 or browser.navigation.period != last_period)
-                        last_period = browser.navigation.period
+                        usage = usage_cache.get(t3_dir, snapshot)
                         if browser.navigation.quota_view and not browser.navigation.stack:
                             force_q = browser.navigation.quota_refresh_requested
                             browser.navigation.quota_refresh_requested = False
