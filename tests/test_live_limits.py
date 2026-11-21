@@ -139,3 +139,25 @@ def test_codex_rpc_reads_replies_that_arrive_in_one_write():
     result = real_codex_rpc([sys.executable, "-c", server], {}, ".", 5)
     assert result == {"ok": True}
     assert _time.monotonic() - started < 3
+
+
+def test_live_clients_set_noop_browser(monkeypatch):
+    from t3_telemetry.live_limits import NOOP_BROWSER
+
+    monkeypatch.setenv("BROWSER", "/usr/bin/open")
+    monkeypatch.setattr("t3_telemetry.live_limits.find_claude", lambda override=None: "/bin/claude")
+    monkeypatch.setattr("t3_telemetry.live_limits.find_codex", lambda override=None: "/bin/codex")
+
+    seen = []
+
+    def run_claude(argv, env, cwd, timeout):
+        seen.append(("claude", env["BROWSER"]))
+        return 0, claude_stream(12), ""
+
+    def run_codex(argv, env, cwd, timeout):
+        seen.append(("codex", env["BROWSER"]))
+        return codex_result(25)
+
+    assert isinstance(ClaudeUsageClient(run_claude).fetch("claudeAgent", NOW), Observation)
+    assert isinstance(CodexRateLimitsClient(run_codex).fetch("codex", NOW), Observation)
+    assert seen == [("claude", NOOP_BROWSER), ("codex", NOOP_BROWSER)]
