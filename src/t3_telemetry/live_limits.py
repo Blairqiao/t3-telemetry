@@ -33,6 +33,7 @@ from pathlib import Path
 from t3_telemetry.limits import WEEK_MINUTES, Observation, _five_hour_window, _fraction, _parse_ts
 
 TIMEOUT_SECONDS = 30
+NOOP_BROWSER = shutil.which("true") or "/usr/bin/true"
 CLAUDE_ARGS = ["-p", "/usage", "--no-session-persistence", "--output-format", "stream-json", "--verbose"]
 AUTH_MARKERS = ("not logged in", "please log in", "please run /login", "authentication", "invalid api key")
 
@@ -104,7 +105,12 @@ class ClaudeUsageClient:
             return "claude not installed"
         run = self.runner or claude_runner
         try:
-            code, out, err = run([claude, *CLAUDE_ARGS], dict(os.environ), tempfile.gettempdir(), TIMEOUT_SECONDS)
+            code, out, err = run(
+                [claude, *CLAUDE_ARGS],
+                dict(os.environ, BROWSER=NOOP_BROWSER),
+                tempfile.gettempdir(),
+                TIMEOUT_SECONDS,
+            )
         except FileNotFoundError:
             return "claude not installed"
         except subprocess.TimeoutExpired:
@@ -196,7 +202,12 @@ class CodexRateLimitsClient:
             return "codex not installed"
         rpc = self.rpc or codex_rpc
         try:
-            result = rpc([codex, "app-server"], dict(os.environ), tempfile.gettempdir(), TIMEOUT_SECONDS)
+            result = rpc(
+                [codex, "app-server"],
+                dict(os.environ, BROWSER=NOOP_BROWSER),
+                tempfile.gettempdir(),
+                TIMEOUT_SECONDS,
+            )
         except FileNotFoundError:
             return "codex not installed"
         except subprocess.TimeoutExpired:

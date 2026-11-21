@@ -14,11 +14,14 @@ With a single Antigravity account and no mapping, the real HOME is used.
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
+import ctypes.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -32,10 +35,41 @@ from t3_telemetry.quota_log import QuotaReading
 
 USAGE_ARGS = ["-p", "/usage", "--output-format", "json"]
 TIMEOUT_SECONDS = 30
+NOOP_BROWSER = shutil.which("true") or "/usr/bin/true"
+SLEEP_CHECK_INTERVAL = 5.0
 AUTH_MARKERS = ("authentication required", "please visit the url to log in", "not logged in",
                 "please log in", "authentication expired")
 # (argv, env, cwd, timeout) -> (returncode, stdout, stderr)
 Runner = Callable[[list[str], dict[str, str], str, float], tuple[int, str, str]]
+
+_cg_lib: object | None = None
+_cg_loaded = False
+
+
+def is_display_asleep() -> bool:
+    """Return True on macOS when the main display is asleep or the lid is closed."""
+    if sys.platform != "darwin":
+        return False
+    global _cg_lib, _cg_loaded
+    if not _cg_loaded:
+        _cg_loaded = True
+        try:
+            path = ctypes.util.find_library("CoreGraphics")
+            if path:
+                cg = ctypes.cdll.LoadLibrary(path)
+                cg.CGMainDisplayID.restype = ctypes.c_uint32
+                cg.CGMainDisplayID.argtypes = []
+                cg.CGDisplayIsAsleep.restype = ctypes.c_bool
+                cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+                _cg_lib = cg
+        except Exception:
+            _cg_lib = None
+    if _cg_lib is None:
+        return False
+    try:
+        return bool(_cg_lib.CGDisplayIsAsleep(_cg_lib.CGMainDisplayID()))
+    except Exception:
+        return False
 
 
 def config_path() -> Path:
@@ -261,7 +295,7 @@ class AgyQuotaClient:
             if not home.is_dir():
                 return "agy HOME missing"
             _unlock_keychain(home)
-        env = dict(os.environ, HOME=str(home))
+        env = dict(os.environ, HOME=str(home), BROWSER=NOOP_BROWSER)
         try:
             run = self.runner or subprocess_runner
             code, out, err = run([agy, *USAGE_ARGS], env, tempfile.gettempdir(), TIMEOUT_SECONDS)
@@ -303,12 +337,19 @@ class AgyQuotaPoller:
 
     def __init__(self, t3_dir: Path, client: AgyQuotaClient | None = None, interval: float = 60.0,
                  live: dict | None = None,
-                 on_result: Callable[[str, Observation], None] | None = None):
+                 on_result: Callable[[str, Observation], None] | None = None,
+                 display_asleep: Callable[[], bool] | None = None,
+                 sleep_check_interval: float | None = None):
         self.t3_dir = Path(t3_dir)
         self.client = client if client is not None else AgyQuotaClient(self.t3_dir)
         self.live = dict(live or {})
         self.interval = interval
         self.on_result = on_result
+        self._display_asleep = display_asleep  # None: is_display_asleep, looked up per call
+        self._sleep_check_interval = (
+            sleep_check_interval if sleep_check_interval is not None
+            else min(SLEEP_CHECK_INTERVAL, interval)
+        )
         self._lock = threading.Lock()
         self._results: dict[str, AgyResult] = {}
         self._version = 0
@@ -355,12 +396,23 @@ class AgyQuotaPoller:
         with self._lock:
             self._version += 1
 
+    def _is_display_asleep(self) -> bool:
+        check = self._display_asleep or is_display_asleep
+        try:
+            return bool(check())
+        except Exception:
+            return False
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
         def run() -> None:
             while not self._stop.is_set():
+                if self._is_display_asleep():
+                    if self._stop.wait(self._sleep_check_interval):
+                        break
+                    continue
                 self.poll_once()
                 if self._stop.wait(self.interval):
                     break

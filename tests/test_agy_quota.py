@@ -298,3 +298,90 @@ def test_poller_callback_runs_for_successes_outside_lock(tmp_path):
     poller.poll_once()
     assert calls == [("first", observation), ("last", observation)]
     assert poller.version == 1
+
+
+def test_fetch_sets_noop_browser(tmp_path, monkeypatch):
+    from t3_telemetry.agy_quota import NOOP_BROWSER
+
+    monkeypatch.setenv("BROWSER", "/usr/bin/open")
+    settings(tmp_path, "only")
+    seen_env = {}
+
+    def run(argv, env, cwd, timeout):
+        seen_env.update(env)
+        return 0, json.dumps(agy_usage()), ""
+
+    client = AgyQuotaClient(tmp_path, run, homes={"only": Path.home()}, binary="/bin/agy")
+    assert isinstance(client.fetch("only", NOW), Observation)
+    assert seen_env["BROWSER"] == NOOP_BROWSER
+
+
+def test_poller_pauses_while_display_asleep_and_resumes_on_wake(tmp_path):
+    import threading
+    import time
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    settings(tmp_path, "only")
+    asleep = True
+    polled = threading.Event()
+    calls = []
+
+    class Client:
+        def fetch(self, instance, now):
+            calls.append(instance)
+            polled.set()
+            return Observation(0.2, RESET_DT, NOW)
+
+    poller = AgyQuotaPoller(
+        tmp_path,
+        client=Client(),
+        interval=60.0,
+        display_asleep=lambda: asleep,
+        sleep_check_interval=0.01,
+    )
+    poller.start()
+    try:
+        time.sleep(0.05)
+        assert calls == []
+        assert poller.version == 0
+        asleep = False
+        assert polled.wait(timeout=1.0)
+        assert calls == ["only"]
+    finally:
+        poller.stop()
+
+
+def test_poller_treats_display_check_error_as_awake(tmp_path):
+    import threading
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    settings(tmp_path, "only")
+    polled = threading.Event()
+
+    class Client:
+        def fetch(self, instance, now):
+            polled.set()
+            return Observation(0.2, RESET_DT, NOW)
+
+    def broken_check():
+        raise RuntimeError("cg unavailable")
+
+    poller = AgyQuotaPoller(
+        tmp_path,
+        client=Client(),
+        interval=60.0,
+        display_asleep=broken_check,
+        sleep_check_interval=0.01,
+    )
+    poller.start()
+    try:
+        assert polled.wait(timeout=1.0)
+    finally:
+        poller.stop()
+
+
+def test_is_display_asleep_non_darwin(monkeypatch):
+    from t3_telemetry.agy_quota import is_display_asleep
+
+    monkeypatch.setattr("t3_telemetry.agy_quota.sys.platform", "linux")
+    assert is_display_asleep() is False
