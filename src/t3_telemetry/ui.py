@@ -37,8 +37,8 @@ from t3_telemetry.tui import window_start
 from t3_telemetry.usage import PROVIDER_ORDER, SCOPE_ORDER, ModelUsage, PeriodUsage, TokenBreakdown, UsageStats, cache_hit_pct, node_cost, stats_for_node, step_usd, turn_cost
 
 
-# Focused selection: bright cyan text matching focused accents; the ▶ marker carries it without color.
-SELECTED_ROW_STYLE = "bold bright_cyan"
+# Focused selection: standardized bold cyan matching focused borders, tabs, and the ▶ marker.
+SELECTED_ROW_STYLE = "bold cyan"
 
 
 def get_status_style(status: str | None) -> str:

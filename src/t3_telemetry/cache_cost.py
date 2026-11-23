@@ -615,40 +615,25 @@ def node_cache_snapshot(
 
 
 def format_cache_badge(est: CacheEstimate) -> Text:
-    """Format a compact cache badge for table rows."""
-    if est.status == "unknown" or est.cold_turn_usd is None or est.warm_turn_usd is None:
+    """Format a compact cache badge for table rows.
+
+    Warm caches and cheap (< $0.25) cold/expiring caches render nothing so the
+    chat list stays visually quiet.
+    """
+    if est.status in ("unknown", "warm") or est.cold_turn_usd is None or est.warm_turn_usd is None:
+        return Text("")
+    if est.cold_turn_usd < ALERT_MIN_COLD_USD:
         return Text("")
 
     if est.status == "cold":
-        if est.ttl_estimated:
-            prefix = "~cold "
-        elif est.cold_turn_usd >= ALERT_MIN_COLD_USD:
-            prefix = "COLD "
-        else:
-            prefix = "cold "
-
-        label = f"{prefix}{_fmt_usd_compact(est.cold_turn_usd)}"
-        if not est.ttl_estimated and est.cold_turn_usd >= 0.50:
-            style = "bold bright_red"
-        elif est.cold_turn_usd >= ALERT_MIN_COLD_USD:
-            style = f"bold {CHART_YELLOW}"
-        else:
-            style = "dim"
+        label = f"COLD {_fmt_usd_compact(est.cold_turn_usd)}"
+        style = "bold bright_red" if (not est.ttl_estimated and est.cold_turn_usd >= 0.50) else f"bold {CHART_YELLOW}"
         return Text(label, style=style)
 
-    if est.status == "expiring":
-        rem = _fmt_minutes(est.remaining_minutes or 0.0)
-        cost_str = _fmt_usd_compact(est.cold_turn_usd)
-        label = f"~{rem}→{cost_str}" if est.ttl_estimated else f"{rem}→{cost_str}"
-        style = f"bold {CHART_YELLOW}" if est.cold_turn_usd >= ALERT_MIN_COLD_USD else "dim"
-        return Text(label, style=style)
-
-    # est.status == "warm"
-    cost_str = _fmt_usd_compact(est.warm_turn_usd)
+    # est.status == "expiring"
     rem = _fmt_minutes(est.remaining_minutes or 0.0)
-    label = f"~warm {cost_str}" if est.ttl_estimated else f"{rem} · {cost_str}"
-    style = CHART_AQUA if est.context_tokens >= 50_000 else "dim"
-    return Text(label, style=style)
+    cost_str = _fmt_usd_compact(est.cold_turn_usd)
+    return Text(f"{rem}→{cost_str}", style=f"bold {CHART_YELLOW}")
 
 
 def cache_alert_items(
@@ -715,28 +700,25 @@ def format_session_cache_lines(est: CacheEstimate, width: int) -> list[Text]:
     if est.status == "unknown" or est.warm_turn_usd is None or est.cold_turn_usd is None:
         return []
 
-    ttl_note = "empirical TTL" if est.ttl_source == "empirical" else "est. TTL"
     line1 = Text("Cache ")
     if est.status == "cold":
-        if est.ttl_estimated:
-            state_text = f"~cold ({ttl_note})"
-            state_style = f"bold {CHART_YELLOW}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
+        state_text = f"COLD (idle {_fmt_minutes(est.idle_minutes)})"
+        if (est.cold_turn_usd or 0.0) < ALERT_MIN_COLD_USD:
+            state_style = "dim"
+        elif not est.ttl_estimated and (est.cold_turn_usd or 0.0) >= 0.50:
+            state_style = "bold bright_red"
         else:
-            state_text = f"COLD (idle {_fmt_minutes(est.idle_minutes)})"
-            state_style = "bold bright_red" if (est.cold_turn_usd or 0.0) >= 0.50 else f"bold {CHART_YELLOW}"
+            state_style = f"bold {CHART_YELLOW}"
         line1.append(state_text, style=state_style)
         line1.append(f" · next ~{_fmt_usd_compact(est.cold_turn_usd)} (warm {_fmt_usd_compact(est.warm_turn_usd)})")
     elif est.status == "expiring":
         rem = _fmt_minutes(est.remaining_minutes or 0.0)
-        state_text = f"~expiring {rem}" if est.ttl_estimated else f"expiring {rem}"
+        state_text = f"expiring {rem}"
         state_style = f"bold {CHART_YELLOW}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
         line1.append(state_text, style=state_style)
         line1.append(f" · next {_fmt_usd_compact(est.warm_turn_usd)} (cold ~{_fmt_usd_compact(est.cold_turn_usd)})")
     else:  # warm
-        if est.ttl_estimated:
-            state_text = f"~warm {_fmt_minutes(est.remaining_minutes or 0.0)}" if est.ttl_source == "empirical" else "~warm"
-        else:
-            state_text = f"warm {_fmt_minutes(est.remaining_minutes or 0.0)}"
+        state_text = f"warm {_fmt_minutes(est.remaining_minutes or 0.0)}"
         state_style = CHART_AQUA if est.context_tokens >= 50_000 else "dim"
         line1.append(state_text, style=state_style)
         line1.append(f" · next {_fmt_usd_compact(est.warm_turn_usd)} (cold ~{_fmt_usd_compact(est.cold_turn_usd)})")

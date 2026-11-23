@@ -3259,13 +3259,13 @@ def test_home_cache_badges_share_one_column():
         return SimpleNamespace(thread_id=tid, title=f"Chat {tid}", default_provider="claudeAgent",
                                provider="claudeAgent", model=model, origin="T3", history=None)
 
-    roots = [root("a", "claude-opus-5-5"), root("b", "claude-haiku-5-5")]
+    roots = [root("a", "claude-opus-5-5"), root("b", "claude-sonnet-5-5")]
     usage = SimpleNamespace(
         all_time={r.thread_id: ThreadUsage(r.thread_id, r.title, "idle", [], TokenBreakdown(input_tokens=10_000)) for r in roots},
         cache_snapshots={
             "a": ChatCacheSnapshot(family="Claude", model="claude-opus-5-5", context_tokens=100_000,
-                                   last_step_ts=now - timedelta(minutes=5)),
-            "b": ChatCacheSnapshot(family="Claude", model="claude-haiku-5-5", context_tokens=100_000,
+                                   last_step_ts=now - timedelta(minutes=55)),
+            "b": ChatCacheSnapshot(family="Claude", model="claude-sonnet-5-5", context_tokens=100_000,
                                    last_step_ts=now - timedelta(hours=2)),
         },
     )
