@@ -190,52 +190,37 @@ def estimate_cache(
     )
 
 
-def node_cache_snapshot(node: ThreadTelemetryNode) -> ChatCacheSnapshot | None:
-    """Build a cache snapshot from a ThreadTelemetryNode's own steps."""
+def node_cache_snapshot(
+    node: ThreadTelemetryNode,
+    history: ChatCacheSnapshot | None = None,
+) -> ChatCacheSnapshot | None:
+    """Build a cache snapshot from a ThreadTelemetryNode's own steps.
+
+    Warmth fields (family, model, context, last timestamp) come from the node's
+    latest own step. Cold-rewrite history comes only from ``history``, normally
+    ``UsageReport.cache_snapshots[node.thread_id]``: node steps are whole turns
+    summed across every API call and merged across the thread's sessions, so
+    the per-call heuristic in ``detect_cold_rewrite`` cannot run on them.
+    """
     if not node.steps:
         return None
 
-    valid_steps: list[tuple[datetime, Any]] = []
+    latest: tuple[datetime, Any] | None = None
     for step in node.steps:
         raw = step.completed_at or step.started_at
         if not raw:
             continue
         try:
-            ts = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            valid_steps.append((_to_utc(ts), step))
+            ts = _to_utc(datetime.fromisoformat(raw.replace("Z", "+00:00")))
         except (ValueError, TypeError):
             continue
+        if latest is None or ts >= latest[0]:
+            latest = (ts, step)
 
-    if not valid_steps:
+    if latest is None:
         return None
 
-    cold_events = 0
-    cold_penalty_usd = 0.0
-    prev_ts: datetime | None = None
-    prev_ctx: int = 0
-
-    valid_steps.sort(key=lambda item: item[0])
-    for ts, step in valid_steps:
-        counts = (
-            step.input_tokens,
-            step.cache_read_tokens,
-            step.cache_creation_tokens,
-            step.output_tokens,
-        )
-        ctx = sum(counts)
-        step_model = step.model or node.model
-        fam_key = step.provider or node.provider or provider_key(node.driver, node.provider_instance_id)
-        step_family = family_label(fam_key)
-        if prev_ts is not None:
-            cost = step_cost(step_model, ts, *counts)
-            penalty = detect_cold_rewrite(prev_ts, prev_ctx, ts, step_family, step_model, counts, cost)
-            if penalty > 0.0:
-                cold_events += 1
-                cold_penalty_usd += penalty
-        prev_ts = ts
-        prev_ctx = ctx
-
-    last_ts, last_step = valid_steps[-1]
+    last_ts, last_step = latest
     context_tokens = node.context_used_tokens or (
         last_step.input_tokens
         + last_step.cache_read_tokens
@@ -254,8 +239,8 @@ def node_cache_snapshot(node: ThreadTelemetryNode) -> ChatCacheSnapshot | None:
         model=model,
         context_tokens=context_tokens,
         last_step_ts=last_ts,
-        cold_events=cold_events,
-        cold_penalty_usd=cold_penalty_usd,
+        cold_events=history.cold_events if history is not None else 0,
+        cold_penalty_usd=history.cold_penalty_usd if history is not None else 0.0,
     )
 
 
