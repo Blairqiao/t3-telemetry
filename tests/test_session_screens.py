@@ -171,3 +171,168 @@ def test_list_tabs_empty_states():
     subagents = _subagents_tab_body(thread, nav, screen, 12, 80)
     assert 'No recorded activity for this agent.' in '\n'.join(line.plain for line in activity)
     assert 'No subagents.' in '\n'.join(line.plain for line in subagents)
+
+
+def test_session_screens_cache_warmth_and_rewrites():
+    import io
+    from datetime import timedelta
+    from rich.console import Console
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.session_screens import _about_lines
+
+    now = datetime(2026, 11, 20, 12, 0, 0, tzinfo=timezone.utc)
+    t = node("ClaudeOpusChat")
+    t.provider = "claude"
+    t.driver = "claude"
+    t.model = "claude-opus-5-5"
+    t.steps = [
+        ModelStep(
+            step_index=1,
+            input_tokens=10_000,
+            cache_read_tokens=50_000,
+            output_tokens=100,
+            completed_at=(now - timedelta(minutes=5)).isoformat(),
+        )
+    ]
+    t.combined_steps = t.steps
+
+    # 1. Warm recent step
+    warm_lines = _about_lines(t, 60, now=now)
+    warm_text = "\n".join(line.plain for line in warm_lines)
+    assert "Cache warm" in warm_text
+    assert "next" in warm_text
+
+    # Assert cache contents via actual session_frame panel rendered with Console
+    nav = NavigationState(stack=[ScreenState(t.thread_id, title="ClaudeOpusChat")])
+    _, panel = session_frame(t, nav, 30, 80, now=now)
+    buf = io.StringIO()
+    Console(file=buf, width=80, height=30, color_system=None).print(panel)
+    panel_rendered = buf.getvalue()
+    assert "Cache warm" in panel_rendered
+    assert "next $0.01" in panel_rendered
+    assert "(cold ~$0.30)" in panel_rendered
+
+    # 2. Cold after >60m idle
+    t_cold = node("ClaudeOpusChatCold")
+    t_cold.provider = "claude"
+    t_cold.driver = "claude"
+    t_cold.model = "claude-opus-5-5"
+    t_cold.steps = [
+        ModelStep(
+            step_index=1,
+            input_tokens=10_000,
+            cache_read_tokens=50_000,
+            output_tokens=100,
+            completed_at=(now - timedelta(minutes=75)).isoformat(),
+        )
+    ]
+    t_cold.combined_steps = t_cold.steps
+    cold_lines = _about_lines(t_cold, 60, now=now)
+    cold_text = "\n".join(line.plain for line in cold_lines)
+    assert "Cache COLD" in cold_text
+    assert "idle 1h" in cold_text
+
+    _, cold_panel = session_frame(t_cold, nav, 30, 80, now=now)
+    buf_cold = io.StringIO()
+    Console(file=buf_cold, width=80, height=30, color_system=None).print(cold_panel)
+    cold_panel_rendered = buf_cold.getvalue()
+    assert "Cache COLD" in cold_panel_rendered
+
+    # 3. Cold rewrites present when cache_history has cold_events > 0
+    hist_with_events = ChatCacheSnapshot(
+        family="Claude",
+        model="claude-opus-5-5",
+        context_tokens=60_000,
+        last_step_ts=now - timedelta(minutes=5),
+        cold_events=2,
+        cold_penalty_usd=0.85,
+    )
+    hist_lines = _about_lines(t, 60, now=now, cache_history=hist_with_events)
+    hist_text = "\n".join(line.plain for line in hist_lines)
+    assert "Cold rewrites 2" in hist_text
+    assert "−$0.85 penalty" in hist_text or "-$0.85 penalty" in hist_text
+
+    _, hist_panel = session_frame(t, nav, 30, 80, now=now, cache_history=hist_with_events)
+    buf_hist = io.StringIO()
+    Console(file=buf_hist, width=80, height=30, color_system=None).print(hist_panel)
+    hist_panel_rendered = buf_hist.getvalue()
+    assert "Cold rewrites 2" in hist_panel_rendered
+    assert "$0.85" in hist_panel_rendered
+    assert "penalty" in hist_panel_rendered
+
+    # 4. No cold rewrites line when cache_history is None
+    assert "Cold rewrites" not in warm_text
+    assert "Cold rewrites" not in panel_rendered
+
+    # 5. Field order: empty and unpriced nodes have Steps before Context; priced has cache after Context
+    empty_node = node("EmptyNode")
+    empty_lines = [line.plain for line in _about_lines(empty_node, 60, now=now)]
+    assert next(i for i, l in enumerate(empty_lines) if "Steps" in l) < next(i for i, l in enumerate(empty_lines) if "Context" in l)
+    assert not any("Cache" in l for l in empty_lines)
+
+    unpriced_node = node("UnpricedNode")
+    unpriced_node.model = "unknown-model"
+    unpriced_node.driver = "other"
+    unpriced_node.steps = [ModelStep(step_index=1, input_tokens=100, completed_at=now.isoformat())]
+    unpriced_node.combined_steps = unpriced_node.steps
+    unpriced_lines = [line.plain for line in _about_lines(unpriced_node, 60, now=now)]
+    assert next(i for i, l in enumerate(unpriced_lines) if "Steps" in l) < next(i for i, l in enumerate(unpriced_lines) if "Context" in l)
+    assert not any("Cache" in l for l in unpriced_lines)
+
+    priced_lines = [line.plain for line in warm_lines]
+    steps_idx = next(i for i, l in enumerate(priced_lines) if "Steps" in l)
+    ctx_idx = next(i for i, l in enumerate(priced_lines) if "Context" in l)
+    cache_idx = next(i for i, l in enumerate(priced_lines) if "Cache warm" in l)
+    assert steps_idx < ctx_idx < cache_idx
+
+
+def test_session_frame_cache_geometry_invariants():
+    import io
+    from datetime import timedelta
+    from rich.console import Console
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.session_screens import _overview_body
+
+    now = datetime(2026, 11, 20, 12, 0, 0, tzinfo=timezone.utc)
+    t = node("OpusChat")
+    t.provider = "claude"
+    t.driver = "claude"
+    t.model = "claude-opus-5-5"
+    t.status = "idle"
+    t.steps = [
+        ModelStep(
+            step_index=1,
+            input_tokens=20_000,
+            cache_read_tokens=80_000,
+            output_tokens=500,
+            completed_at=(now - timedelta(minutes=10)).isoformat(),
+        )
+    ]
+    t.combined_steps = t.steps
+    hist = ChatCacheSnapshot(
+        family="Claude",
+        model="claude-opus-5-5",
+        context_tokens=100_000,
+        last_step_ts=now - timedelta(minutes=10),
+        cold_events=1,
+        cold_penalty_usd=0.45,
+    )
+
+    nav = NavigationState(stack=[ScreenState(t.thread_id, title="OpusChat")])
+    for width in (56, 75, 76, 106, 116):
+        for height in (20, 30, 45):
+            lines = _overview_body(
+                t, nav, nav.stack[-1], [], height, width, width + 4,
+                now=now, cache_history=hist,
+            )
+            assert len(lines) == height
+            assert all(line.cell_len == width for line in lines)
+            header, panel = session_frame(
+                t, nav, height, width, now=now, cache_history=hist
+            )
+            assert header.cell_len == width
+
+            buf = io.StringIO()
+            Console(file=buf, width=width, height=height, color_system=None).print(panel)
+            rendered = buf.getvalue()
+            assert "Cache" in rendered

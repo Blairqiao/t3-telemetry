@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from rich import box
 from rich.console import Console, Group
@@ -11,6 +11,12 @@ from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.activity import build_activity_entries, launch_targets
+from t3_telemetry.cache_cost import (
+    ChatCacheSnapshot,
+    estimate_cache,
+    format_session_cache_lines,
+    node_cache_snapshot,
+)
 from t3_telemetry.detail_screens import _action_detail_body, _activity_detail_body
 from t3_telemetry.limits import LimitRow
 from t3_telemetry.models import ThreadTelemetryNode
@@ -244,7 +250,13 @@ def _overview_budget(inner_height: int, stats, legend_lines: int, graph_min: int
                 headline=headline, legend=legend, spare=spare)
 
 
-def _about_lines(node: ThreadTelemetryNode, width: int) -> list[Text]:
+def _about_lines(
+    node: ThreadTelemetryNode,
+    width: int,
+    *,
+    now: datetime | None = None,
+    cache_history: ChatCacheSnapshot | None = None,
+) -> list[Text]:
     family = family_label(node.provider or provider_key(node.driver, node.provider_instance_id))
     model = model_provider_line(node.model, family, node.driver if family == "Other" else None)
     level = reasoning_line(node.model, node.thinking_level)
@@ -255,8 +267,14 @@ def _about_lines(node: ThreadTelemetryNode, width: int) -> list[Text]:
     used = format_tokens(node.context_used_tokens)
     context = f"Context {used} / {format_tokens(limit)} ({node.context_pct:.0f}%)" if limit else f"Context {used} / unknown"
     steps = Text(f"Steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}")
+    fields = [model, level, status, steps, Text(context)]
+    snap = node_cache_snapshot(node, cache_history)
+    if snap is not None:
+        effective_now = now or datetime.now(timezone.utc)
+        est = estimate_cache(snap, effective_now, running=(node.status == "running"))
+        fields.extend(format_session_cache_lines(est, width))
     console = Console(width=width)
-    return [line for field in (model, level, status, steps, Text(context)) for line in field.wrap(console, width)]
+    return [line for field in fields for line in field.wrap(console, width)]
 
 
 def _overview_body(
@@ -267,6 +285,9 @@ def _overview_body(
     inner_height: int,
     inner_width: int,
     width: int,
+    *,
+    now: datetime | None = None,
+    cache_history: ChatCacheSnapshot | None = None,
 ) -> list:
     stats = stats_for_node(node)
     syncing = node.store_state == "syncing"
@@ -274,7 +295,7 @@ def _overview_body(
     usage_width = round((inner_width - 1) * 0.58) if side_by_side else inner_width
     about_width = inner_width - usage_width - 1 if side_by_side else inner_width
     content_width = max(1, usage_width - 4)
-    about = _about_lines(node, max(1, about_width - 4))
+    about = _about_lines(node, max(1, about_width - 4), now=now, cache_history=cache_history)
     usage = build_scopes_summary(node, width=content_width, measure=nav.measure,
                                  thinking_min_width=52 if side_by_side else 76)
     if side_by_side:
@@ -326,6 +347,7 @@ def session_frame(
     *,
     limits: list[LimitRow] | None = None,
     now: datetime | None = None,
+    cache_history: ChatCacheSnapshot | None = None,
 ) -> tuple[Text, Panel]:
     """Header line and body panel for any screen with nav.stack non-empty (tabs, activity detail, action detail)."""
     inner_height = max(1, height - 4)
@@ -352,7 +374,7 @@ def session_frame(
     elif screen.focus == "subagents":
         body = _subagents_tab_body(node, nav, screen, inner_height, inner_width, entries=entries)
     else:
-        body = _overview_body(node, nav, screen, entries, inner_height, inner_width, width)
+        body = _overview_body(node, nav, screen, entries, inner_height, inner_width, width, now=today, cache_history=cache_history)
     tabs = [("overview", "Overview"), ("activity", f"Activity {len(entries)}")]
     if node.subagents:
         tabs.append(("subagents", f"Subagents {len(node.subagents)}"))
