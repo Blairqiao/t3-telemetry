@@ -633,7 +633,7 @@ def format_cache_badge(est: CacheEstimate) -> Text:
     # est.status == "expiring"
     rem = _fmt_minutes(est.remaining_minutes or 0.0)
     cost_str = _fmt_usd_compact(est.cold_turn_usd)
-    return Text(f"{rem}→{cost_str}", style=f"bold {CHART_YELLOW}")
+    return Text(f"{rem} → {cost_str}", style=f"bold {CHART_YELLOW}")
 
 
 def cache_alert_items(

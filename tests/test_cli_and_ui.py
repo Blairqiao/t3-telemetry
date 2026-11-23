@@ -3237,7 +3237,7 @@ def test_home_chats_column_shedding_with_cache():
     wide = _root_list_rows([root], nav, 5, 80, None, False, usage=usage, now=now)[0].plain
     assert "T3" in wide
     assert "opus-5.5" in wide
-    assert "5m→$" in wide
+    assert "5m → $" in wide
 
     # Column shedding: test across various narrow widths
     for w in range(20, 75, 5):
