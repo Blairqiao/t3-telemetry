@@ -1169,8 +1169,10 @@ def _browser_frame(
     effort = quota_effort if quota_effort is not None else (period_effort if period_effort is not None else extra.get("effort"))
 
     if nav.detail_id and node:
+        cache_snapshots = getattr(usage, "cache_snapshots", None) or {}
         header, body_panel = session_frame(
-            node, nav, height, width, max_steps, limits=limits, now=today
+            node, nav, height, width, max_steps, limits=limits, now=today,
+            cache_history=cache_snapshots.get(node.thread_id),
         )
     elif nav.reasoning_view:
         header, body_panel = reasoning_frame(
