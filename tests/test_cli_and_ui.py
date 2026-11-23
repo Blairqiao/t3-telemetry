@@ -3059,3 +3059,186 @@ def test_reasoning_cli_rejects_nonpositive_days(tmp_path, capsys):
     assert output.err == "t3-top: --days must be a positive integer\n"
     assert not output.out
     assert not db.exists()
+
+
+def test_home_cache_badges_alert_strip_and_geometry():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.cli import _home_body
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.usage import TokenBreakdown, ThreadUsage, UsageReport
+
+    now = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+    roots = [
+        SimpleNamespace(
+            thread_id="t-expiring",
+            title="Expiring Chat",
+            default_provider="claudeAgent",
+            model="claude-opus-5-5",
+            origin="T3",
+            history=None,
+            active_provider_thread_id="t-expiring",
+            provider_instance_id=None,
+            thinking_level=None,
+            created_at=None,
+            last_active=None,
+        ),
+        SimpleNamespace(
+            thread_id="t-warm",
+            title="Warm Chat",
+            default_provider="claudeAgent",
+            model="claude-opus-5-5",
+            origin="T3",
+            history=None,
+            active_provider_thread_id="t-warm",
+            provider_instance_id=None,
+            thinking_level=None,
+            created_at=None,
+            last_active=None,
+        ),
+    ]
+    usage = UsageReport(now, {key: None for key in ("today", "week", "month")})
+    usage.all_time = {
+        "t-expiring": ThreadUsage("t-expiring", "Expiring Chat", "idle", [], TokenBreakdown(cache_read_tokens=100_000)),
+        "t-warm": ThreadUsage("t-warm", "Warm Chat", "idle", [], TokenBreakdown(cache_read_tokens=50_000)),
+    }
+    usage.cache_snapshots = {
+        "t-expiring": ChatCacheSnapshot(
+            family="Claude",
+            model="claude-opus-5-5",
+            context_tokens=100_000,
+            last_step_ts=now - timedelta(minutes=55),
+        ),
+        "t-warm": ChatCacheSnapshot(
+            family="Claude",
+            model="claude-opus-5-5",
+            context_tokens=50_000,
+            last_step_ts=now - timedelta(minutes=5),
+        ),
+    }
+
+    pts = {
+        "t-expiring": SimpleNamespace(provider_thread_id="t-expiring", status="idle"),
+        "t-warm": SimpleNamespace(provider_thread_id="t-warm", status="idle"),
+    }
+    snapshot = SimpleNamespace(
+        threads={r.thread_id: r for r in roots},
+        provider_threads=pts,
+        subagents_by_parent={},
+        provider_turns_by_thread={},
+        get_provider_thread=lambda tid: pts.get(tid),
+    )
+    nav = NavigationState(home_focus="threads", selected_id="t-expiring")
+
+    # (1) 110x57 and 80x24 render cache badges and show the ▲ Cache alert strip
+    for w, h in [(110, 57), (80, 24)]:
+        lines = _home_body(roots, usage, nav, snapshot, h, w, now)
+        # (3) every rendered line has cell_len <= width and len(lines) == height
+        assert len(lines) == h
+        assert all(line.cell_len <= w and "\n" not in line.plain for line in lines)
+        text = "\n".join(line.plain for line in lines)
+        assert "▲ Cache" in text
+        assert any("Expiring Chat" in line.plain and "5m→$" in line.plain for line in lines)
+
+    # (2) Alert strip is absent when:
+    # 2a. All chats are warm
+    usage.cache_snapshots = {
+        "t-expiring": ChatCacheSnapshot(
+            family="Claude",
+            model="claude-opus-5-5",
+            context_tokens=100_000,
+            last_step_ts=now - timedelta(minutes=5),
+        ),
+    }
+    lines = _home_body(roots[:1], usage, nav, snapshot, 57, 110, now)
+    assert len(lines) == 57
+    assert all(line.cell_len <= 110 for line in lines)
+    assert "▲ Cache" not in "\n".join(line.plain for line in lines)
+
+    # 2b. Running chats
+    pts["t-expiring"] = SimpleNamespace(provider_thread_id="t-expiring", status="running")
+    snapshot.provider_turns_by_thread = {"t-expiring": [SimpleNamespace(provider_thread_id="t-expiring", status="running")]}
+    usage.cache_snapshots = {
+        "t-expiring": ChatCacheSnapshot(
+            family="Claude",
+            model="claude-opus-5-5",
+            context_tokens=100_000,
+            last_step_ts=now - timedelta(minutes=55),
+        ),
+    }
+    lines = _home_body(roots[:1], usage, nav, snapshot, 57, 110, now)
+    assert len(lines) == 57
+    assert all(line.cell_len <= 110 for line in lines)
+    assert "▲ Cache" not in "\n".join(line.plain for line in lines)
+    snapshot.provider_turns_by_thread = {}
+    pts["t-expiring"] = SimpleNamespace(provider_thread_id="t-expiring", status="idle")
+
+    # 2c. Cheap (<$0.25)
+    usage.cache_snapshots = {
+        "t-expiring": ChatCacheSnapshot(
+            family="Claude",
+            model="claude-opus-5-5",
+            context_tokens=1_000,
+            last_step_ts=now - timedelta(minutes=55),
+        ),
+    }
+    lines = _home_body(roots[:1], usage, nav, snapshot, 57, 110, now)
+    assert len(lines) == 57
+    assert all(line.cell_len <= 110 for line in lines)
+    assert "▲ Cache" not in "\n".join(line.plain for line in lines)
+
+    # 2d. Older than 24h
+    usage.cache_snapshots = {
+        "t-expiring": ChatCacheSnapshot(
+            family="Claude",
+            model="claude-opus-5-5",
+            context_tokens=100_000,
+            last_step_ts=now - timedelta(hours=25),
+        ),
+    }
+    lines = _home_body(roots[:1], usage, nav, snapshot, 57, 110, now)
+    assert len(lines) == 57
+    assert all(line.cell_len <= 110 for line in lines)
+    assert "▲ Cache" not in "\n".join(line.plain for line in lines)
+
+
+def test_home_chats_column_shedding_with_cache():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.usage import TokenBreakdown, ThreadUsage
+
+    now = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+    root = SimpleNamespace(
+        thread_id="t-1",
+        title="My long chat title here",
+        default_provider="claudeAgent",
+        provider="claudeAgent",
+        model="claude-opus-5-5",
+        origin="T3",
+        history=None,
+    )
+    usage = SimpleNamespace(
+        all_time={"t-1": ThreadUsage("t-1", "My long chat title here", "idle", [], TokenBreakdown(input_tokens=10000))},
+        cache_snapshots={
+            "t-1": ChatCacheSnapshot(
+                family="Claude",
+                model="claude-opus-5-5",
+                context_tokens=100_000,
+                last_step_ts=now - timedelta(minutes=55),
+            )
+        },
+    )
+    nav = NavigationState()
+    wide = _root_list_rows([root], nav, 5, 80, None, False, usage=usage, now=now)[0].plain
+    assert "T3" in wide
+    assert "opus-5.5" in wide
+    assert "5m→$" in wide
+
+    # Column shedding: test across various narrow widths
+    for w in range(20, 75, 5):
+        row = _root_list_rows([root], nav, 5, w, None, False, usage=usage, now=now)[0]
+        assert row.cell_len <= w

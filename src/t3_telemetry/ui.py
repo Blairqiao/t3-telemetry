@@ -27,6 +27,7 @@ from t3_telemetry.activity import (
     build_activity_entries,
     neutralize,
 )
+from t3_telemetry.cache_cost import CacheEstimate, format_session_cache_lines
 from t3_telemetry.insights import Kpi, _usd as format_usd, headline, kind_values, kpis, share_label
 from t3_telemetry.limits import FETCHING_NOTE, WINDOW, LimitRow
 from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary, ToolCallDetail, TurnItem
@@ -2365,6 +2366,7 @@ def inspector_lines(
     height: int,
     now: datetime,
     last_active: str | None = None,
+    cache_estimate: CacheEstimate | None = None,
 ) -> list[Text]:
     """Render the Inspector at its content height, up to the available rows."""
     iw = max(0, width - 4)
@@ -2402,6 +2404,14 @@ def inspector_lines(
         steps = getattr(usage, "steps", 0) or 0
         metadata.append(f" · steps {steps:,}", style="dim")
     content.append(metadata)
+
+    if cache_estimate is not None and cache_estimate.status != "unknown":
+        cache_lines = format_session_cache_lines(cache_estimate, iw)
+        if cache_lines:
+            cline = cache_lines[0].copy()
+            cline.no_wrap = True
+            cline.truncate(iw, overflow="ellipsis")
+            content.append(cline)
 
     if usage is None:
         content.append(Text("No usage recorded", style="italic dim"))
