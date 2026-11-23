@@ -28,9 +28,12 @@ from t3_telemetry.aggregator import (
 )
 from t3_telemetry.cache_cost import (
     cache_alert_items,
+    collect_ttl_profiles_from_store,
     estimate_cache,
     format_cache_alert_line,
     format_cache_badge,
+    render_ttl_report,
+    ttl_profiles_to_dict,
 )
 from datetime import datetime, timezone, timedelta
 from t3_telemetry.usage import filter_period_stats, period_spark, PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, PERIODS, node_cost, read_store_usage_report, stats_for_node
@@ -205,6 +208,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Filter --reasoning to a single provider (default: all).")
     parser.add_argument("--quota-poll", action="store_true",
                         help="Record 5h and weekly quota readings every 60 seconds until Ctrl-C, without the TUI.")
+    parser.add_argument("--cache-ttl", action="store_true",
+                        help="Print empirical prompt-cache TTL calibration by provider and model, then exit. "
+                             "With --json, print JSON.")
     parser.add_argument("--offline", action="store_true", help="Make no network requests: no live 5h or weekly limits from agy, claude or codex. Env: T3_TELEMETRY_OFFLINE=1.")
     return parser
 
@@ -853,13 +859,14 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
             status = selected.status if selected else _chat_status(snapshot, chat)
             effective_now = now or datetime.now(timezone.utc)
             snap = (getattr(usage, "cache_snapshots", None) or {}).get(chat.thread_id)
+            ttl_profiles = getattr(usage, "ttl_profiles", None)
             details = inspector_lines(
                 title=chat.title, status=status, model=selected.model if selected else chat.model,
                 family=family_label(chat.provider), reasoning=selected.thinking_level if selected else chat.reasoning,
                 created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None,
                 measure=nav.measure, width=iw, height=ih, now=effective_now,
                 last_active=chat.last_active,
-                cache_estimate=estimate_cache(snap, effective_now, running=(status == "running")) if snap else None,
+                cache_estimate=estimate_cache(snap, effective_now, running=(status == "running"), ttl_profiles=ttl_profiles) if snap else None,
             )
         if stacked:
             list_h = height - len(details)
@@ -928,6 +935,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
 
     effective_now = now or datetime.now(timezone.utc)
     snapshots = getattr(usage, "cache_snapshots", None) or {}
+    ttl_profiles = getattr(usage, "ttl_profiles", None)
 
     window = roots[start : start + visible_rows]
     totals = []
@@ -935,9 +943,9 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
     for root in window:
         row = usage.all_time.get(root.thread_id) if usage is not None else None
         totals.append(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—"))
-        if root.thread_id in snapshots:
+        if root.thread_id in snapshots and not getattr(root, "settled", False):
             is_running = _chat_status(snapshot, root) == "running"
-            badges.append(format_cache_badge(estimate_cache(snapshots[root.thread_id], effective_now, running=is_running)))
+            badges.append(format_cache_badge(estimate_cache(snapshots[root.thread_id], effective_now, running=is_running, ttl_profiles=ttl_profiles)))
         else:
             badges.append(Text(""))
     token_w = max((len(x) for x in totals), default=0)
@@ -1132,8 +1140,9 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     top.extend(usage_lines)
 
     snapshots = getattr(usage, "cache_snapshots", None) or {}
+    ttl_profiles = getattr(usage, "ttl_profiles", None)
     running_ids = {c.thread_id for c in chats if _chat_status(snapshot, c) == "running"}
-    alerts = cache_alert_items(chats, snapshots, now, running_ids)
+    alerts = cache_alert_items(chats, snapshots, now, running_ids, ttl_profiles=ttl_profiles)
     if alerts and inner_height - len(top) >= CHATS_MIN_LINES + 1:
         alert_line = format_cache_alert_line(alerts, inner_width)
         if alert_line is not None:
@@ -1176,6 +1185,7 @@ def _browser_frame(
         header, body_panel = session_frame(
             node, nav, height, width, max_steps, limits=limits, now=today,
             cache_history=cache_snapshots.get(node.thread_id),
+            ttl_profiles=getattr(usage, "ttl_profiles", None),
         )
     elif nav.reasoning_view:
         header, body_panel = reasoning_frame(
@@ -1329,6 +1339,24 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(report.to_dict(), indent=2, allow_nan=False))
             else:
                 for renderable in render_reasoning_report(report, console.width, unit=args.unit):
+                    console.print(renderable)
+            return 0
+        finally:
+            store.close()
+
+    if args.cache_ttl:
+        if args.days is not None and args.days <= 0:
+            print("t3-top: --days must be a positive integer", file=sys.stderr)
+            return 2
+        store, _ = _synced_store(args, t3_dir)
+        try:
+            profiles, by_model = collect_ttl_profiles_from_store(
+                store, now=datetime.now(timezone.utc), days=args.days,
+            )
+            if args.json:
+                print(json.dumps(ttl_profiles_to_dict(profiles, by_model), indent=2))
+            else:
+                for renderable in render_ttl_report(profiles, console.width, by_model=by_model):
                     console.print(renderable)
             return 0
         finally:

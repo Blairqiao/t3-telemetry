@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from typing import Any
 
 
@@ -279,6 +280,32 @@ class AppThreadRecord:
     updated_at: str | None
     archived_at: str | None = None
     deleted_at: str | None = None
+    settled_at: str | None = None
+    settled_override: str | None = None
+    unsettled_at: str | None = None
+    snoozed_until: str | None = None
+
+    def is_inactive(self, now: datetime | None = None) -> bool:
+        """Return True if the thread is settled, archived, deleted, or actively snoozed in T3."""
+        if self.archived_at or self.deleted_at:
+            return True
+        if self.settled_override == "settled":
+            return True
+        if self.settled_at and (not self.unsettled_at or self.settled_at >= self.unsettled_at):
+            return True
+        if self.snoozed_until:
+            try:
+                until = datetime.fromisoformat(self.snoozed_until.replace("Z", "+00:00"))
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                ref = now if now is not None else datetime.now(timezone.utc)
+                if ref.tzinfo is None:
+                    ref = ref.replace(tzinfo=timezone.utc)
+                if until > ref.astimezone(timezone.utc):
+                    return True
+            except (ValueError, TypeError):
+                pass
+        return False
 
 
 @dataclass(slots=True)
