@@ -805,3 +805,72 @@ def test_period_window_resolves_dst_for_system_fixed_offset_zone(monkeypatch):
     finally:
         monkeypatch.undo()
         time_module.tzset()
+
+
+def test_usage_report_cache_snapshots(tmp_path):
+    from t3_telemetry.prices import step_cost
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import UsageReport, build_store_usage_report
+
+    # (3) existing UsageReport(...) construction without cache_snapshots defaults to {}
+    empty_report = UsageReport(NOW, {})
+    assert empty_report.cache_snapshots == {}
+
+    store = TelemetryStore(tmp_path / "cache_usage.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:root", "claude", "root-1", model="claude-sonnet-4-5"),
+        SessionRecord("claude:sub", "claude", "sub-1", parent_session_key="claude:root", model="claude-sonnet-4-5"),
+    ])
+    store.replace_t3_graph([
+        {"thread_id": "root-thread", "title": "Root Thread"},
+    ], [
+        {"session_key": "claude:root", "thread_id": "root-thread"},
+    ])
+
+    t1 = datetime(2026, 11, 4, 10, 0, tzinfo=ZoneInfo("UTC"))
+    t2 = datetime(2026, 11, 4, 11, 10, tzinfo=ZoneInfo("UTC"))  # 70 minutes apart
+    t3 = datetime(2026, 11, 4, 11, 30, tzinfo=ZoneInfo("UTC"))  # newer subagent step
+
+    step1_counts = (1_000, 0, 100_000, 200)
+    step2_counts = (1_000, 0, 100_000, 200)
+    store.upsert_steps([
+        StepRecord("claude:root", "s1", utc_iso(t1), input_tokens=step1_counts[0],
+                   cache_read_tokens=step1_counts[1], cache_creation_tokens=step1_counts[2],
+                   output_tokens=step1_counts[3]),
+        StepRecord("claude:root", "s2", utc_iso(t2), input_tokens=step2_counts[0],
+                   cache_read_tokens=step2_counts[1], cache_creation_tokens=step2_counts[2],
+                   output_tokens=step2_counts[3]),
+    ])
+
+    # (1) a root thread with two Claude steps 70 minutes apart where step 2 rewrites 100k cache_creation_tokens
+    # populates report.cache_snapshots[tid] with cold_events == 1, expected cold_penalty_usd,
+    # context_tokens == sum(step2_counts), and last_step_ts == step2_ts
+    report = build_store_usage_report(store, NOW)
+    assert "root-thread" in report.cache_snapshots
+    snapshot = report.cache_snapshots["root-thread"]
+    assert snapshot.cold_events == 1
+
+    step2_cost = step_cost("claude-sonnet-4-5", t2, *step2_counts)
+    warm_cost = step_cost("claude-sonnet-4-5", t2, step2_counts[0], step2_counts[1] + step2_counts[2], 0, step2_counts[3])
+    expected_penalty = step2_cost.total - warm_cost.total
+    assert snapshot.cold_penalty_usd == pytest.approx(expected_penalty)
+    assert snapshot.context_tokens == sum(step2_counts)
+    assert snapshot.last_step_ts == t2
+
+    # (2) a newer subagent step on the same thread does NOT overwrite the root chat's last_step_ts or context_tokens
+    # A write spike on the first subagent step must not match the root timeline.
+    sub_counts = (2_000, 0, 50_000, 300)
+    store.upsert_steps([
+        StepRecord("claude:sub", "s3", utc_iso(t3), input_tokens=sub_counts[0],
+                   cache_read_tokens=sub_counts[1], cache_creation_tokens=sub_counts[2],
+                   output_tokens=sub_counts[3]),
+    ])
+
+    report2 = build_store_usage_report(store, NOW)
+    snapshot2 = report2.cache_snapshots["root-thread"]
+    assert snapshot2.last_step_ts == t2
+    assert snapshot2.context_tokens == sum(step2_counts)
+    assert snapshot2.cold_events == 1
+    assert snapshot2.cold_penalty_usd == pytest.approx(expected_penalty)
+
+    store.close()
