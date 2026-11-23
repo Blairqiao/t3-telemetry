@@ -40,4 +40,5 @@ packages = ["src/t3_telemetry"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src"]
 norecursedirs = [".worktrees", ".agent-docs", ".git", ".venv"]

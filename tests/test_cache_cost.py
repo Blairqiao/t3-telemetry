@@ -338,8 +338,24 @@ def test_node_cache_snapshot_ignores_subagents():
     assert snap.last_step_ts == datetime(2026, 11, 20, 13, 10, tzinfo=timezone.utc)
     # Own step2 total tokens: 10k + 100k + 1k = 111_000 (not 550k from subagent)
     assert snap.context_tokens == 111_000
-    assert snap.cold_events == 1
-    assert snap.cold_penalty_usd > 0.0
+    # Node steps are whole turns, so cold history comes only from the report snapshot.
+    assert snap.cold_events == 0
+    assert snap.cold_penalty_usd == 0.0
+
+    history = ChatCacheSnapshot(
+        family="Claude",
+        model="claude-sonnet-5-5",
+        context_tokens=1,
+        last_step_ts=datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc),
+        cold_events=3,
+        cold_penalty_usd=1.25,
+    )
+    with_history = node_cache_snapshot(node, history)
+    assert with_history is not None
+    assert (with_history.cold_events, with_history.cold_penalty_usd) == (3, 1.25)
+    # Warmth fields still come from the node, not the history snapshot.
+    assert with_history.context_tokens == 111_000
+    assert with_history.last_step_ts == datetime(2026, 11, 20, 13, 10, tzinfo=timezone.utc)
 
     # Empty node.steps yields None
     empty_node = ThreadTelemetryNode(
