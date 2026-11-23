@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 HOME_PROVIDERS = ("all", "claude", "codex", "antigravity")
 HOME_PROVIDER_KEYS = dict(zip("1234", HOME_PROVIDERS))
+HOME_CHAT_SCOPES = ("t3", "all")
 
 
 @dataclass(slots=True)
@@ -90,8 +91,12 @@ def home_chats(roots, external=(), history: Mapping[str, ChatModelHistory] | Non
     return chats
 
 
-def home_roots(chats: list[HomeChat], provider: str) -> list[HomeChat]:
-    return [c for c in chats if provider == "all" or provider in c.providers]
+def home_roots(chats: list[HomeChat], provider: str, scope: str = "all") -> list[HomeChat]:
+    return [
+        c for c in chats
+        if (provider == "all" or provider in c.providers)
+        and (scope == "all" or c.origin == "T3")
+    ]
 
 
 @dataclass
@@ -150,7 +155,9 @@ class NavigationState:
     notice: str | None = None
     home_focus: str = "threads"  # "usage" or "threads" (the chats section)
     home_provider: str = "all"
+    home_chat_scope: str = "t3"  # "t3" (T3 threads only) or "all" (T3 + external CLI/SDK)
     provider_ids: dict[str, list[str]] = field(default_factory=dict)
+    scope_provider_ids: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     selected_period: str = "today"
     period: str | None = None
     period_offset: int = 0
@@ -210,8 +217,22 @@ class NavigationState:
 
     def reconcile_roots(self, roots, external=(), history: Mapping[str, ChatModelHistory] | None = None) -> None:
         chats = home_chats(roots, external, history)
-        self.provider_ids = {p: [c.thread_id for c in home_roots(chats, p)] for p in HOME_PROVIDERS}
-        self.reconcile(self.provider_ids["all"])
+        self.scope_provider_ids = {
+            (scope, p): [c.thread_id for c in home_roots(chats, p, scope=scope)]
+            for scope in HOME_CHAT_SCOPES
+            for p in HOME_PROVIDERS
+        }
+        self.provider_ids = {p: self.scope_provider_ids[(self.home_chat_scope, p)] for p in HOME_PROVIDERS}
+        self.reconcile(self.scope_provider_ids[("all", "all")])
+
+    def cycle_home_chat_scope(self, delta: int = 1) -> None:
+        idx = HOME_CHAT_SCOPES.index(self.home_chat_scope) if self.home_chat_scope in HOME_CHAT_SCOPES else 0
+        self.home_chat_scope = HOME_CHAT_SCOPES[(idx + delta) % len(HOME_CHAT_SCOPES)]
+        self.list_scroll = 0
+        if self.scope_provider_ids:
+            self.selected_id = None
+            self.provider_ids = {p: self.scope_provider_ids[(self.home_chat_scope, p)] for p in HOME_PROVIDERS}
+            self.reconcile(self.scope_provider_ids.get(("all", "all"), self.ids))
 
     def reconcile(self, ids: list[str]) -> None:
         available_ids = ids
@@ -735,11 +756,15 @@ class TelemetryBrowser:
                 nav.cycle_quota_win(-1)
             elif nav.home_focus == "usage":
                 nav.move(-1)
+            elif not nav.reasoning_view and nav.home_focus == "threads":
+                nav.cycle_home_chat_scope(-1)
         elif not nav.stack and not nav.period and key in ("RIGHT", "d", "D", "l"):
             if nav.quota_view:
                 nav.cycle_quota_win(1)
             elif nav.home_focus == "usage":
                 nav.move(1)
+            elif not nav.reasoning_view and nav.home_focus == "threads":
+                nav.cycle_home_chat_scope(1)
         elif not nav.stack and not nav.period and not nav.quota_view and not nav.reasoning_view and key in ("i", "I"):
             nav.toggle_inspector()
         elif nav.reasoning_view and not nav.stack and key in ("r", "R"):

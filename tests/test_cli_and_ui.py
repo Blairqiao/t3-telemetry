@@ -494,10 +494,10 @@ def test_home_footer_keys():
     # 2. The inspector toggle is available for side-by-side and stacked layouts.
     nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "Tab usage  E/Enter open  W/S move  I inspector  5 quota  1-4 provider  $ cost  q quit"
+    assert foot_140 == "Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  $ cost  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
-    assert foot_90 == foot_140
+    assert foot_90 == "Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  $ cost"
 
 
 
@@ -2812,6 +2812,7 @@ def test_home_chats_inspector():
     assert "Inspector" not in render(106)
     usage.external.append(ExternalChat("session:cli", "Outside chat", "CLI", "Claude", None, None))
     nav.inspector = True
+    nav.home_chat_scope = "all"
     nav.selected_id = "session:cli"
     assert "Outside chat" in render(160).split("Inspector", 1)[1]
 
@@ -3108,7 +3109,7 @@ def test_home_cache_badges_alert_strip_and_geometry():
             family="Claude",
             model="claude-opus-5-5",
             context_tokens=100_000,
-            last_step_ts=now - timedelta(minutes=55),
+            last_step_ts=now - timedelta(minutes=75),
         ),
         "t-warm": ChatCacheSnapshot(
             family="Claude",
@@ -3131,15 +3132,15 @@ def test_home_cache_badges_alert_strip_and_geometry():
     )
     nav = NavigationState(home_focus="threads", selected_id="t-expiring")
 
-    # (1) 110x57 and 80x24 render cache badges and show the ▲ Cache alert strip
+    # (1) 110x57 and 80x24 render cache badges and show the ▲ 1 cold cache strip
     for w, h in [(110, 57), (80, 24)]:
         lines = _home_body(roots, usage, nav, snapshot, h, w, now)
         # (3) every rendered line has cell_len <= width and len(lines) == height
         assert len(lines) == h
         assert all(line.cell_len <= w and "\n" not in line.plain for line in lines)
         text = "\n".join(line.plain for line in lines)
-        assert "▲ Cache" in text
-        assert any("Expiring Chat" in line.plain and "5m→$" in line.plain for line in lines)
+        assert "▲ 1 cold cache" in text
+        assert any("Expiring Chat" in line.plain and "COLD $" in line.plain for line in lines)
 
     # (2) Alert strip is absent when:
     # 2a. All chats are warm
@@ -3154,7 +3155,7 @@ def test_home_cache_badges_alert_strip_and_geometry():
     lines = _home_body(roots[:1], usage, nav, snapshot, 57, 110, now)
     assert len(lines) == 57
     assert all(line.cell_len <= 110 for line in lines)
-    assert "▲ Cache" not in "\n".join(line.plain for line in lines)
+    assert "cold cache" not in "\n".join(line.plain for line in lines)
 
     # 2b. Running chats
     pts["t-expiring"] = SimpleNamespace(provider_thread_id="t-expiring", status="running")

@@ -513,7 +513,7 @@ def test_format_cache_alert_line():
     assert format_cache_alert_line([], 80) is None
     assert format_cache_alert_line([], 0) is None
 
-    # Single expiring alert
+    # Expiring-only alerts do not show a cold-cache bar
     est_exp = CacheEstimate(
         family="Claude",
         model="claude-sonnet-5-5",
@@ -528,12 +528,28 @@ def test_format_cache_alert_line():
         cold_turn_usd=1.40,
     )
     chat1 = SimpleNamespace(title="Feature Build")
-    line1 = format_cache_alert_line([(chat1, est_exp)], 100)
-    assert line1 is not None
-    assert '▲ Cache expiring in 6m: "Feature Build" ~cold $1.40' in line1.plain
-    assert line1.style == "bold #ff875f"
+    assert format_cache_alert_line([(chat1, est_exp)], 100) is None
 
-    # Single cold alert >= $0.50
+    # Single semi-cold alert ($0.25-$0.49) -> yellow
+    est_semi = CacheEstimate(
+        family="Claude",
+        model="claude-sonnet-5-5",
+        context_tokens=60_000,
+        last_step_ts=now - timedelta(hours=2),
+        idle_minutes=120.0,
+        ttl_minutes=60,
+        ttl_estimated=False,
+        remaining_minutes=0.0,
+        status="cold",
+        warm_turn_usd=0.01,
+        cold_turn_usd=0.35,
+    )
+    line_semi = format_cache_alert_line([(chat1, est_semi)], 100)
+    assert line_semi is not None
+    assert line_semi.plain == "▲ 1 cold cache"
+    assert line_semi.style == "bold #ffd75f"
+
+    # Single cold alert >= $0.50 -> red
     est_cold = CacheEstimate(
         family="Claude",
         model="claude-opus-5-5",
@@ -550,21 +566,20 @@ def test_format_cache_alert_line():
     chat2 = SimpleNamespace(title="Bug Fix")
     line2 = format_cache_alert_line([(chat2, est_cold)], 100)
     assert line2 is not None
-    assert '▲ Cache cold: "Bug Fix" ~$0.97 to resume (idle 4h)' in line2.plain
+    assert line2.plain == "▲ 1 cold cache"
     assert line2.style == "bold bright_red"
 
-    # Multiple alerts
-    many_alerts = [(chat1, est_exp), (chat2, est_cold)]
+    # Multiple cold alerts (expiring ones ignored in count)
+    many_alerts = [(chat1, est_exp), (chat1, est_semi), (chat2, est_cold)]
     line_many = format_cache_alert_line(many_alerts, 120)
     assert line_many is not None
-    assert "▲ Cache alerts (1 expiring, 1 cold):" in line_many.plain
-    assert "+1 more" in line_many.plain
+    assert line_many.plain == "▲ 2 cold caches"
     assert line_many.style == "bold bright_red"  # contains cold >= 0.50
 
     # Truncation to narrow width
-    narrow = format_cache_alert_line([(chat1, est_exp)], 25)
+    narrow = format_cache_alert_line([(chat2, est_cold)], 10)
     assert narrow is not None
-    assert len(narrow.plain) <= 25
+    assert len(narrow.plain) <= 10
     assert narrow.plain.endswith("…")
 
 

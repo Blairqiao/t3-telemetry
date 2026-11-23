@@ -45,8 +45,7 @@ TTL_COLD_THRESHOLD: float = 0.40
 TTL_WARM_CACHE_SHARE: float = 0.50
 
 CHART_AQUA: str = "#5fd7af"
-CHART_ORANGE: str = "#ff875f"
-CHART_MAGENTA: str = "#ff5faf"
+CHART_YELLOW: str = "#ffd75f"
 
 
 @dataclass(frozen=True, slots=True)
@@ -453,7 +452,7 @@ def render_ttl_report(
                 pct = round(100.0 * (b.warm_rate or 0.0))
                 style = (
                     CHART_AQUA if (b.warm_rate or 0.0) >= TTL_WARM_THRESHOLD
-                    else (CHART_ORANGE if (b.warm_rate or 0.0) >= TTL_COLD_THRESHOLD else "bold bright_red")
+                    else (CHART_YELLOW if (b.warm_rate or 0.0) >= TTL_COLD_THRESHOLD else "bold bright_red")
                 )
                 row.append(Text(f"{pct}% ({b.total_count})", style=style))
         summary.add_row(*row)
@@ -632,7 +631,7 @@ def format_cache_badge(est: CacheEstimate) -> Text:
         if not est.ttl_estimated and est.cold_turn_usd >= 0.50:
             style = "bold bright_red"
         elif est.cold_turn_usd >= ALERT_MIN_COLD_USD:
-            style = f"bold {CHART_MAGENTA}"
+            style = f"bold {CHART_YELLOW}"
         else:
             style = "dim"
         return Text(label, style=style)
@@ -641,7 +640,7 @@ def format_cache_badge(est: CacheEstimate) -> Text:
         rem = _fmt_minutes(est.remaining_minutes or 0.0)
         cost_str = _fmt_usd_compact(est.cold_turn_usd)
         label = f"~{rem}→{cost_str}" if est.ttl_estimated else f"{rem}→{cost_str}"
-        style = f"bold {CHART_ORANGE}" if est.cold_turn_usd >= ALERT_MIN_COLD_USD else "dim"
+        style = f"bold {CHART_YELLOW}" if est.cold_turn_usd >= ALERT_MIN_COLD_USD else "dim"
         return Text(label, style=style)
 
     # est.status == "warm"
@@ -692,55 +691,19 @@ def format_cache_alert_line(
     alerts: Sequence[tuple[Any, CacheEstimate]],
     width: int,
 ) -> Text | None:
-    """Format a single-line alert banner across qualifying expiring/cold chats."""
+    """Format a compact single-line cold-cache count indicator."""
     if not alerts or width <= 0:
         return None
 
-    top_chat, top_est = alerts[0]
-    raw_title = " ".join((getattr(top_chat, "title", "") or "").split()) or "untitled"
-    if len(raw_title) > 28:
-        title = raw_title[:27] + "…"
-    else:
-        title = raw_title
+    cold_alerts = [e for _, e in alerts if e.status == "cold"]
+    n_cold = len(cold_alerts)
+    if n_cold <= 0:
+        return None
 
-    if len(alerts) == 1:
-        if top_est.status == "expiring":
-            rem_str = _fmt_minutes(top_est.remaining_minutes or 0.0)
-            cost_str = _fmt_usd_compact(top_est.cold_turn_usd or 0.0)
-            line_str = f'▲ Cache expiring in {rem_str}: "{title}" ~cold {cost_str}'
-            style = f"bold {CHART_ORANGE}"
-        else:
-            cost_str = _fmt_usd_compact(top_est.cold_turn_usd or 0.0)
-            idle_str = _fmt_minutes(top_est.idle_minutes)
-            line_str = f'▲ Cache cold: "{title}" ~{cost_str} to resume (idle {idle_str})'
-            style = (
-                "bold bright_red"
-                if (top_est.cold_turn_usd or 0.0) >= 0.50
-                else f"bold {CHART_MAGENTA}"
-            )
-    else:
-        n_exp = sum(1 for _, e in alerts if e.status == "expiring")
-        n_cold = sum(1 for _, e in alerts if e.status == "cold")
-        if n_exp and n_cold:
-            counts = f"{n_exp} expiring, {n_cold} cold"
-        elif n_exp:
-            counts = f"{n_exp} expiring"
-        else:
-            counts = f"{n_cold} cold"
-
-        more = f"+{len(alerts) - 1} more"
-        if top_est.status == "expiring":
-            cost_str = _fmt_usd_compact(top_est.cold_turn_usd or 0.0)
-            rem_str = _fmt_minutes(top_est.remaining_minutes or 0.0)
-            line_str = f'▲ Cache alerts ({counts}): "{title}" ~cold {cost_str} in {rem_str} ({more})'
-        else:
-            cost_str = _fmt_usd_compact(top_est.cold_turn_usd or 0.0)
-            line_str = f'▲ Cache alerts ({counts}): "{title}" ~{cost_str} to resume ({more})'
-
-        has_high_cold = any(
-            e.status == "cold" and (e.cold_turn_usd or 0.0) >= 0.50 for _, e in alerts
-        )
-        style = "bold bright_red" if has_high_cold else f"bold {CHART_ORANGE}"
+    noun = "cold cache" if n_cold == 1 else "cold caches"
+    line_str = f"▲ {n_cold} {noun}"
+    has_high_cold = any((e.cold_turn_usd or 0.0) >= 0.50 for e in cold_alerts)
+    style = "bold bright_red" if has_high_cold else f"bold {CHART_YELLOW}"
 
     text = Text(line_str, style=style, no_wrap=True)
     text.truncate(width, overflow="ellipsis")
@@ -757,16 +720,16 @@ def format_session_cache_lines(est: CacheEstimate, width: int) -> list[Text]:
     if est.status == "cold":
         if est.ttl_estimated:
             state_text = f"~cold ({ttl_note})"
-            state_style = f"bold {CHART_MAGENTA}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
+            state_style = f"bold {CHART_YELLOW}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
         else:
             state_text = f"COLD (idle {_fmt_minutes(est.idle_minutes)})"
-            state_style = "bold bright_red" if (est.cold_turn_usd or 0.0) >= 0.50 else f"bold {CHART_MAGENTA}"
+            state_style = "bold bright_red" if (est.cold_turn_usd or 0.0) >= 0.50 else f"bold {CHART_YELLOW}"
         line1.append(state_text, style=state_style)
         line1.append(f" · next ~{_fmt_usd_compact(est.cold_turn_usd)} (warm {_fmt_usd_compact(est.warm_turn_usd)})")
     elif est.status == "expiring":
         rem = _fmt_minutes(est.remaining_minutes or 0.0)
         state_text = f"~expiring {rem}" if est.ttl_estimated else f"expiring {rem}"
-        state_style = f"bold {CHART_ORANGE}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
+        state_style = f"bold {CHART_YELLOW}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
         line1.append(state_text, style=state_style)
         line1.append(f" · next {_fmt_usd_compact(est.warm_turn_usd)} (cold ~{_fmt_usd_compact(est.cold_turn_usd)})")
     else:  # warm

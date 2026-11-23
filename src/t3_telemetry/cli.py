@@ -458,7 +458,7 @@ def run_live_loop(
             cur_screen.child_scroll if cur_screen else None,
             nav.list_scroll,
             nav.notice,
-            nav.home_focus, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
+            nav.home_focus, nav.home_chat_scope, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
             nav.period_focus, nav.period_model_key, nav.period_model_scroll,
@@ -809,7 +809,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         if nav.home_focus == "usage":
             keys = f"Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  {money}  q quit"
         else:
-            keys = f"Tab usage  E/Enter open  W/S move  I inspector  5 quota  1-4 provider  {money}  q quit"
+            keys = f"Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  {money}  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
@@ -843,7 +843,27 @@ def _chat_status(snapshot, chat) -> str:
     return "idle"
 
 
-def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, now=None, node=None):
+def _chats_panel_title(nav, focused: bool, t3_count: int | None, all_count: int | None) -> Text:
+    title = Text()
+    title.append("Chats", style="bold cyan" if focused else "dim")
+    title.append(" · ", style="dim")
+    tabs = [
+        ("t3", f"T3 {t3_count}" if t3_count is not None else "T3"),
+        ("all", f"All {all_count}" if all_count is not None else "All"),
+    ]
+    active = getattr(nav, "home_chat_scope", "t3")
+    for idx, (key, label) in enumerate(tabs):
+        if idx > 0:
+            title.append(" │ ", style="dim")
+        if key == active:
+            title.append(f"● {label}", style="bold cyan" if focused else "bold")
+        else:
+            title.append(label, style="dim")
+    return title
+
+
+def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, now=None, node=None,
+                *, t3_count: int | None = None, all_count: int | None = None):
     if height <= 0:
         return []
     focused = nav.home_focus == "threads"
@@ -874,7 +894,9 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
     rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing, now=now)
     note = activity_range_label(nav.list_scroll, min(visible, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
-    title = Text(f"Chats {len(chats)}" if usage is not None else "Chats", style="bold cyan" if focused else "dim")
+    t3_n = t3_count if t3_count is not None else (sum(1 for c in chats if c.origin == "T3") if usage is not None else None)
+    all_n = all_count if all_count is not None else (len(chats) if usage is not None else None)
+    title = _chats_panel_title(nav, focused, t3_n, all_n)
     listing = boxed(rows, list_w, title=title, note=note, focused=focused, height=list_h)[:list_h]
     if not details:
         return listing
@@ -1090,7 +1112,9 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     external = usage.external if usage is not None else []
     history = getattr(usage, "chat_history", None)
     nav.reconcile_roots(roots, external, history)
-    chats = home_roots(home_chats(roots, external, history), nav.home_provider)
+    all_provider_chats = home_roots(home_chats(roots, external, history), nav.home_provider, scope="all")
+    t3_provider_chats = [c for c in all_provider_chats if c.origin == "T3"]
+    chats = t3_provider_chats if nav.home_chat_scope == "t3" else all_provider_chats
 
     if limits is not None and nav.home_provider != "all":
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]
@@ -1149,7 +1173,11 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
             top.append(alert_line)
 
     chats_height = max(0, inner_height - len(top))
-    chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now, node)
+    chats = _chats_body(
+        chats, nav, chats_height, inner_width, snapshot, usage, syncing, now, node,
+        t3_count=len(t3_provider_chats) if usage is not None else None,
+        all_count=len(all_provider_chats) if usage is not None else None,
+    )
     result = top + list(chats[:chats_height])
     result.extend(Text() for _ in range(max(0, inner_height - len(result))))
     return [_fit(line, inner_width) for line in result[:inner_height]]
