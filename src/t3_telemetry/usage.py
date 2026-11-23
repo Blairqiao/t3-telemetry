@@ -12,6 +12,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 
+from .cache_cost import ChatCacheSnapshot, detect_cold_rewrite
 from .models import ModelStep, ThreadTelemetryNode
 from .prices import CostBreakdown, model_key, step_cost
 from .providers import FAMILY_LABELS, family_label, provider_key
@@ -359,6 +360,7 @@ class UsageReport:
     steps: list[UsageStep] = field(default_factory=list)
     _period_cache: dict[tuple[str, int, str], PeriodUsage] = field(default_factory=dict, repr=False, compare=False)
     chat_history: dict[str, ChatModelHistory] = field(default_factory=dict)
+    cache_snapshots: dict[str, ChatCacheSnapshot] = field(default_factory=dict)
 
     def period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage:
         if offset == 0 and provider == "all" and key in self.periods:
@@ -609,6 +611,10 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     all_time: dict[str, tuple[ThreadUsage, set[str]]] = {}
     history_observations: dict[str, list[tuple[datetime, str, str, str, str | None, bool]]] = {}
     lifetime_stats = UsageStats()
+    prev_by_session: dict[str, tuple[datetime, int]] = {}
+    cold_counts: dict[str, int] = {}
+    cold_penalties: dict[str, float] = {}
+    latest_own: dict[str, tuple[datetime, str, str | None, int]] = {}
     start = min(w.start.astimezone(timezone.utc) for w in windows.values())
     end = max(w.end.astimezone(timezone.utc) for w in windows.values())
     period_steps = store.all_steps() if hasattr(store, "all_steps") else store.steps_between(utc_iso(start), utc_iso(end))
@@ -633,6 +639,19 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         model = step["model"] or sessions[step["session_key"]].model if step["session_key"] in sessions else step["model"]
         cost = step_cost(model, t, *counts)
         thinking = step["thinking_tokens"] if "thinking_tokens" in step.keys() else 0
+
+        session_key = step["session_key"]
+        ctx = sum(counts)
+        if session_key in prev_by_session:
+            prev_ts, prev_ctx = prev_by_session[session_key]
+            penalty = detect_cold_rewrite(prev_ts, prev_ctx, t, family, model, counts, cost)
+            if penalty > 0.0:
+                cold_counts[row_id] = cold_counts.get(row_id, 0) + 1
+                cold_penalties[row_id] = cold_penalties.get(row_id, 0.0) + penalty
+        prev_by_session[session_key] = (t, ctx)
+        if not is_subagent and ctx > 0:
+            if row_id not in latest_own or t >= latest_own[row_id][0]:
+                latest_own[row_id] = (t, family, model, ctx)
         if row_id not in all_time:
             all_time[row_id] = (ThreadUsage(row_id, title, status, [], TokenBreakdown(), recent_days=[0] * RECENT_DAYS), set())
         life, life_families = all_time[row_id]
@@ -666,8 +685,20 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         lifetime[row_id] = row
     chat_history = {row_id: _chat_model_history(observations)
                     for row_id, observations in history_observations.items()}
+    cache_snapshots = {
+        row_id: ChatCacheSnapshot(
+            family=fam,
+            model=mod,
+            context_tokens=ctx,
+            last_step_ts=ts,
+            cold_events=cold_counts.get(row_id, 0),
+            cold_penalty_usd=cold_penalties.get(row_id, 0.0),
+        )
+        for row_id, (ts, fam, mod, ctx) in latest_own.items()
+    }
     return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external,
-                       lifetime_stats=lifetime_stats, steps=steps, chat_history=chat_history)
+                       lifetime_stats=lifetime_stats, steps=steps, chat_history=chat_history,
+                       cache_snapshots=cache_snapshots)
 
 
 def read_store_usage_report(store: TelemetryStore, snapshot: T3StateSnapshot,
