@@ -969,7 +969,10 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         if model_w:
             model_label = _home_model_label(root, model_w)
             line.append("  ")
-            line.append_text(_fit(Text(model_label.plain) if is_selected else model_label, model_w))
+            fitted_model = _fit(Text(model_label.plain) if is_selected else model_label, model_w)
+            line.append_text(fitted_model)
+            # Pad to the column width so cache badges line up across rows.
+            line.append(" " * max(0, model_w - fitted_model.cell_len))
         if cache_w:
             line.append("  ")
             badge_text = Text(badge.plain) if is_selected else badge

@@ -3242,3 +3242,36 @@ def test_home_chats_column_shedding_with_cache():
     for w in range(20, 75, 5):
         row = _root_list_rows([root], nav, 5, w, None, False, usage=usage, now=now)[0]
         assert row.cell_len <= w
+
+
+def test_home_cache_badges_share_one_column():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.usage import TokenBreakdown, ThreadUsage
+
+    now = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+
+    def root(tid, model):
+        return SimpleNamespace(thread_id=tid, title=f"Chat {tid}", default_provider="claudeAgent",
+                               provider="claudeAgent", model=model, origin="T3", history=None)
+
+    roots = [root("a", "claude-opus-5-5"), root("b", "claude-haiku-5-5")]
+    usage = SimpleNamespace(
+        all_time={r.thread_id: ThreadUsage(r.thread_id, r.title, "idle", [], TokenBreakdown(input_tokens=10_000)) for r in roots},
+        cache_snapshots={
+            "a": ChatCacheSnapshot(family="Claude", model="claude-opus-5-5", context_tokens=100_000,
+                                   last_step_ts=now - timedelta(minutes=5)),
+            "b": ChatCacheSnapshot(family="Claude", model="claude-haiku-5-5", context_tokens=100_000,
+                                   last_step_ts=now - timedelta(hours=2)),
+        },
+    )
+    from t3_telemetry.cache_cost import estimate_cache, format_cache_badge
+
+    rows = [r.plain for r in _root_list_rows(roots, NavigationState(), 5, 100, None, False, usage=usage, now=now)]
+    badges = [format_cache_badge(estimate_cache(usage.cache_snapshots[r.thread_id], now)).plain for r in roots]
+    assert badges[0] != badges[1] and all(badges)
+    ends = [row.index(badge) + len(badge) for row, badge in zip(rows, badges)]
+    assert ends[0] == ends[1], rows
