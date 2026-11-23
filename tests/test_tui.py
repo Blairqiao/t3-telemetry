@@ -2193,7 +2193,7 @@ def test_home_sections(width, height):
     Console(file=buf, width=width, height=height, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
     assert len(output.splitlines()) == height
-    for text in ("Today", "This week", "This month", "Lifetime", "Chats 0"):
+    for text in ("Today", "This week", "This month", "Lifetime", "Chats", "● T3 0", "All 0"):
         assert text in output
     if height >= 40:
         assert "Limits" in output
@@ -2412,7 +2412,7 @@ def test_footer_line_cost_and_split():
     nav.measure = "usd"
     assert _footer_line(nav, None, 140).plain == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  G split  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  I inspector  5 quota  1-4 provider  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  $ cost  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
@@ -2640,6 +2640,9 @@ def test_home_lists_outside_chats_with_origin_and_lifetime(tmp_path):
         return buf.getvalue()
 
     nav = NavigationState()
+    # Default tab is T3-only; external CLI chats appear on the All tab.
+    assert "Terminal refactor" not in render(nav)
+    nav.home_chat_scope = "all"
     out = render(nav)
     assert "Terminal refactor" in out and "CLI" in out
     assert "10.8M" in next(line for line in out.splitlines() if "Lifetime" in line)
@@ -2674,7 +2677,7 @@ def test_live_loop_opens_outside_chat_from_home(tmp_path: Path):
 
     args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "--t3-dir", str(tmp_path), "--interval", "0.01"])
     capture = CaptureLive()
-    adapter = ScriptedAdapter([None, "ENTER", "TAB", "TAB", "ENTER", "q"])
+    adapter = ScriptedAdapter([None, "d", "ENTER", "TAB", "TAB", "ENTER", "q"])
     run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture,
                   _usage_cache=UsageCache(reader=lambda *_: report))
 
@@ -3031,6 +3034,7 @@ def test_home_provider_tab_selects_outside_chat():
             last_active="2026-11-04T09:00:00Z",
         )
     ]
+    nav.home_chat_scope = "all"
     nav.reconcile_roots([], external=external)
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
@@ -3110,15 +3114,17 @@ def test_home_inspector_toggle_keys():
     assert nav.inspector is True
 
 
-def test_home_chats_focus_period_keys_are_noop():
+def test_home_chats_focus_period_keys_switch_chat_scope_tab():
     nav = NavigationState(home_focus="threads")
     nav.ids = ["chat1", "chat2", "chat3"]
     nav.selected_id = "chat2"
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
-    for key in ("LEFT", "a", "A", "h", "RIGHT", "d", "D", "l"):
+    assert nav.home_chat_scope == "t3"
+    for i, key in enumerate(("LEFT", "a", "A", "h", "RIGHT", "d", "D", "l"), 1):
         browser.handle_key(key)
         assert nav.selected_period == "today"
+        assert nav.home_chat_scope == ("all" if i % 2 == 1 else "t3")
         assert nav.selected_id == "chat2"
 
 
