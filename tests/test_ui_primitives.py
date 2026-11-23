@@ -457,15 +457,15 @@ def test_usage_row_line():
     # 4. pointed and focused styling
     row_pf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=True)
     assert row_pf.plain.startswith("▶ ")
-    assert any(s.style == SELECTED_ROW_STYLE for s in row_pf.spans)
+    assert any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_pf.plain) for s in row_pf.spans)
 
     row_p_unf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=False)
     assert row_p_unf.plain.startswith("▶ ")
-    assert not any(s.style == SELECTED_ROW_STYLE for s in row_p_unf.spans)
+    assert not any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_p_unf.plain) for s in row_p_unf.spans)
 
     row_unp_f = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=True)
     assert row_unp_f.plain.startswith("  ")
-    assert not any(s.style == SELECTED_ROW_STYLE for s in row_unp_f.spans)
+    assert not any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_unp_f.plain) for s in row_unp_f.spans)
 
     # 5. stats=None
     row_none = usage_row_line("Today", "Nov 14", None, "tokens", 60, pointed=False, focused=False)

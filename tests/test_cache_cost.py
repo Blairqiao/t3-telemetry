@@ -434,7 +434,7 @@ def test_format_cache_badge():
     )
     assert format_cache_badge(unk).plain == ""
 
-    # Cold estimated (Codex/Antigravity)
+    # Cold estimated (Codex/Antigravity) -> same "COLD $X.XX" label, yellow color
     cold_est = CacheEstimate(
         family="Codex",
         model="gpt-6.1-sol",
@@ -449,8 +449,24 @@ def test_format_cache_badge():
         cold_turn_usd=0.30,
     )
     b_cold_est = format_cache_badge(cold_est)
-    assert b_cold_est.plain == "~cold $0.30"
-    assert "bold" in b_cold_est.style
+    assert b_cold_est.plain == "COLD $0.30"
+    assert b_cold_est.style == "bold #ffd75f"
+
+    # Cheap cold (< $0.25) -> blank
+    cold_cheap = CacheEstimate(
+        family="Claude",
+        model="claude-sonnet-5-5",
+        context_tokens=10_000,
+        last_step_ts=now - timedelta(hours=2),
+        idle_minutes=120.0,
+        ttl_minutes=60,
+        ttl_estimated=False,
+        remaining_minutes=0.0,
+        status="cold",
+        warm_turn_usd=0.003,
+        cold_turn_usd=0.10,
+    )
+    assert format_cache_badge(cold_cheap).plain == ""
 
     # Cold Claude >= $0.50 -> bold bright_red
     cold_red = CacheEstimate(
@@ -470,7 +486,7 @@ def test_format_cache_badge():
     assert b_cold_red.plain == "COLD $0.60"
     assert b_cold_red.style == "bold bright_red"
 
-    # Expiring Claude
+    # Expiring Claude >= $0.25 -> yellow
     exp_claude = CacheEstimate(
         family="Claude",
         model="claude-sonnet-5-5",
@@ -486,8 +502,9 @@ def test_format_cache_badge():
     )
     b_exp = format_cache_badge(exp_claude)
     assert b_exp.plain == "6m→$0.25"
+    assert b_exp.style == "bold #ffd75f"
 
-    # Warm Claude
+    # Warm Claude -> blank
     warm_claude = CacheEstimate(
         family="Claude",
         model="claude-sonnet-5-5",
@@ -501,9 +518,7 @@ def test_format_cache_badge():
         warm_turn_usd=0.03,
         cold_turn_usd=0.75,
     )
-    b_warm = format_cache_badge(warm_claude)
-    assert b_warm.plain == "42m · $0.03"
-    assert b_warm.style == "#5fd7af"  # CHART_AQUA since tokens >= 50k
+    assert format_cache_badge(warm_claude).plain == ""
 
 
 def test_format_cache_alert_line():
