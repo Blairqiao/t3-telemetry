@@ -501,7 +501,7 @@ def test_format_cache_badge():
         cold_turn_usd=0.25,
     )
     b_exp = format_cache_badge(exp_claude)
-    assert b_exp.plain == "6m→$0.25"
+    assert b_exp.plain == "6m → $0.25"
     assert b_exp.style == "bold #ffd75f"
 
     # Warm Claude -> blank
