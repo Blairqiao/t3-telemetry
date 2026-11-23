@@ -596,6 +596,98 @@ def test_inspector_lines():
     assert style.bold and not style.dim and not style.reverse
 
 
+def test_inspector_lines_cache_estimate():
+    from t3_telemetry.cache_cost import CacheEstimate
+
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    usage = SimpleNamespace(
+        thread_id="t-1",
+        title="Test thread",
+        status="running",
+        providers=["Claude"],
+        tokens=SimpleNamespace(input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=500, output_tokens=800, total=4300),
+        cost=SimpleNamespace(input=0.003, cache_read=0.001, cache_write=0.002, output=0.015, total=0.021, unpriced_tokens=0),
+        thinking_tokens=300,
+        steps=10,
+        first_ts=now,
+        last_ts=now,
+        recent_days=[],
+    )
+    est = CacheEstimate(
+        family="Claude",
+        model="claude-opus-5-5",
+        context_tokens=100_000,
+        last_step_ts=now - timedelta(minutes=55),
+        idle_minutes=55.0,
+        ttl_minutes=60,
+        ttl_estimated=False,
+        remaining_minutes=5.0,
+        status="expiring",
+        warm_turn_usd=0.15,
+        cold_turn_usd=3.75,
+    )
+    with_cache = inspector_lines(
+        title="Thread with cache",
+        status="idle",
+        model="claude-opus-5-5",
+        family="Claude",
+        reasoning=None,
+        created_at="2026-11-14T10:00:00Z",
+        usage=usage,
+        measure="tokens",
+        width=60,
+        height=18,
+        now=now,
+        cache_estimate=est,
+    )
+    without_cache = inspector_lines(
+        title="Thread without cache",
+        status="idle",
+        model="claude-opus-5-5",
+        family="Claude",
+        reasoning=None,
+        created_at="2026-11-14T10:00:00Z",
+        usage=usage,
+        measure="tokens",
+        width=60,
+        height=18,
+        now=now,
+        cache_estimate=None,
+    )
+    assert len(with_cache) == len(without_cache) + 1
+    assert any("Cache expiring 5m" in line.plain for line in with_cache)
+    assert not any("Cache expiring" in line.plain for line in without_cache)
+
+    unknown_est = CacheEstimate(
+        family="Other",
+        model="unknown-model",
+        context_tokens=0,
+        last_step_ts=now,
+        idle_minutes=0.0,
+        ttl_minutes=None,
+        ttl_estimated=True,
+        remaining_minutes=None,
+        status="unknown",
+        warm_turn_usd=None,
+        cold_turn_usd=None,
+    )
+    with_unknown = inspector_lines(
+        title="Thread unknown",
+        status="idle",
+        model="unknown-model",
+        family="Other",
+        reasoning=None,
+        created_at="2026-11-14T10:00:00Z",
+        usage=usage,
+        measure="tokens",
+        width=60,
+        height=18,
+        now=now,
+        cache_estimate=unknown_est,
+    )
+    assert len(with_unknown) == len(without_cache)
+
+
 def test_tab_title():
     # Empty tabs
     assert tab_title([], "overview").plain == ""

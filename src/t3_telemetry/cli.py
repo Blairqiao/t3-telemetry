@@ -26,6 +26,12 @@ from t3_telemetry.aggregator import (
     resolve_thread_id_in_snapshot,
     snapshot_thread_status,
 )
+from t3_telemetry.cache_cost import (
+    cache_alert_items,
+    estimate_cache,
+    format_cache_alert_line,
+    format_cache_badge,
+)
 from datetime import datetime, timezone, timedelta
 from t3_telemetry.usage import filter_period_stats, period_spark, PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, PERIODS, node_cost, read_store_usage_report, stats_for_node
 from t3_telemetry.collector import Collector, default_roots
@@ -468,8 +474,10 @@ def run_live_loop(
             nav_sig,
             node_sig,
             size,
-            # Limits change with new readings; the countdown changes every minute.
-            (tuple(limits), int(time.time() // 60)) if limits is not None else None,
+            # Refresh limits and cache countdowns on minute boundaries.
+            (tuple(limits) if limits is not None else None, int(time.time() // 60))
+            if (limits is not None or bool(getattr(usage, "cache_snapshots", None)))
+            else None,
         )
 
     try:
@@ -843,18 +851,21 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
         else:
             selected = node if node is not None and node.thread_id == chat.thread_id else None
             status = selected.status if selected else _chat_status(snapshot, chat)
+            effective_now = now or datetime.now(timezone.utc)
+            snap = (getattr(usage, "cache_snapshots", None) or {}).get(chat.thread_id)
             details = inspector_lines(
                 title=chat.title, status=status, model=selected.model if selected else chat.model,
                 family=family_label(chat.provider), reasoning=selected.thinking_level if selected else chat.reasoning,
                 created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None,
-                measure=nav.measure, width=iw, height=ih, now=now or datetime.now(timezone.utc),
+                measure=nav.measure, width=iw, height=ih, now=effective_now,
                 last_active=chat.last_active,
+                cache_estimate=estimate_cache(snap, effective_now, running=(status == "running")) if snap else None,
             )
         if stacked:
             list_h = height - len(details)
     visible = max(0, list_h - 2)
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
-    rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing)
+    rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing, now=now)
     note = activity_range_label(nav.list_scroll, min(visible, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
     title = Text(f"Chats {len(chats)}" if usage is not None else "Chats", style="bold cyan" if focused else "dim")
     listing = boxed(rows, list_w, title=title, note=note, focused=focused, height=list_h)[:list_h]
@@ -905,7 +916,7 @@ def _home_model_label(chat, width: int | None = None) -> Text:
     return leading
 
 
-def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False):
+def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False, now: datetime | None = None):
     body = []
     ids = [t.thread_id for t in roots]
     sel_idx = ids.index(nav.selected_id) if nav.selected_id in ids else 0
@@ -915,22 +926,34 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         body.append(Text("No chats found. Waiting for activity.", style="italic"))
         return body
 
+    effective_now = now or datetime.now(timezone.utc)
+    snapshots = getattr(usage, "cache_snapshots", None) or {}
+
     window = roots[start : start + visible_rows]
     totals = []
+    badges = []
     for root in window:
         row = usage.all_time.get(root.thread_id) if usage is not None else None
         totals.append(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—"))
+        if root.thread_id in snapshots:
+            is_running = _chat_status(snapshot, root) == "running"
+            badges.append(format_cache_badge(estimate_cache(snapshots[root.thread_id], effective_now, running=is_running)))
+        else:
+            badges.append(Text(""))
     token_w = max((len(x) for x in totals), default=0)
+    cache_w = max((b.cell_len for b in badges), default=0)
 
     model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - token_w - 20))
     origin_w = 5
-    if inner_width - 2 - origin_w - (2 + model_w) - (2 + token_w) < 14:
+    if inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + cache_w if cache_w else 0) - (2 + token_w) < 14:
         origin_w = 0
+    if inner_width - 2 - (2 + model_w if model_w else 0) - (2 + cache_w if cache_w else 0) - (2 + token_w) < 14:
+        cache_w = 0
     if inner_width - 2 - (2 + model_w) - (2 + token_w) < 14:
         model_w = 0
-    title_w = max(1, inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + token_w))
+    title_w = max(1, inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + cache_w if cache_w else 0) - (2 + token_w))
 
-    for root, total_str in zip(window, totals):
+    for root, total_str, badge in zip(window, totals, badges):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
@@ -947,6 +970,11 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
             model_label = _home_model_label(root, model_w)
             line.append("  ")
             line.append_text(_fit(Text(model_label.plain) if is_selected else model_label, model_w))
+        if cache_w:
+            line.append("  ")
+            badge_text = Text(badge.plain) if is_selected else badge
+            line.append(" " * max(0, cache_w - badge.cell_len))
+            line.append_text(badge_text)
         line.append(" " * max(0, inner_width - token_w - line.cell_len))
         line.append(" " * (token_w - len(total_str)))
         line.append_text(magnitude_text(total_str))
@@ -1099,6 +1127,15 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
         if inner_height - len(usage_lines) - (len(rows) + 2) >= CHATS_MIN_LINES + 4:
             top.extend(boxed(rows, inner_width, title="Limits", note="5 quota · 5h · week"))
     top.extend(usage_lines)
+
+    snapshots = getattr(usage, "cache_snapshots", None) or {}
+    running_ids = {c.thread_id for c in chats if _chat_status(snapshot, c) == "running"}
+    alerts = cache_alert_items(chats, snapshots, now, running_ids)
+    if alerts and inner_height - len(top) >= CHATS_MIN_LINES + 1:
+        alert_line = format_cache_alert_line(alerts, inner_width)
+        if alert_line is not None:
+            top.append(alert_line)
+
     chats_height = max(0, inner_height - len(top))
     chats = _chats_body(chats, nav, chats_height, inner_width, snapshot, usage, syncing, now, node)
     result = top + list(chats[:chats_height])
