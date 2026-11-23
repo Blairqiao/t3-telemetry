@@ -1,12 +1,14 @@
-"""Prompt-cache warmth, next-turn cost estimation, and cold-rewrite tracking."""
+"""Prompt-cache warmth, next-turn cost estimation, empirical TTL calibration, and cold-rewrite tracking."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
+from rich import box
 from rich.console import Console
+from rich.table import Table
 from rich.text import Text
 
 from .models import ThreadTelemetryNode
@@ -15,18 +17,73 @@ from .providers import family_label, provider_key
 
 PROVIDER_CACHE_TTL_MINUTES: dict[str, int | None] = {
     "Claude": 60,
-    "Codex": 15,
+    "Codex": 60,
     "Antigravity": 15,
 }
 ALERT_MIN_COLD_USD: float = 0.25
 EXPIRING_SOON_MINUTES: float = 10.0
 ALERT_MAX_IDLE_HOURS: float = 24.0
+EXTERNAL_ALERT_MAX_IDLE_HOURS: float = 2.0
 COLD_EVENT_MIN_TOKENS: int = 10_000
 COLD_EVENT_MIN_SHARE: float = 0.40
 COLD_EVENT_MIN_GAP_MINUTES: float = 5.0
 
+TTL_GAP_BUCKETS: tuple[tuple[int, int], ...] = (
+    (0, 5),
+    (5, 10),
+    (10, 15),
+    (15, 30),
+    (30, 60),
+    (60, 120),
+    (120, 360),
+    (360, 1440),
+)
+TTL_CALIBRATION_MIN_SAMPLES: int = 5
+TTL_CALIBRATION_WINDOW_DAYS: int = 30
+TTL_WARM_THRESHOLD: float = 0.75
+TTL_COLD_THRESHOLD: float = 0.40
+TTL_WARM_CACHE_SHARE: float = 0.50
+
 CHART_AQUA: str = "#5fd7af"
-CHART_YELLOW: str = "#ffd75f"
+CHART_ORANGE: str = "#ff875f"
+CHART_MAGENTA: str = "#ff5faf"
+
+
+@dataclass(frozen=True, slots=True)
+class TTLStatBucket:
+    lo_minutes: int
+    hi_minutes: int
+    warm_count: int
+    total_count: int
+
+    @property
+    def cold_count(self) -> int:
+        return max(0, self.total_count - self.warm_count)
+
+    @property
+    def warm_rate(self) -> float | None:
+        if self.total_count <= 0:
+            return None
+        return self.warm_count / self.total_count
+
+    @property
+    def label(self) -> str:
+        if self.hi_minutes < 120:
+            return f"{self.lo_minutes}-{self.hi_minutes}m"
+        lo_h = self.lo_minutes // 60
+        hi_h = self.hi_minutes // 60
+        return f"{lo_h}-{hi_h}h"
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderTTLProfile:
+    family: str
+    buckets: tuple[TTLStatBucket, ...]
+    observed_samples: int
+    effective_ttl_minutes: int
+    expiring_start_minutes: float
+    calibrated: bool
+    source: str  # "documented" | "empirical" | "default"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,13 +104,14 @@ class CacheEstimate:
     last_step_ts: datetime
     idle_minutes: float
     ttl_minutes: int | None
-    ttl_estimated: bool  # False for Claude; True for Codex, Antigravity, Other
+    ttl_estimated: bool  # False for documented TTL (Claude); True for Codex, Antigravity, Other
     remaining_minutes: float | None
     status: str  # "warm" | "expiring" | "cold" | "unknown"
     warm_turn_usd: float | None
     cold_turn_usd: float | None
     cold_events: int = 0
     cold_penalty_usd: float = 0.0
+    ttl_source: str = "default"  # "documented" | "empirical" | "default"
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -128,18 +186,329 @@ def detect_cold_rewrite(
     return max(0.0, cost.total - warm_cost.total)
 
 
+def _calibrate_family_profile(
+    family: str,
+    counts_by_bucket: Mapping[tuple[int, int], list[int]],
+) -> ProviderTTLProfile:
+    buckets = tuple(
+        TTLStatBucket(
+            lo_minutes=lo,
+            hi_minutes=hi,
+            warm_count=counts_by_bucket.get((lo, hi), [0, 0])[0],
+            total_count=counts_by_bucket.get((lo, hi), [0, 0])[1],
+        )
+        for lo, hi in TTL_GAP_BUCKETS
+    )
+    observed_samples = sum(b.total_count for b in buckets if b.lo_minutes >= 5)
+    default_ttl = PROVIDER_CACHE_TTL_MINUTES.get(family) or 15
+
+    if family == "Claude":
+        return ProviderTTLProfile(
+            family=family,
+            buckets=buckets,
+            observed_samples=observed_samples,
+            effective_ttl_minutes=default_ttl,
+            expiring_start_minutes=max(0.0, float(default_ttl) - EXPIRING_SOON_MINUTES),
+            calibrated=False,
+            source="documented",
+        )
+
+    qualifying = [b for b in buckets if b.lo_minutes >= 5 and b.total_count >= TTL_CALIBRATION_MIN_SAMPLES]
+    if not qualifying:
+        return ProviderTTLProfile(
+            family=family,
+            buckets=buckets,
+            observed_samples=observed_samples,
+            effective_ttl_minutes=default_ttl,
+            expiring_start_minutes=max(0.0, float(default_ttl) - min(EXPIRING_SOON_MINUTES, default_ttl * 0.4)),
+            calibrated=False,
+            source="default",
+        )
+
+    expiring_start: float | None = None
+    cold_start: int | None = None
+    last_warm_hi: int | None = None
+
+    for b in qualifying:
+        rate = b.warm_rate if b.warm_rate is not None else 0.0
+        if rate >= TTL_WARM_THRESHOLD:
+            last_warm_hi = b.hi_minutes
+        if expiring_start is None and rate < TTL_WARM_THRESHOLD:
+            expiring_start = float(b.lo_minutes)
+        if cold_start is None and rate < TTL_COLD_THRESHOLD:
+            cold_start = b.lo_minutes
+            break
+
+    if cold_start is not None:
+        # If there is an unobserved gap between the last clearly warm bucket and the first cold bucket,
+        # anchor the effective TTL to the upper edge of the last warm bucket rather than overshooting.
+        if last_warm_hi is not None and cold_start > last_warm_hi:
+            effective_ttl = last_warm_hi
+        else:
+            effective_ttl = cold_start
+    elif last_warm_hi is not None:
+        effective_ttl = last_warm_hi
+    else:
+        effective_ttl = default_ttl
+
+    if expiring_start is None or expiring_start >= effective_ttl:
+        expiring_start = max(0.0, float(effective_ttl) - min(EXPIRING_SOON_MINUTES, effective_ttl * 0.25))
+
+    return ProviderTTLProfile(
+        family=family,
+        buckets=buckets,
+        observed_samples=observed_samples,
+        effective_ttl_minutes=int(effective_ttl),
+        expiring_start_minutes=float(expiring_start),
+        calibrated=True,
+        source="empirical",
+    )
+
+
+def build_ttl_profiles(
+    observations: Sequence[tuple[str, float, bool, datetime]],
+    *,
+    now: datetime | None = None,
+    window_days: int | None = TTL_CALIBRATION_WINDOW_DAYS,
+) -> dict[str, ProviderTTLProfile]:
+    """Build per-provider empirical TTL profiles from ``(family, gap_minutes, warm, ts)`` observations.
+
+    Uses observations within ``window_days`` of ``now`` when a provider has enough recent
+    samples (``gap >= 5m``); otherwise falls back to all provided observations for that provider.
+    """
+    cutoff = (_to_utc(now) - timedelta(days=window_days)) if (now is not None and window_days is not None) else None
+
+    all_counts: dict[str, dict[tuple[int, int], list[int]]] = {}
+    recent_counts: dict[str, dict[tuple[int, int], list[int]]] = {}
+    families: set[str] = set()
+
+    for family, gap_minutes, warm, ts in observations:
+        if gap_minutes < 0:
+            continue
+        bucket_key = None
+        for lo, hi in TTL_GAP_BUCKETS:
+            if lo <= gap_minutes < hi:
+                bucket_key = (lo, hi)
+                break
+        if bucket_key is None:
+            continue
+        families.add(family)
+        fam_all = all_counts.setdefault(family, {})
+        pair = fam_all.setdefault(bucket_key, [0, 0])
+        pair[0] += 1 if warm else 0
+        pair[1] += 1
+
+        if cutoff is None or _to_utc(ts) >= cutoff:
+            fam_rec = recent_counts.setdefault(family, {})
+            rpair = fam_rec.setdefault(bucket_key, [0, 0])
+            rpair[0] += 1 if warm else 0
+            rpair[1] += 1
+
+    profiles: dict[str, ProviderTTLProfile] = {}
+    for family in sorted(families):
+        rec = recent_counts.get(family, {})
+        rec_qual = sum(v[1] for (lo, _), v in rec.items() if lo >= 5)
+        chosen = rec if (cutoff is None or rec_qual >= TTL_CALIBRATION_MIN_SAMPLES) else all_counts.get(family, {})
+        profiles[family] = _calibrate_family_profile(family, chosen)
+    return profiles
+
+
+def collect_ttl_profiles_from_store(
+    store: Any,
+    *,
+    now: datetime | None = None,
+    days: int | None = None,
+) -> tuple[dict[str, ProviderTTLProfile], dict[tuple[str, str], ProviderTTLProfile]]:
+    """Compute provider-level and (provider, model)-level empirical TTL profiles from a TelemetryStore."""
+    steps = store.all_steps()
+    cutoff = (_to_utc(now) - timedelta(days=days)) if (now is not None and days is not None) else None
+    prev_by_session: dict[str, tuple[datetime, int]] = {}
+    family_obs: list[tuple[str, float, bool, datetime]] = []
+    model_obs: dict[tuple[str, str], list[tuple[str, float, bool, datetime]]] = {}
+
+    for step in steps:
+        raw_ts = step["ts"]
+        try:
+            ts = _to_utc(datetime.fromisoformat(raw_ts.replace("Z", "+00:00")))
+        except (ValueError, TypeError, AttributeError):
+            continue
+        sk = step["session_key"]
+        inp = int(step["input_tokens"] or 0)
+        cr = int(step["cache_read_tokens"] or 0)
+        cw = int(step["cache_creation_tokens"] or 0)
+        prompt = inp + cr + cw
+        family = family_label(step["provider"])
+        model = step["model"] or "unknown"
+
+        if sk in prev_by_session and prompt >= COLD_EVENT_MIN_TOKENS:
+            prev_ts, prev_prompt = prev_by_session[sk]
+            if prev_prompt >= COLD_EVENT_MIN_TOKENS:
+                gap = (ts - prev_ts).total_seconds() / 60.0
+                if gap >= 0.0 and (cutoff is None or ts >= cutoff):
+                    warm = (cr / prompt) >= TTL_WARM_CACHE_SHARE
+                    family_obs.append((family, gap, warm, ts))
+                    model_obs.setdefault((family, model), []).append((family, gap, warm, ts))
+        prev_by_session[sk] = (ts, prompt)
+
+    window = None if days is not None else TTL_CALIBRATION_WINDOW_DAYS
+    profiles = build_ttl_profiles(family_obs, now=now, window_days=window)
+    by_model: dict[tuple[str, str], ProviderTTLProfile] = {}
+    for (family, model), obs in sorted(model_obs.items()):
+        built = build_ttl_profiles(obs, now=now, window_days=window)
+        if family in built and built[family].observed_samples > 0:
+            by_model[(family, model)] = built[family]
+    return profiles, by_model
+
+
+def ttl_profiles_to_dict(
+    profiles: Mapping[str, ProviderTTLProfile],
+    by_model: Mapping[tuple[str, str], ProviderTTLProfile] | None = None,
+) -> dict[str, Any]:
+    """Serialize TTL profiles to JSON-safe dicts."""
+    def _ser(p: ProviderTTLProfile) -> dict[str, Any]:
+        return {
+            "family": p.family,
+            "source": p.source,
+            "calibrated": p.calibrated,
+            "effective_ttl_minutes": p.effective_ttl_minutes,
+            "expiring_start_minutes": p.expiring_start_minutes,
+            "observed_samples_ge_5m": p.observed_samples,
+            "buckets": [
+                {
+                    "label": b.label,
+                    "lo_minutes": b.lo_minutes,
+                    "hi_minutes": b.hi_minutes,
+                    "warm": b.warm_count,
+                    "total": b.total_count,
+                    "warm_rate": round(b.warm_rate, 4) if b.warm_rate is not None else None,
+                }
+                for b in p.buckets
+                if b.total_count > 0
+            ],
+        }
+
+    out: dict[str, Any] = {"providers": {k: _ser(v) for k, v in profiles.items()}}
+    if by_model:
+        out["models"] = [
+            {"family": fam, "model": mod, **_ser(prof)}
+            for (fam, mod), prof in by_model.items()
+        ]
+    return out
+
+
+def _fmt_ttl_window(minutes: float) -> str:
+    """Format a TTL threshold cleanly for calibration tables (e.g. 15m, 1h50m, 2h)."""
+    m = round(minutes)
+    if m < 60:
+        return f"{m}m"
+    h, rem = divmod(m, 60)
+    return f"{h}h" if rem == 0 else f"{h}h{rem}m"
+
+
+def render_ttl_report(
+    profiles: Mapping[str, ProviderTTLProfile],
+    width: int = 100,
+    by_model: Mapping[tuple[str, str], ProviderTTLProfile] | None = None,
+) -> list[Any]:
+    """Render empirical cache TTL calibration tables for CLI output."""
+    if not profiles:
+        return [Text("No cache TTL observations recorded yet.", style="dim italic")]
+
+    summary = Table(
+        title="Cache TTL Calibration (prompt ≥ 10k, warm := cache_read/prompt ≥ 50%)",
+        box=box.SIMPLE_HEAVY,
+        expand=False,
+    )
+    summary.add_column("Provider", style="bold")
+    summary.add_column("Source")
+    summary.add_column("Expiring", justify="right")
+    summary.add_column("Cold TTL", justify="right")
+    summary.add_column("Samples ≥5m", justify="right")
+    for lo, hi in TTL_GAP_BUCKETS:
+        if lo < 5:
+            continue
+        lbl = f"{lo}-{hi}m" if hi < 120 else f"{lo // 60}-{hi // 60}h"
+        summary.add_column(lbl, justify="right")
+
+    order = ("Claude", "Codex", "Antigravity")
+    ordered_fams = [f for f in order if f in profiles] + [f for f in sorted(profiles) if f not in order]
+    for fam in ordered_fams:
+        prof = profiles[fam]
+        src_style = CHART_AQUA if prof.source == "empirical" else ("cyan" if prof.source == "documented" else "dim")
+        row = [
+            fam,
+            Text(prof.source, style=src_style),
+            _fmt_ttl_window(prof.expiring_start_minutes),
+            _fmt_ttl_window(float(prof.effective_ttl_minutes)),
+            str(prof.observed_samples),
+        ]
+        by_b = {(b.lo_minutes, b.hi_minutes): b for b in prof.buckets}
+        for lo, hi in TTL_GAP_BUCKETS:
+            if lo < 5:
+                continue
+            b = by_b.get((lo, hi))
+            if b is None or b.total_count == 0:
+                row.append(Text("—", style="dim"))
+            else:
+                pct = round(100.0 * (b.warm_rate or 0.0))
+                style = (
+                    CHART_AQUA if (b.warm_rate or 0.0) >= TTL_WARM_THRESHOLD
+                    else (CHART_ORANGE if (b.warm_rate or 0.0) >= TTL_COLD_THRESHOLD else "bold bright_red")
+                )
+                row.append(Text(f"{pct}% ({b.total_count})", style=style))
+        summary.add_row(*row)
+
+    renderables: list[Any] = [summary]
+    if by_model:
+        mtab = Table(title="Per-Model Breakdown (≥5m samples)", box=box.SIMPLE, expand=False)
+        mtab.add_column("Provider")
+        mtab.add_column("Model", style="bold")
+        mtab.add_column("Cold TTL", justify="right")
+        mtab.add_column("Samples", justify="right")
+        for lo, hi in ((5, 10), (10, 15), (15, 30), (30, 60), (60, 120)):
+            mtab.add_column(f"{lo}-{hi}m", justify="right")
+        for (fam, mod), prof in sorted(by_model.items(), key=lambda item: (item[0][0], -item[1].observed_samples, item[0][1])):
+            if prof.observed_samples < 3:
+                continue
+            by_b = {(b.lo_minutes, b.hi_minutes): b for b in prof.buckets}
+            mrow: list[Any] = [fam, mod, _fmt_minutes(float(prof.effective_ttl_minutes)), str(prof.observed_samples)]
+            for lo, hi in ((5, 10), (10, 15), (15, 30), (30, 60), (60, 120)):
+                b = by_b.get((lo, hi))
+                if b is None or b.total_count == 0:
+                    mrow.append(Text("—", style="dim"))
+                else:
+                    pct = round(100.0 * (b.warm_rate or 0.0))
+                    mrow.append(f"{pct}% ({b.total_count})")
+            mtab.add_row(*mrow)
+        if mtab.row_count > 0:
+            renderables.append(mtab)
+    return renderables
+
+
 def estimate_cache(
     snapshot: ChatCacheSnapshot,
     now: datetime,
     *,
     running: bool = False,
+    ttl_profiles: Mapping[str, ProviderTTLProfile] | None = None,
 ) -> CacheEstimate:
     """Evaluate cache warmth and next-turn cost for a snapshot at a given time."""
     last_utc = _to_utc(snapshot.last_step_ts)
     now_utc = _to_utc(now)
     idle_minutes = 0.0 if running else max(0.0, (now_utc - last_utc).total_seconds() / 60.0)
-    ttl = PROVIDER_CACHE_TTL_MINUTES.get(snapshot.family)
-    ttl_estimated = snapshot.family != "Claude"
+
+    profile = ttl_profiles.get(snapshot.family) if ttl_profiles else None
+    if profile is not None:
+        ttl: int | None = profile.effective_ttl_minutes
+        expiring_start: float | None = profile.expiring_start_minutes
+        ttl_source = profile.source
+        ttl_estimated = profile.source != "documented"
+    else:
+        ttl = PROVIDER_CACHE_TTL_MINUTES.get(snapshot.family)
+        expiring_start = max(0.0, float(ttl) - EXPIRING_SOON_MINUTES) if ttl is not None else None
+        ttl_source = "documented" if snapshot.family == "Claude" else "default"
+        ttl_estimated = snapshot.family != "Claude"
+
     rate = rate_for(snapshot.model, now_utc, snapshot.context_tokens) if snapshot.context_tokens > 0 else None
 
     if rate is None or snapshot.context_tokens <= 0 or ttl is None:
@@ -157,6 +526,7 @@ def estimate_cache(
             cold_turn_usd=None,
             cold_events=snapshot.cold_events,
             cold_penalty_usd=snapshot.cold_penalty_usd,
+            ttl_source=ttl_source,
         )
 
     warm_turn_usd = snapshot.context_tokens * rate.cache_read / 1_000_000
@@ -168,7 +538,7 @@ def estimate_cache(
         status = "warm"
     elif idle_minutes >= ttl:
         status = "cold"
-    elif remaining_minutes <= EXPIRING_SOON_MINUTES:
+    elif expiring_start is not None and idle_minutes >= expiring_start:
         status = "expiring"
     else:
         status = "warm"
@@ -187,6 +557,7 @@ def estimate_cache(
         cold_turn_usd=cold_turn_usd,
         cold_events=snapshot.cold_events,
         cold_penalty_usd=snapshot.cold_penalty_usd,
+        ttl_source=ttl_source,
     )
 
 
@@ -261,7 +632,7 @@ def format_cache_badge(est: CacheEstimate) -> Text:
         if not est.ttl_estimated and est.cold_turn_usd >= 0.50:
             style = "bold bright_red"
         elif est.cold_turn_usd >= ALERT_MIN_COLD_USD:
-            style = f"bold {CHART_YELLOW}"
+            style = f"bold {CHART_MAGENTA}"
         else:
             style = "dim"
         return Text(label, style=style)
@@ -270,7 +641,7 @@ def format_cache_badge(est: CacheEstimate) -> Text:
         rem = _fmt_minutes(est.remaining_minutes or 0.0)
         cost_str = _fmt_usd_compact(est.cold_turn_usd)
         label = f"~{rem}→{cost_str}" if est.ttl_estimated else f"{rem}→{cost_str}"
-        style = f"bold {CHART_YELLOW}" if est.cold_turn_usd >= ALERT_MIN_COLD_USD else "dim"
+        style = f"bold {CHART_ORANGE}" if est.cold_turn_usd >= ALERT_MIN_COLD_USD else "dim"
         return Text(label, style=style)
 
     # est.status == "warm"
@@ -286,17 +657,23 @@ def cache_alert_items(
     cache_snapshots: Mapping[str, ChatCacheSnapshot],
     now: datetime,
     running_ids: set[str] | frozenset[str] = frozenset(),
+    *,
+    ttl_profiles: Mapping[str, ProviderTTLProfile] | None = None,
 ) -> list[tuple[Any, CacheEstimate]]:
-    """Filter and sort chats that warrant a cache expiration or cold alert."""
+    """Filter and sort active (unsettled) chats that warrant a cache expiration or cold alert."""
     results: list[tuple[Any, CacheEstimate]] = []
     for chat in chats:
         tid = getattr(chat, "thread_id", None)
         if tid is None or tid in running_ids or tid not in cache_snapshots:
             continue
-        est = estimate_cache(cache_snapshots[tid], now, running=False)
+        if getattr(chat, "settled", False):
+            continue
+        est = estimate_cache(cache_snapshots[tid], now, running=False, ttl_profiles=ttl_profiles)
+        origin = getattr(chat, "origin", "T3")
+        max_idle_hours = ALERT_MAX_IDLE_HOURS if origin == "T3" else EXTERNAL_ALERT_MAX_IDLE_HOURS
         if (
             est.status in ("expiring", "cold")
-            and est.idle_minutes <= ALERT_MAX_IDLE_HOURS * 60.0
+            and est.idle_minutes <= max_idle_hours * 60.0
             and (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD
         ):
             results.append((chat, est))
@@ -331,7 +708,7 @@ def format_cache_alert_line(
             rem_str = _fmt_minutes(top_est.remaining_minutes or 0.0)
             cost_str = _fmt_usd_compact(top_est.cold_turn_usd or 0.0)
             line_str = f'▲ Cache expiring in {rem_str}: "{title}" ~cold {cost_str}'
-            style = f"bold {CHART_YELLOW}"
+            style = f"bold {CHART_ORANGE}"
         else:
             cost_str = _fmt_usd_compact(top_est.cold_turn_usd or 0.0)
             idle_str = _fmt_minutes(top_est.idle_minutes)
@@ -339,7 +716,7 @@ def format_cache_alert_line(
             style = (
                 "bold bright_red"
                 if (top_est.cold_turn_usd or 0.0) >= 0.50
-                else f"bold {CHART_YELLOW}"
+                else f"bold {CHART_MAGENTA}"
             )
     else:
         n_exp = sum(1 for _, e in alerts if e.status == "expiring")
@@ -363,7 +740,7 @@ def format_cache_alert_line(
         has_high_cold = any(
             e.status == "cold" and (e.cold_turn_usd or 0.0) >= 0.50 for _, e in alerts
         )
-        style = "bold bright_red" if has_high_cold else f"bold {CHART_YELLOW}"
+        style = "bold bright_red" if has_high_cold else f"bold {CHART_ORANGE}"
 
     text = Text(line_str, style=style, no_wrap=True)
     text.truncate(width, overflow="ellipsis")
@@ -375,25 +752,26 @@ def format_session_cache_lines(est: CacheEstimate, width: int) -> list[Text]:
     if est.status == "unknown" or est.warm_turn_usd is None or est.cold_turn_usd is None:
         return []
 
+    ttl_note = "empirical TTL" if est.ttl_source == "empirical" else "est. TTL"
     line1 = Text("Cache ")
     if est.status == "cold":
         if est.ttl_estimated:
-            state_text = "~cold (est. TTL)"
-            state_style = f"bold {CHART_YELLOW}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
+            state_text = f"~cold ({ttl_note})"
+            state_style = f"bold {CHART_MAGENTA}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
         else:
             state_text = f"COLD (idle {_fmt_minutes(est.idle_minutes)})"
-            state_style = "bold bright_red" if (est.cold_turn_usd or 0.0) >= 0.50 else f"bold {CHART_YELLOW}"
+            state_style = "bold bright_red" if (est.cold_turn_usd or 0.0) >= 0.50 else f"bold {CHART_MAGENTA}"
         line1.append(state_text, style=state_style)
         line1.append(f" · next ~{_fmt_usd_compact(est.cold_turn_usd)} (warm {_fmt_usd_compact(est.warm_turn_usd)})")
     elif est.status == "expiring":
         rem = _fmt_minutes(est.remaining_minutes or 0.0)
         state_text = f"~expiring {rem}" if est.ttl_estimated else f"expiring {rem}"
-        state_style = f"bold {CHART_YELLOW}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
+        state_style = f"bold {CHART_ORANGE}" if (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD else "dim"
         line1.append(state_text, style=state_style)
         line1.append(f" · next {_fmt_usd_compact(est.warm_turn_usd)} (cold ~{_fmt_usd_compact(est.cold_turn_usd)})")
     else:  # warm
         if est.ttl_estimated:
-            state_text = "~warm"
+            state_text = f"~warm {_fmt_minutes(est.remaining_minutes or 0.0)}" if est.ttl_source == "empirical" else "~warm"
         else:
             state_text = f"warm {_fmt_minutes(est.remaining_minutes or 0.0)}"
         state_style = CHART_AQUA if est.context_tokens >= 50_000 else "dim"

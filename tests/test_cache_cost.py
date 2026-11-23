@@ -119,7 +119,7 @@ def test_codex_and_antigravity_pricing_and_estimated():
     )
     est_codex = estimate_cache(codex_snap, t0)
     assert est_codex.ttl_estimated is True
-    assert est_codex.ttl_minutes == 15
+    assert est_codex.ttl_minutes == 60
     assert est_codex.warm_turn_usd == pytest.approx(50_000 * 0.1 / 1_000_000)
     assert est_codex.cold_turn_usd == pytest.approx(50_000 * 2.0 / 1_000_000)
 
@@ -531,7 +531,7 @@ def test_format_cache_alert_line():
     line1 = format_cache_alert_line([(chat1, est_exp)], 100)
     assert line1 is not None
     assert '▲ Cache expiring in 6m: "Feature Build" ~cold $1.40' in line1.plain
-    assert line1.style == "bold #ffd75f"
+    assert line1.style == "bold #ff875f"
 
     # Single cold alert >= $0.50
     est_cold = CacheEstimate(
@@ -627,3 +627,119 @@ def test_format_session_cache_lines():
         cold_turn_usd=None,
     )
     assert format_session_cache_lines(unk_est, 80) == []
+
+
+def test_settled_and_external_chats_filtered_from_alerts():
+    from t3_telemetry.models import AppThreadRecord
+    from t3_telemetry.tui import home_chats
+
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    settled_app = AppThreadRecord(
+        thread_id="t_settled",
+        project_id="p1",
+        title="Done Thread",
+        default_provider="claude",
+        provider_instance_id=None,
+        model="claude-opus-5-5",
+        thinking_level=None,
+        active_provider_thread_id=None,
+        parent_thread_id=None,
+        root_thread_id=None,
+        relationship_to_parent=None,
+        created_at="2026-11-20T08:00:00Z",
+        updated_at="2026-11-20T09:00:00Z",
+        settled_at="2026-11-20T09:05:00Z",
+        settled_override="settled",
+    )
+    active_app = AppThreadRecord(
+        thread_id="t_active",
+        project_id="p1",
+        title="Active Thread",
+        default_provider="claude",
+        provider_instance_id=None,
+        model="claude-opus-5-5",
+        thinking_level=None,
+        active_provider_thread_id=None,
+        parent_thread_id=None,
+        root_thread_id=None,
+        relationship_to_parent=None,
+        created_at="2026-11-20T08:00:00Z",
+        updated_at="2026-11-20T09:00:00Z",
+    )
+    snoozed_app = AppThreadRecord(
+        thread_id="t_snoozed",
+        project_id="p1",
+        title="Snoozed Thread",
+        default_provider="claude",
+        provider_instance_id=None,
+        model="claude-opus-5-5",
+        thinking_level=None,
+        active_provider_thread_id=None,
+        parent_thread_id=None,
+        root_thread_id=None,
+        relationship_to_parent=None,
+        created_at="2026-11-20T08:00:00Z",
+        updated_at="2026-11-20T09:00:00Z",
+        snoozed_until="2099-01-01T00:00:00Z",
+    )
+    assert settled_app.is_inactive(now) is True
+    assert active_app.is_inactive(now) is False
+    assert snoozed_app.is_inactive(now) is True
+
+    chats = home_chats([settled_app, active_app, snoozed_app])
+    stale_cli = SimpleNamespace(thread_id="session:cli:1", title="Old CLI", origin="CLI", settled=False)
+    chats_all = [*chats, stale_cli]
+
+    snapshots = {
+        "t_settled": ChatCacheSnapshot("Claude", "claude-opus-5-5", 100_000, now - timedelta(hours=3)),
+        "t_active": ChatCacheSnapshot("Claude", "claude-opus-5-5", 100_000, now - timedelta(hours=3)),
+        "t_snoozed": ChatCacheSnapshot("Claude", "claude-opus-5-5", 100_000, now - timedelta(hours=3)),
+        "session:cli:1": ChatCacheSnapshot("Claude", "claude-opus-5-5", 100_000, now - timedelta(hours=3)),
+    }
+    alerts = cache_alert_items(chats_all, snapshots, now)
+    assert [c.thread_id for c, _ in alerts] == ["t_active"]
+
+
+def test_empirical_ttl_calibration_and_estimate_cache():
+    from t3_telemetry.cache_cost import build_ttl_profiles
+
+    now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    obs = []
+    # Antigravity: 5-10m is 60% warm (expiring), 10-15m is 20% warm (cold)
+    for i in range(5):
+        obs.append(("Antigravity", 7.0, i < 3, now - timedelta(hours=1)))
+        obs.append(("Antigravity", 12.0, i < 1, now - timedelta(hours=1)))
+    # Codex: stays 100% warm through 30-60m, 83% in 60-120m, 20% in 360-1440m
+    for i in range(6):
+        obs.append(("Codex", 20.0, True, now - timedelta(hours=1)))
+        obs.append(("Codex", 45.0, True, now - timedelta(hours=1)))
+        obs.append(("Codex", 90.0, i < 5, now - timedelta(hours=1)))
+        obs.append(("Codex", 500.0, i < 1, now - timedelta(hours=1)))
+    # Claude: always stays documented 60m
+    for i in range(6):
+        obs.append(("Claude", 45.0, True, now - timedelta(hours=1)))
+        obs.append(("Claude", 90.0, False, now - timedelta(hours=1)))
+
+    profiles = build_ttl_profiles(obs, now=now)
+    assert profiles["Claude"].source == "documented"
+    assert profiles["Claude"].effective_ttl_minutes == 60
+
+    assert profiles["Antigravity"].source == "empirical"
+    assert profiles["Antigravity"].expiring_start_minutes == 5.0
+    assert profiles["Antigravity"].effective_ttl_minutes == 10
+
+    assert profiles["Codex"].source == "empirical"
+    assert profiles["Codex"].effective_ttl_minutes == 120
+
+    # Verify estimate_cache respects calibrated profiles
+    ag_snap = ChatCacheSnapshot("Antigravity", "gemini-3.8-flash", 80_000, now - timedelta(minutes=7))
+    est_ag = estimate_cache(ag_snap, now, ttl_profiles=profiles)
+    assert est_ag.status == "expiring"
+    assert est_ag.ttl_minutes == 10
+    assert est_ag.ttl_source == "empirical"
+
+    codex_snap = ChatCacheSnapshot("Codex", "gpt-6.1-sol", 80_000, now - timedelta(minutes=45))
+    est_codex = estimate_cache(codex_snap, now, ttl_profiles=profiles)
+    assert est_codex.status == "warm"
+    assert est_codex.ttl_minutes == 120
+    assert est_codex.ttl_source == "empirical"

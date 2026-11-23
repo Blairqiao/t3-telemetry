@@ -31,6 +31,7 @@ class HomeChat:
     created_at: str | None = None   # for the inspector
     reasoning: str | None = None    # T3 thinking_level, for the inspector
     history: ChatModelHistory | None = None
+    settled: bool = False           # settled, archived, or snoozed in T3
 
     @property
     def providers(self) -> tuple[str, ...]:
@@ -60,6 +61,7 @@ def home_chats(roots, external=(), history: Mapping[str, ChatModelHistory] | Non
                 last_active=last_active,
                 created_at=getattr(r, "created_at", None),
                 reasoning=getattr(r, "thinking_level", None),
+                settled=bool(r.is_inactive()) if hasattr(r, "is_inactive") else bool(getattr(r, "settled", False)),
             )
         )
     for c in external:

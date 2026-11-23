@@ -152,8 +152,12 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                     relationship_to_parent=relationship_to_parent,
                     created_at=row["created_at"],
                     updated_at=row["updated_at"],
-                    archived_at=row["archived_at"],
+                    archived_at=row["archived_at"] or payload.get("archivedAt"),
                     deleted_at=row["deleted_at"],
+                    settled_at=payload.get("settledAt"),
+                    settled_override=payload.get("settledOverride"),
+                    unsettled_at=payload.get("unsettledAt"),
+                    snoozed_until=payload.get("snoozedUntil"),
                 )
                 snapshot.threads[thread_id] = app_record
 
