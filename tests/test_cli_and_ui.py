@@ -3245,6 +3245,35 @@ def test_home_chats_column_shedding_with_cache():
         assert row.cell_len <= w
 
 
+def test_home_cold_cache_title_uses_badge_color():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.usage import TokenBreakdown, ThreadUsage
+
+    now = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+    root = SimpleNamespace(
+        thread_id="t-1", title="Cold chat", default_provider="claudeAgent", provider="claudeAgent",
+        model="claude-opus-5-5", origin="T3", history=None,
+    )
+    usage = SimpleNamespace(
+        all_time={"t-1": ThreadUsage("t-1", "Cold chat", "idle", [], TokenBreakdown(input_tokens=10000))},
+        cache_snapshots={
+            "t-1": ChatCacheSnapshot(
+                family="Claude", model="claude-opus-5-5", context_tokens=200_000,
+                last_step_ts=now - timedelta(hours=2),
+            )
+        },
+    )
+    row = _root_list_rows([root], NavigationState(), 5, 100, None, False, usage=usage, now=now)[0]
+    assert "COLD $" in row.plain
+    start = row.plain.index("Cold chat")
+    styles = {str(span.style) for span in row.spans if span.start <= start < span.end}
+    assert "bold bright_red" in styles
+
+
 def test_home_cache_badges_share_one_column():
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace

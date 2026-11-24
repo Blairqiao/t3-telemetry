@@ -991,7 +991,9 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
 
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
-        title = _fit(Text(root.title or root.thread_id, style="" if is_selected else (get_status_style(status) or "bold")), title_w)
+        # Cold-cache rows share the badge's red/yellow on the title so they stand out.
+        title_style = badge.style if badge.plain.startswith("COLD") else (get_status_style(status) or "bold")
+        title = _fit(Text(root.title or root.thread_id, style="" if is_selected else title_style), title_w)
         line.append_text(title)
         line.append(" " * (title_w - title.cell_len))
         if origin_w:
