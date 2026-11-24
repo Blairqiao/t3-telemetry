@@ -28,6 +28,10 @@ from t3_telemetry.store import TelemetryStore, utc_iso
 from t3_telemetry.ui import format_tokens
 
 LAG_CANDIDATES = (0, 15, 30, 60, 120, 300)
+# 5h limits reset often enough that a week is plenty and tracks limit changes quickly.
+# Weekly fits need more than one reset, so they keep two weeks but fade older rows.
+FIT_DAYS = {"5h": 7, "weekly": 14}
+WEEKLY_HALF_LIFE_DAYS = 7
 # Pools agy no longer reports; their stored readings stay in the store but leave the report.
 RETIRED_POOLS = frozenset({"argon"})
 AGY_POOLS = (("gemini", "weekly"), ("gemini", "5h"), ("3p", "weekly"), ("3p", "5h"))
@@ -62,10 +66,11 @@ class QuotaReport:
         return _json_value(payload)
 
 
-def _group_intervals(intervals: list[Interval]) -> dict[PoolKey, list[Interval]]:
+def _group_intervals(intervals: list[Interval], now: datetime, days: int) -> dict[PoolKey, list[Interval]]:
     groups = defaultdict(list)
     for interval in intervals:
-        groups[interval.instance_id, interval.pool, interval.win].append(interval)
+        if interval.end >= now - timedelta(days=min(days, FIT_DAYS.get(interval.win, days))):
+            groups[interval.instance_id, interval.pool, interval.win].append(interval)
     return groups
 
 
@@ -81,7 +86,8 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
                                 home=Path.home(), cli_dir=paths.antigravity_cli_dir())
 
     intervals = build_intervals(readings, steps, accounts, argon_split_until=split)
-    groups = _group_intervals(intervals)
+    groups = _group_intervals(intervals, now, days)
+    intervals = [interval for group in groups.values() for interval in group]
     lag = 0
     precise_pools = {key for key, group in groups.items() if group[0].precise}
     if precise_pools and steps:
@@ -90,7 +96,7 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
         for candidate in LAG_CANDIDATES[1:]:
             shifted = _group_intervals(build_intervals(
                 precise_readings, steps, accounts, lag=timedelta(seconds=candidate), argon_split_until=split,
-            ))
+            ), now, days)
             error = fsum(cost_squared_error(rows_for_fit(group)) for group in shifted.values())
             if error < best_error:
                 best_error = error
@@ -117,7 +123,7 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
         instance, pool, win = key
         group = groups.get(key, [])
         fit = fit_pool(group, instance_id=instance, pool=pool, win=win, lag_seconds=lag if key in precise_pools else 0,
-                       now=now)
+                       now=now, half_life_days=WEEKLY_HALF_LIFE_DAYS if win == "weekly" else None)
         if fit is None:
             collecting.append((*key, len(rows_for_fit(group))))
         else:

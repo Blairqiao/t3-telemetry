@@ -135,8 +135,9 @@ Rows without a reading show an unknown reset time or a short status note:
 ## Quota efficiency
 
 Run `t3-top --quota` to estimate subscription quota used per model, compare it with
-API pricing, and see how much quota is left before a reset. The report uses the last
-14 days of stored telemetry. Add `--json` for per-token-kind estimates and machine-readable
+API pricing, and see how much quota is left before a reset. 5h limits are fit on the last
+7 days of stored telemetry. Weekly limits use the last 14 days, with older data counting
+less (a row's weight halves every 7 days) so the estimate follows limit changes. Add `--json` for per-token-kind estimates and machine-readable
 output, or `--offline` to use stored quota readings and file history.
 
 Antigravity quota history starts when you first run t3-top with live polling enabled.

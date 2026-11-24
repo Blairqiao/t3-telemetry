@@ -241,3 +241,20 @@ def test_imprecise_weekly_buckets_quantized_deltas_and_prunes_outlier_models():
     assert "gpt-6.1-terra" not in fitted_names and "gpt-6.2-astra" not in fitted_names
 
 
+
+
+def test_recency_weighting_follows_a_limit_change():
+    intervals = []
+    for i in range(64):
+        start = NOW - timedelta(days=14) + timedelta(hours=5 * i)
+        end = start + timedelta(minutes=20)
+        cost = step_cost(HYDROGEN, NOW, 50_000, 500_000, 0, 100_000).total
+        rate = 0.001 if i < 32 else 0.003  # the limit tightened halfway through
+        intervals.append(Interval("agy", "gemini", "weekly", start, end, cost * rate,
+                                  {(HYDROGEN, "output"): 100_000, (HYDROGEN, "input"): 50_000,
+                                   (HYDROGEN, "cache_read"): 500_000}, {HYDROGEN: cost}, frozenset(), True))
+    kwargs = dict(instance_id="agy", pool="gemini", win="weekly", lag_seconds=0, now=NOW)
+    flat, = fit_pool(intervals, **kwargs).models
+    faded, = fit_pool(intervals, half_life_days=7, **kwargs).models
+    assert flat.per_dollar.value == pytest.approx(0.002, rel=0.05)
+    assert faded.per_dollar.value > flat.per_dollar.value * 1.15
