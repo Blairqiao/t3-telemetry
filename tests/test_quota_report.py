@@ -99,3 +99,17 @@ def test_retired_argon_readings_leave_the_report(tmp_path):
     store.close()
     assert all(pool != "argon" for _, pool, _, _ in report.collecting)
     assert all(row.pool != "argon" for row in report.headroom)
+
+
+def test_5h_fits_use_one_week_and_weekly_fits_two():
+    from t3_telemetry.quota_intervals import Interval
+    from t3_telemetry.quota_report import _group_intervals
+
+    now = datetime(2026, 11, 23, tzinfo=timezone.utc)
+    def interval(win, days_ago):
+        end = now - timedelta(days=days_ago)
+        return Interval("agy", "gemini", win, end - timedelta(minutes=5), end, 0.01, {}, {}, frozenset(), True)
+
+    groups = _group_intervals([interval(w, d) for w in ("5h", "weekly") for d in (1, 10)], now, 14)
+    assert [i.end for i in groups["agy", "gemini", "5h"]] == [now - timedelta(days=1)]
+    assert len(groups["agy", "gemini", "weekly"]) == 2

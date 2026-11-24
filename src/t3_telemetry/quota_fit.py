@@ -88,8 +88,10 @@ class FitRow:
     tokens: Counter[tuple[str, str]] = field(default_factory=Counter)
     cost: Counter[str] = field(default_factory=Counter)
     unpriced: set[str] = field(default_factory=set)
+    end: datetime | None = None
 
     def add(self, interval: Interval) -> None:
+        self.end = interval.end if self.end is None else max(self.end, interval.end)
         self.delta += interval.delta
         self.hours += (interval.end - interval.start).total_seconds() / 3600
         self.tokens.update(interval.tokens)
@@ -110,10 +112,20 @@ def rows_for_fit(intervals: list[Interval]) -> list[FitRow]:
     return [row for row in rows if row.hours <= 6]
 
 
+def recency_weights(rows: list[FitRow], now: datetime, half_life_days: float | None) -> list[float] | None:
+    """Halve a row's weight for every ``half_life_days`` of age; None means equal weights."""
+    if half_life_days is None:
+        return None
+    half_life = half_life_days * 86400
+    return [0.5 ** (max(0.0, (now - row.end).total_seconds()) / half_life) if row.end else 1.0 for row in rows]
+
+
 class _Design:
-    def __init__(self, predictors: list[list[float]], target: list[float]) -> None:
+    def __init__(self, predictors: list[list[float]], target: list[float],
+                 weights: list[float] | None = None) -> None:
         self.size = len(predictors[0])
         self.target = target
+        self.weights = weights or [1.0] * len(target)
         self.predictors = [[(j, x) for j, x in enumerate(row) if x] for row in predictors]
         self.products = [
             [(j, k, x * z) for i, (j, x) in enumerate(row) for k, z in row[i:]]
@@ -125,8 +137,9 @@ class _Design:
         normal = [[0.0] * (self.size + 1) for _ in range(self.size)]
         weights = enumerate([1] * len(self.products)) if counts is None else counts.items()
         for idx, count in weights:
+            weight = count * self.weights[idx]
             for j, k, value in self.products[idx]:
-                normal[j][k] += count * value
+                normal[j][k] += weight * value
         scales = [sqrt(row[j]) if row[j] > 0 else 1.0 for j, row in enumerate(normal)]
         xty = [row[-1] / scale for row, scale in zip(normal, scales)]
         xtx = [[0.0] * self.size for _ in scales]
@@ -136,8 +149,15 @@ class _Design:
         return [w / scale for w, scale in zip(nnls(xtx, xty), scales)]
 
     def squared_error(self, weights: list[float]) -> float:
-        return fsum((y - sum(weights[j] * x for j, x in row)) ** 2
-                    for row, y in zip(self.predictors, self.target))
+        return fsum(w * (y - sum(weights[j] * x for j, x in row)) ** 2
+                    for row, y, w in zip(self.predictors, self.target, self.weights))
+
+    def r2(self, weights: list[float]) -> float:
+        total = fsum(self.weights)
+        average = fsum(w * y for w, y in zip(self.weights, self.target)) / total
+        variation = fsum(w * (y - average) ** 2 for w, y in zip(self.weights, self.target))
+        error = self.squared_error(weights)
+        return 1 - error / variation if variation else float(error < 1e-24)
 
     def estimates(self, seed: int) -> list[Estimate]:
         point = self.solve()
@@ -155,9 +175,9 @@ def _percentile(values: tuple[float, ...], fraction: float) -> float:
     return ordered[index] + (position - index) * (ordered[index + 1] - ordered[index])
 
 
-def _cost_design(rows: list[FitRow], models: list[str]) -> _Design:
+def _cost_design(rows: list[FitRow], models: list[str], weights: list[float] | None = None) -> _Design:
     return _Design([[*(row.cost[model] for model in models), row.hours] for row in rows],
-                   [row.delta for row in rows])
+                   [row.delta for row in rows], weights)
 
 
 def cost_squared_error(rows: list[FitRow]) -> float:
@@ -187,7 +207,8 @@ def _confidence(precise: bool, solo: int, estimate: Estimate | None, tokens: int
 
 def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str,
              lag_seconds: float, extra_models: tuple[str, ...] = (), seed: int = 0,
-             now: datetime | None = None) -> PoolFit | None:
+             now: datetime | None = None, half_life_days: float | None = None) -> PoolFit | None:
+    now = now or datetime.now(timezone.utc)
     rows = rows_for_fit(intervals)
     total_delta = fsum(row.delta for row in rows)
     if len(rows) < 5 or total_delta <= 0:
@@ -244,24 +265,21 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
                         if support[key] >= 3 and count >= 0.01 * model_totals[key[0]])
 
     target = [row.delta for row in rows]
-    cost_design = _cost_design(cost_rows, cost_models) if cost_models else None
-    token_design = _Design([[*(row.tokens[key] for key in token_keys), row.hours] for row in rows], target)
+    cost_design = (_cost_design(cost_rows, cost_models, recency_weights(cost_rows, now, half_life_days))
+                   if cost_models else None)
+    token_design = _Design([[*(row.tokens[key] for key in token_keys), row.hours] for row in rows], target,
+                           recency_weights(rows, now, half_life_days))
     cost_estimates = cost_design.estimates(seed) if cost_design is not None else []
     token_estimates = token_design.estimates(seed)
     primary_design = cost_design if cost_design is not None else token_design
     primary_estimates = cost_estimates or token_estimates
-    error = primary_design.squared_error([e.value for e in primary_estimates])
-    primary_target = primary_design.target
-    average = fsum(primary_target) / len(primary_target)
-    variation = fsum((delta - average) ** 2 for delta in primary_target)
-    r2 = 1 - error / variation if variation else float(error < 1e-24)
+    r2 = primary_design.r2([e.value for e in primary_estimates])
 
     dollars = dict(zip(cost_models, cost_estimates))
     weights = dict(zip(token_keys, token_estimates))
     total = kind_totals.total()
     mix = {kind: kind_totals[kind] / total if total else 0.0 for kind in KINDS}
     precise = all(interval.precise for interval in intervals)
-    now = now or datetime.now(timezone.utc)
 
     models = []
     for model in sorted(model_totals.keys() | priced):
