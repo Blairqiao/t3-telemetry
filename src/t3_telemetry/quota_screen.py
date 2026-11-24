@@ -98,14 +98,14 @@ def quota_pool_entries(
     if provider != "all":
         all_keys = {k for k in all_keys if _provider_family(k[0]).lower() == provider}
 
-    pool_ranks = {"gemini": 0, "all": 0, "argon": 1, "3p": 2}
+    pool_ranks = {"gemini": 0, "all": 0, "3p": 1}
 
     def sort_key(key: PoolKey) -> tuple[int, int, str, int, int, str]:
         inst, pool, win = key
         fam = _provider_family(inst)
         provider_rank = 0 if fam == "Antigravity" else 1 if fam == "Claude" else 2
         has_fit = 0 if key in fits_by_key else 1
-        return (provider_rank, has_fit, inst, pool_ranks.get(pool, 3), 0 if win == "5h" else 1, pool)
+        return (provider_rank, has_fit, inst, pool_ranks.get(pool, 2), 0 if win == "5h" else 1, pool)
 
     return [
         QuotaPoolEntry(
