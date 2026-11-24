@@ -23,7 +23,7 @@ from t3_telemetry.limits import read_settings_instances
 from t3_telemetry.quota_fit import (
     Estimate, Headroom, ModelFit, PoolFit, cost_squared_error, fit_pool, headroom, rows_for_fit,
 )
-from t3_telemetry.quota_intervals import Interval, PoolKey, build_intervals, session_accounts
+from t3_telemetry.quota_intervals import Interval, PoolKey, argon_split_until, build_intervals, session_accounts
 from t3_telemetry.store import TelemetryStore, utc_iso
 from t3_telemetry.ui import format_tokens
 
@@ -72,13 +72,15 @@ def _group_intervals(intervals: list[Interval]) -> dict[PoolKey, list[Interval]]
 def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, days: int = 14) -> QuotaReport:
     since = utc_iso(now - timedelta(days=days))
     until = utc_iso(now)
-    readings = [row for row in store.quota_readings(since)
-                if row["observed_at"] <= until and row["pool"] not in RETIRED_POOLS]
+    window = [row for row in store.quota_readings(since) if row["observed_at"] <= until]
+    # Argon used its own cap until agy merged it into Gemini; earlier Argon steps stay out of the Gemini fit.
+    split = argon_split_until(window)
+    readings = [row for row in window if row["pool"] not in RETIRED_POOLS]
     steps = store.steps_between(since, until)
     accounts = session_accounts(store, t3_dir, agy_homes=load_agy_config()[0],
                                 home=Path.home(), cli_dir=paths.antigravity_cli_dir())
 
-    intervals = build_intervals(readings, steps, accounts)
+    intervals = build_intervals(readings, steps, accounts, argon_split_until=split)
     groups = _group_intervals(intervals)
     lag = 0
     precise_pools = {key for key, group in groups.items() if group[0].precise}
@@ -87,7 +89,7 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
         best_error = fsum(cost_squared_error(rows_for_fit(groups[key])) for key in sorted(precise_pools))
         for candidate in LAG_CANDIDATES[1:]:
             shifted = _group_intervals(build_intervals(
-                precise_readings, steps, accounts, lag=timedelta(seconds=candidate),
+                precise_readings, steps, accounts, lag=timedelta(seconds=candidate), argon_split_until=split,
             ))
             error = fsum(cost_squared_error(rows_for_fit(group)) for group in shifted.values())
             if error < best_error:

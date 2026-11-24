@@ -40,6 +40,16 @@ def pool_for(provider: str, model: str | None) -> str:
     return "gemini"
 
 
+def argon_split_until(readings: list[Row]) -> dict[str, datetime]:
+    """Each account's last reading of the retired Argon weekly cap."""
+    until: dict[str, datetime] = {}
+    for row in readings:
+        if row["pool"] == "argon":
+            observed = _parse_utc(row["observed_at"])
+            until[row["instance_id"]] = max(observed, until.get(row["instance_id"], observed))
+    return until
+
+
 def session_accounts(
     store: TelemetryStore, t3_dir: Path, *, agy_homes: dict[str, Path],
     home: Path, cli_dir: Path,
@@ -145,7 +155,10 @@ def build_intervals(
     readings: list[Row], steps: list[Row], accounts: dict[str, str], *,
     lag: timedelta = timedelta(0), min_delta: float = 0.02,
     extra_pools: dict[str, tuple[str, ...]] | None = None,
+    argon_split_until: dict[str, datetime] | None = None,
 ) -> list[Interval]:
+    """``argon_split_until`` maps an account to its last separate Argon reading;
+    Argon steps before it drew on the retired Argon cap, not the Gemini pool."""
     groups = group_readings(readings)
     extras_by_model = defaultdict(set)
     for pool, models in (extra_pools or {}).items():
@@ -163,7 +176,11 @@ def build_intervals(
         cache_write = step["cache_creation_tokens"]
         cost = step_cost(model, ts, step["input_tokens"], cache_read, cache_write, step["output_tokens"])
         counts = (cache_read, cache_write, step["input_tokens"], step["output_tokens"])
-        pools = {pool_for(step["provider"], model)} | extras_by_model[model]
+        pool = pool_for(step["provider"], model)
+        split_until = (argon_split_until or {}).get(account)
+        if pool == "gemini" and "argon" in model and split_until is not None and ts <= split_until:
+            pool = "argon"
+        pools = {pool} | extras_by_model[model]
         for pool in pools:
             usage[account, pool].append(_Usage(ts, model, counts, cost.total, cost.unpriced_tokens > 0))
 
