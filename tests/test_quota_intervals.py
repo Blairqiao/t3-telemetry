@@ -16,7 +16,7 @@ def test_base_model_and_pool():
     assert base_model(" <unknown>") is None
     assert base_model("") is None
     assert base_model(None) is None
-    assert pool_for("antigravity", "gemini-4-argon-high") == "argon"
+    assert pool_for("antigravity", "gemini-4-argon-high") == "gemini"
     assert pool_for("antigravity", "claude-opus-5-5-medium") == "3p"
     assert pool_for("antigravity", "gpt-6.2-astra-high") == "3p"
     assert pool_for("antigravity", "gemini-3.8-flash-low") == "gemini"
@@ -126,7 +126,7 @@ def test_imprecise_intervals_accumulate_until_minimum_delta():
 def test_usage_filters_accounts_pools_and_shifted_interval_boundaries():
     readings = [quota_row(0, 0.04), quota_row(1, 0.05)]
     steps = [step_row(-1), step_row(0), step_row(60, model="gemini-test-unpriced"),
-             step_row(61), step_row(12, session="theirs"), step_row(15, model="gemini-4-argon-high")]
+             step_row(61), step_row(12, session="theirs"), step_row(15, model="claude-opus-5-5-high")]
     accounts = {"ours": "agy", "theirs": "other"}
     interval, = build_intervals(readings, steps, accounts)
     assert interval.tokens == {("gemini-test-unpriced", "input"): 100,
@@ -137,11 +137,11 @@ def test_usage_filters_accounts_pools_and_shifted_interval_boundaries():
     assert interval.cost == {}
 
     shifted, = build_intervals(readings, steps, accounts, lag=timedelta(seconds=2),
-                               extra_pools={"gemini": ("gemini-4-argon",)})
+                               extra_pools={"gemini": ("claude-opus-5-5",)})
     assert shifted.tokens["gemini-4-hydrogen", "output"] == 800
-    assert shifted.tokens["gemini-4-argon", "output"] == 400
+    assert shifted.tokens["claude-opus-5-5", "output"] == 400
     assert shifted.tokens["gemini-4-hydrogen", "cache_write"] == 600
-    assert set(shifted.cost) == {"gemini-4-hydrogen", "gemini-4-argon"}
+    assert set(shifted.cost) == {"gemini-4-hydrogen", "claude-opus-5-5"}
     assert shifted.cost["gemini-4-hydrogen"] == pytest.approx(
         2 * (100 * 1.5 + 200 * 0.075 + 300 * 1.875 + 400 * 7.5) / 1e6)
     assert not shifted.unpriced

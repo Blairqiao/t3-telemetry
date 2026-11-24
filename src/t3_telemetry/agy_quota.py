@@ -153,7 +153,7 @@ def _is_gemini_models_group(group: dict) -> bool:
     name = _bucket_field(group, "name", "displayName")
     if isinstance(name, str) and name:
         clean = name.strip().lower()
-        if any(marker in clean for marker in ("claude", "gpt", "3p", "argon")):
+        if any(marker in clean for marker in ("claude", "gpt", "3p")):
             return False
         if clean in ("gemini models", "gemini") or clean.startswith("gemini models"):
             return True
@@ -163,7 +163,7 @@ def _is_gemini_models_group(group: dict) -> bool:
         for b in buckets:
             if isinstance(b, dict):
                 bid = (_bucket_field(b, "id", "bucketId") or "").lower()
-                if "argon" in bid or "3p" in bid:
+                if "3p" in bid:
                     return False
                 if bid in ("gemini-weekly", "gemini-5h") or bid.startswith("gemini-"):
                     return True
@@ -174,14 +174,14 @@ def _is_excluded_group(group: dict) -> bool:
     name = _bucket_field(group, "name", "displayName")
     if isinstance(name, str) and name:
         clean = name.strip().lower()
-        if any(marker in clean for marker in ("claude", "gpt", "3p", "argon")):
+        if any(marker in clean for marker in ("claude", "gpt", "3p")):
             return True
     buckets = group.get("buckets", [])
     if isinstance(buckets, list):
         for b in buckets:
             if isinstance(b, dict):
                 bid = (_bucket_field(b, "id", "bucketId") or "").lower()
-                if "argon" in bid or "3p" in bid:
+                if "3p" in bid:
                     return True
     return False
 
@@ -197,8 +197,6 @@ def agy_pool(group: dict) -> str:
                 bid = _bucket_field(bucket, "id", "bucketId")
                 if isinstance(bid, str):
                     ids.append(bid.lower())
-    if "argon" in name or any("argon" in bid for bid in ids):
-        return "argon"
     if any(marker in name for marker in ("claude", "gpt", "3p")) or any(bid.startswith("3p") for bid in ids):
         return "3p"
     if name == "gemini" or name.startswith("gemini models") or any(bid.startswith("gemini-") for bid in ids):
@@ -233,7 +231,7 @@ def parse_quota_buckets(data: dict, instance_id: str, now: datetime) -> list[Quo
 def parse_quota_summary(data: dict, now: datetime) -> Observation | None:
     """Most-used active bucket for each window in the Gemini models shared quota group.
 
-    Excludes 3rd-party models (Claude/GPT) and model-specific sub-limits (e.g. Argon).
+    Excludes 3rd-party models (Claude/GPT).
     A weekly cap still applies when its group's 5h window is disabled or absent.
     With only weekly data, the required 5h fields are an expired zero reading;
     the weekly utilization and reset remain available to consumers.

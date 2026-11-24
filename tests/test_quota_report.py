@@ -81,6 +81,21 @@ def test_configured_antigravity_without_readings_is_collecting(tmp_path):
     store.close()
     assert report.fits == report.headroom == []
     assert set(report.collecting) == {
-        ("agy", "gemini", "5h", 0), ("agy", "gemini", "weekly", 0), ("agy", "argon", "weekly", 0),
+        ("agy", "gemini", "5h", 0), ("agy", "gemini", "weekly", 0),
         ("agy", "3p", "5h", 0), ("agy", "3p", "weekly", 0),
     }
+
+
+def test_retired_argon_readings_leave_the_report(tmp_path):
+    (tmp_path / "settings.json").write_text(json.dumps({"providerInstances": {
+        "agy": {"driver": "antigravity"},
+    }}))
+    store = TelemetryStore(tmp_path / "store.db")
+    now = datetime.now(timezone.utc)
+    store.insert_quota_readings([QuotaReading(
+        "agy", "argon", "weekly", 0.3, now + timedelta(days=2), now - timedelta(hours=1), "agy_poll", "gemini-argon-wtu-weekly",
+    )])
+    report = build_quota_report(store, tmp_path, now)
+    store.close()
+    assert all(pool != "argon" for _, pool, _, _ in report.collecting)
+    assert all(row.pool != "argon" for row in report.headroom)

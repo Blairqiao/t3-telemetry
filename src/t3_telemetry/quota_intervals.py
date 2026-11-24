@@ -34,8 +34,7 @@ def pool_for(provider: str, model: str | None) -> str:
     if provider != "antigravity":
         return POOL_ALL
     name = base_model(model) or ""
-    if "argon" in name:
-        return "argon"
+    # Argon shares the Gemini models quota (its separate weekly cap was retired 2026-11-23).
     if name.startswith(("claude-", "gpt-")):
         return "3p"
     return "gemini"

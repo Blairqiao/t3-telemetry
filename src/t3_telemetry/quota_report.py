@@ -23,12 +23,14 @@ from t3_telemetry.limits import read_settings_instances
 from t3_telemetry.quota_fit import (
     Estimate, Headroom, ModelFit, PoolFit, cost_squared_error, fit_pool, headroom, rows_for_fit,
 )
-from t3_telemetry.quota_intervals import Interval, PoolKey, base_model, build_intervals, pool_for, session_accounts
+from t3_telemetry.quota_intervals import Interval, PoolKey, build_intervals, session_accounts
 from t3_telemetry.store import TelemetryStore, utc_iso
 from t3_telemetry.ui import format_tokens
 
 LAG_CANDIDATES = (0, 15, 30, 60, 120, 300)
-AGY_POOLS = (("gemini", "weekly"), ("gemini", "5h"), ("argon", "weekly"), ("3p", "weekly"), ("3p", "5h"))
+# Pools agy no longer reports; their stored readings stay in the store but leave the report.
+RETIRED_POOLS = frozenset({"argon"})
+AGY_POOLS = (("gemini", "weekly"), ("gemini", "5h"), ("3p", "weekly"), ("3p", "5h"))
 
 
 def _json_value(value):
@@ -70,16 +72,13 @@ def _group_intervals(intervals: list[Interval]) -> dict[PoolKey, list[Interval]]
 def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, days: int = 14) -> QuotaReport:
     since = utc_iso(now - timedelta(days=days))
     until = utc_iso(now)
-    readings = [row for row in store.quota_readings(since) if row["observed_at"] <= until]
+    readings = [row for row in store.quota_readings(since)
+                if row["observed_at"] <= until and row["pool"] not in RETIRED_POOLS]
     steps = store.steps_between(since, until)
     accounts = session_accounts(store, t3_dir, agy_homes=load_agy_config()[0],
                                 home=Path.home(), cli_dir=paths.antigravity_cli_dir())
-    argon_models = tuple(sorted({
-        base_model(step["model"]) for step in steps if pool_for(step["provider"], step["model"]) == "argon"
-    }))
-    extras = {"gemini": argon_models}
 
-    intervals = build_intervals(readings, steps, accounts, extra_pools=extras)
+    intervals = build_intervals(readings, steps, accounts)
     groups = _group_intervals(intervals)
     lag = 0
     precise_pools = {key for key, group in groups.items() if group[0].precise}
@@ -88,7 +87,7 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
         best_error = fsum(cost_squared_error(rows_for_fit(groups[key])) for key in sorted(precise_pools))
         for candidate in LAG_CANDIDATES[1:]:
             shifted = _group_intervals(build_intervals(
-                precise_readings, steps, accounts, lag=timedelta(seconds=candidate), extra_pools=extras,
+                precise_readings, steps, accounts, lag=timedelta(seconds=candidate),
             ))
             error = fsum(cost_squared_error(rows_for_fit(group)) for group in shifted.values())
             if error < best_error:
@@ -107,7 +106,7 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
     def pool_order(key: PoolKey) -> tuple[int, str, int, int, str]:
         instance, pool, win = key
         provider = 0 if instance in agy_ids else 1 if instance.startswith("claude") else 2
-        pool_rank = {"gemini": 0, "all": 0, "argon": 1, "3p": 2}.get(pool, 3)
+        pool_rank = {"gemini": 0, "all": 0, "3p": 1}.get(pool, 2)
         return provider, instance, pool_rank, 0 if win == "5h" else 1, pool
 
     fits = []
@@ -116,7 +115,7 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
         instance, pool, win = key
         group = groups.get(key, [])
         fit = fit_pool(group, instance_id=instance, pool=pool, win=win, lag_seconds=lag if key in precise_pools else 0,
-                       extra_models=extras.get(pool, ()), now=now)
+                       now=now)
         if fit is None:
             collecting.append((*key, len(rows_for_fit(group))))
         else:

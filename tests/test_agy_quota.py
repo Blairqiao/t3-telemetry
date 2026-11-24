@@ -50,11 +50,11 @@ def test_parse_agy_snake_case():
     assert obs.weekly_used == pytest.approx(.22) and obs.weekly_resets_at == RESET_DT
 
 
-def test_weekly_only_group_is_a_sub_limit():
+def test_argon_bucket_counts_toward_the_shared_gemini_quota():
     data = agy_usage(gemini=.6)["command"]["data"]
-    data["groups"].append({"name": "Gemini 4 Argon", "buckets": [
-        {"id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": 0, "reset_time": RESET}]})
-    assert parse_quota_summary(data, NOW).weekly_used == pytest.approx(.22)
+    data["groups"][0]["buckets"].append(
+        {"id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": .1, "reset_time": RESET})
+    assert parse_quota_summary(data, NOW).weekly_used == pytest.approx(.9)
 
 
 def test_third_party_group_is_excluded():
@@ -225,8 +225,7 @@ def test_exhausted_weekly_with_disabled_five_hour(tmp_path, camel_case, third_pa
 
 
 @pytest.mark.parametrize("group,expected", [
-    ({"name": "Gemini Models", "buckets": [{"id": "gemini-argon-wtu-weekly"}]}, "argon"),
-    ({"name": "Gemini 4 Argon"}, "argon"),
+    ({"name": "Gemini Models", "buckets": [{"id": "gemini-argon-wtu-weekly"}]}, "gemini"),
     ({"displayName": "CLAUDE and GPT models"}, "3p"),
     ({"name": "Gemini", "buckets": [{"bucketId": "3p-5h"}]}, "3p"),
     ({"name": "Gemini Models (preview)"}, "gemini"),
@@ -265,7 +264,7 @@ def test_parse_all_agy_buckets_and_fetch(tmp_path):
         ("gemini", "5h", "gemini-5h"),
         ("3p", "5h", "3p-5h"),
         ("3p", "weekly", "3p-weekly"),
-        ("argon", "weekly", "gemini-argon-wtu-weekly"),
+        ("gemini", "weekly", "gemini-argon-wtu-weekly"),
     ]
     assert readings[0].used == pytest.approx(1 - 0.840200662612915, abs=1e-12)
     assert all(r.source == "agy_poll" and r.instance_id == "agy-main"
