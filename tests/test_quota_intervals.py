@@ -160,3 +160,14 @@ def test_transient_upward_spikes_do_not_latch_burn():
     intervals = build_intervals(readings, [], {})
     assert sum(i.delta for i in intervals) == pytest.approx(0.222892 - 0.222661)
 
+
+
+def test_argon_steps_join_the_gemini_pool_only_after_the_split_ends():
+    readings = [quota_row(0, 0.04), quota_row(1, 0.05)]
+    steps = [step_row(15, model="gemini-4-argon-high"), step_row(45, model="gemini-4-argon-high")]
+    accounts = {"ours": "agy"}
+    merged, = build_intervals(readings, steps, accounts)
+    assert merged.tokens["gemini-4-argon", "output"] == 800
+    split, = build_intervals(readings, steps, accounts,
+                             argon_split_until={"agy": START + timedelta(seconds=30)})
+    assert split.tokens["gemini-4-argon", "output"] == 400
