@@ -334,3 +334,106 @@ def test_session_frame_cache_geometry_invariants():
             Console(file=buf, width=width, height=height, color_system=None).print(panel)
             rendered = buf.getvalue()
             assert "Cache" in rendered
+
+
+def _priced_agent(title, tokens, status="completed", subagents=()):
+    from t3_telemetry.models import TokenMetricsSummary
+    from t3_telemetry.thread_view import _finalize_rollup
+
+    agent = ThreadTelemetryNode(
+        thread_id=title, title=title, driver="claude", provider_instance_id=None,
+        provider="claude", model="claude-opus-5-5", status=status, subagents=list(subagents),
+    )
+    agent.steps = [ModelStep(step_index=1, input_tokens=tokens, model="claude-opus-5-5", turn_key=f"{title}:1",
+                             started_at="2026-11-15T10:00:00Z")]
+    agent.self_metrics = TokenMetricsSummary(input_tokens=tokens, step_count=1)
+    _finalize_rollup(agent)
+    return agent
+
+
+def _agent_tree():
+    grandchild = _priced_agent("Grandchild", 1_500, status="running")
+    child_a = _priced_agent("Child A", 500, status="running", subagents=[grandchild])
+    child_b = _priced_agent("Child B", 3_000)
+    parent = _priced_agent("Parent", 1_000, status="running", subagents=[child_a, child_b])
+    return parent, child_a
+
+
+def _open(agent, focus="subagents"):
+    screen = ScreenState(agent.thread_id, title=agent.title, focus=focus,
+                         child_ids=[c.thread_id for c in agent.subagents])
+    screen.selected_child_id = agent.subagents[0].thread_id if agent.subagents else None
+    nav = NavigationState(stack=[screen], inspector=False)
+    return nav
+
+
+def _frame_lines(agent, nav, height=61, width=110):
+    import io
+    from rich.console import Console
+
+    header, panel = session_frame(agent, nav, height, width, now=datetime(2026, 11, 15, 12, tzinfo=timezone.utc))
+    buf = io.StringIO()
+    Console(file=buf, width=width, color_system=None).print(panel)
+    return header, panel, buf.getvalue().splitlines()
+
+
+def test_subagents_tab_pins_own_usage_that_reconciles_with_rollup_header():
+    from t3_telemetry.usage import node_cost, stats_for_node
+
+    parent, _ = _agent_tree()
+    for measure in ("tokens", "usd"):
+        nav = _open(parent)
+        nav.measure = measure
+        header, panel, lines = _frame_lines(parent, nav)
+        self_row = next(line for line in lines if "This agent" in line)
+        rows = [line for line in lines if "Child A" in line or "Child B" in line]
+        assert len(rows) == 2 and "Grandchild" not in "\n".join(lines)
+        if measure == "tokens":
+            assert "1.0k" in self_row and "2.0k" in rows[0] and "3.0k" in rows[1]
+            assert "6.0k" in header.plain and "(rollup)" in header.plain
+        else:
+            own = node_cost(parent, rollup=False).total
+            parts = own + sum(stats_for_node(child).cost.total for child in parent.subagents)
+            assert abs(parts - stats_for_node(parent).cost.total) < 1e-12
+            assert "(rollup)" in header.plain and "$" in self_row
+        # Header labels: Mix leads the selected-unit breakdown.
+        head = next(line for line in lines if "Steps" in line)
+        assert head.index("Mix") < head.index("Cost" if measure == "usd" else "Tokens") < head.index("Hit %")
+        # Running is a distinct count; direct vs recursive counts are labeled.
+        assert "Subagents 2 direct/3 total · 2 running" in panel.title.plain
+        assert "● 1 running" in rows[0] and "(+1 sub)" in rows[0]
+
+
+def test_subagents_selection_skips_pinned_row_and_opening_child_shows_its_own_share():
+    parent, child_a = _agent_tree()
+    nav = _open(parent)
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
+    _frame_lines(parent, nav)
+    assert nav.current_screen.selected_child_id == "Child A"
+    browser.handle_key("UP")
+    assert nav.current_screen.selected_child_id == "Child A"
+    browser.handle_key("DOWN")
+    browser.handle_key("UP")
+    browser.handle_key("ENTER")
+    assert nav.current_screen.node_id == "Child A"
+
+    nav.current_screen.focus = "subagents"
+    nav.current_screen.child_ids = ["Grandchild"]
+    header, panel, lines = _frame_lines(child_a, nav)
+    assert "2.0k" in header.plain and "6.0k" not in header.plain
+    self_row = next(line for line in lines if "This agent" in line)
+    assert "500" in self_row
+    assert any("Grandchild" in line and "1.5k" in line for line in lines)
+    assert "Subagents 1 · 1 running" in panel.title.plain
+
+
+def test_subagents_table_narrow_keeps_total_and_drops_detail_as_a_group():
+    parent, _ = _agent_tree()
+    for width, expect_mix, expect_detail in ((110, True, True), (80, True, False), (50, False, False)):
+        nav = _open(parent)
+        _, _, lines = _frame_lines(parent, nav, height=40, width=width)
+        head = next(line for line in lines if "Steps" in line)
+        assert ("Mix" in head) == expect_mix
+        assert ("Uncached" in head) == expect_detail and ("Hit %" in head) == expect_detail
+        assert "Tokens" in head
+        assert all(len(line) <= width for line in lines)

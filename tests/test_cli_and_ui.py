@@ -711,9 +711,9 @@ def test_event_loop_same_root_build_reuse(
     build_counts = {}
     orig_build = cli_mod.build_thread_node
 
-    def counted_build(tid, snapshot, store):
+    def counted_build(tid, snapshot, store, **kwargs):
         build_counts[tid] = build_counts.get(tid, 0) + 1
-        return orig_build(tid, snapshot, store)
+        return orig_build(tid, snapshot, store, **kwargs)
 
     monkeypatch.setattr(cli_mod, "build_thread_node", counted_build)
 
@@ -3545,3 +3545,274 @@ def test_home_rolling_cards_and_drilldown_preserves_window():
     nav.current_period_window = p_hist.window
     nav.stack = [ScreenState(node_id="t1", title="Rolling Chat")]
     assert p_hist.window.label in _breadcrumb(nav, 80)
+
+
+# --- Live work on Overview ----------------------------------------------------
+
+def _live_home_fixture():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.usage import TokenBreakdown, ThreadUsage
+
+    now = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+
+    def chat(tid, title, provider, model, origin="T3"):
+        return SimpleNamespace(thread_id=tid, title=title, default_provider=provider, provider=provider,
+                               model=model, origin=origin, history=None)
+
+    roots = [
+        chat("t-busy", "Busy [bold]chat[/] 漢字", "claudeAgent", "claude-opus-5-5"),
+        chat("t-done", "Done chat", "codex", "gpt-5-codex"),
+        chat("session:codex:ext", "External run", "codex", "gpt-5-codex", origin="CLI"),
+    ]
+    usage = SimpleNamespace(
+        external=[], chat_history=None,
+        all_time={r.thread_id: ThreadUsage(r.thread_id, r.title, "idle", [], TokenBreakdown(input_tokens=10000))
+                  for r in roots},
+        cache_snapshots={"t-busy": ChatCacheSnapshot(
+            family="Claude", model="claude-opus-5-5", context_tokens=200_000,
+            last_step_ts=now - timedelta(hours=2),
+        )},
+    )
+    return now, roots, usage
+
+
+def _span_styles_at(text, index):
+    return {str(span.style) for span in text.spans if span.start <= index < span.end}
+
+
+def test_running_row_shows_cold_title_tool_rate_and_running_count_together():
+    from datetime import timedelta
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.tui import NavigationState
+
+    now, roots, usage = _live_home_fixture()
+    live = {"t-busy": LiveActivity("running", "Bash", now - timedelta(seconds=42), 38.2, "interval", 2, 3)}
+    for measure in ("tokens", "usd"):
+        nav = NavigationState(measure=measure)
+        nav.selected_id = "t-busy"
+        for focused in (False, True):
+            row = _root_list_rows(roots, nav, 5, 110, None, focused, usage=usage, now=now, live_index=live)[0]
+            plain = row.plain
+            # The waiting agent's own cache has gone cold while it runs a tool.
+            assert "COLD $" in plain
+            assert "Bash" in plain and "2 running" in plain and "42s" in plain
+            # Interval estimates carry ≈ and the rate stays in tokens in cost mode.
+            assert "≈38 out tok/s" in plain
+            title_at = plain.index("Busy [bold]chat[/]")
+            assert "bold bright_red" in _span_styles_at(row, title_at)
+            marker_at = plain.index("●")
+            assert "bold bright_green" in _span_styles_at(row, marker_at)
+            badge_at = plain.index("COLD $")
+            assert "bold bright_red" in _span_styles_at(row, badge_at)
+            # Selection sits underneath the cues rather than erasing them.
+            assert focused == (str(row.spans[0].style) == "bold cyan" and row.spans[0].start == 0
+                               and row.spans[0].end == len(plain))
+
+
+def test_narrow_row_keeps_marker_count_and_total_and_inspector_holds_detail():
+    from datetime import timedelta
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.ui import inspector_lines
+
+    now, roots, usage = _live_home_fixture()
+    act = LiveActivity("running", "Bash", now - timedelta(seconds=42), 38.2, "interval", 2, 3)
+    nav = NavigationState()
+    nav.selected_id = "t-busy"
+    for width in (70, 45):
+        row = _root_list_rows(roots, nav, 5, width, None, True, usage=usage, now=now, live_index={"t-busy": act})[0]
+        assert row.cell_len <= width
+        assert "●" in row.plain and row.plain.rstrip().endswith("10.0k")
+        assert "Bash" not in row.plain and "tok/s" not in row.plain
+    wide_enough = _root_list_rows(roots, nav, 5, 70, None, True, usage=usage, now=now, live_index={"t-busy": act})[0]
+    assert "2 running" in wide_enough.plain
+
+    lines = inspector_lines(
+        title="Busy", status="running", model="claude-opus-5-5", family="Claude", reasoning=None,
+        created_at=None, usage=None, measure="usd", width=100, height=20, now=now, live_activity=act,
+    )
+    text = "\n".join(line.plain for line in lines)
+    assert "Bash" in text and "≈38 output tok/s" in text and "last step 42s ago" in text
+    assert "2 running of 3 subagents" in text
+
+
+def test_stopped_and_untimed_rows_show_no_tool_rate_or_age():
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.tui import NavigationState
+
+    now, roots, usage = _live_home_fixture()
+    live = {
+        # A stale tool name on a stopped row must not render.
+        "t-busy": LiveActivity("completed", "Bash", None, 50.0, "step"),
+        "t-done": LiveActivity("running", None, None, None, None),
+    }
+    rows = _root_list_rows(roots, NavigationState(), 5, 110, None, False, usage=usage, now=now, live_index=live)
+    assert "Bash" not in rows[0].plain and "tok/s" not in rows[0].plain
+    assert "✓" in rows[0].plain
+    assert "●" in rows[1].plain and "tok/s" not in rows[1].plain
+
+
+def test_recent_external_session_reads_as_recent_not_running():
+    from datetime import timedelta
+    from t3_telemetry.cli import _chat_status, _home_header, _root_list_rows
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.tui import NavigationState
+
+    now, roots, usage = _live_home_fixture()
+    live = {
+        "session:codex:ext": LiveActivity("recent", None, now - timedelta(seconds=20)),
+        "t-done": LiveActivity("unknown"),
+    }
+    assert _chat_status(None, roots[2], live_index=live) == "recent"
+    assert _chat_status(None, roots[1], live_index=live) == "idle"
+    row = _root_list_rows(roots, NavigationState(), 5, 110, None, False, usage=usage, now=now, live_index=live)[2]
+    assert "◌" in row.plain and "●" not in row.plain.replace("● codex", "")
+    header = _home_header(roots[:2], usage, NavigationState(), None, now, 110, live_index=live)
+    assert "running" not in header.plain
+
+
+def test_home_header_gives_running_count_priority_at_narrow_widths():
+    from datetime import timedelta
+    from t3_telemetry.cli import _home_header
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.tui import NavigationState
+
+    now, roots, usage = _live_home_fixture()
+    live = {"t-busy": LiveActivity("running", "Bash", now - timedelta(seconds=5))}
+    for width in (110, 40, 26):
+        header = _home_header(roots[:2], usage, NavigationState(), None, now, width, live_index=live)
+        assert header.cell_len <= width
+        assert "● 1 running" in header.plain, width
+        at = header.plain.index("● 1 running")
+        assert "bold bright_green" in _span_styles_at(header, at)
+
+
+def _live_loop_args(synthetic_t3_dir, interval="1.0"):
+    return build_parser().parse_args([
+        "--no-store", "--store", str(synthetic_t3_dir / "telemetry.sqlite"),
+        "--t3-dir", str(synthetic_t3_dir), "--interval", interval,
+    ])
+
+
+def _frame_text(frame, width=110, height=61):
+    buf = io.StringIO()
+    Console(file=buf, width=width, height=height, color_system=None).print(frame)
+    return buf.getvalue()
+
+
+def test_live_loop_builds_live_index_once_per_poll_and_reuses_it_on_key_and_resize(
+    synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from datetime import datetime, timezone
+    import t3_telemetry.cli as cli_mod
+    from t3_telemetry.live_activity import LiveActivity
+
+    calls = []
+
+    def fake_index(store, snapshot, now=None):
+        calls.append(now)
+        return {
+            "th-root-alpha": LiveActivity("running", "Bash", datetime.now(timezone.utc), 22.0, "step", 1, 2),
+            "th-root-beta": LiveActivity("idle"),
+        }
+
+    monkeypatch.setattr(cli_mod, "build_live_index", fake_index)
+    adapter = ScriptedAdapter(["DOWN", ((50, 100), None), "UP", "q"], initial_size=(61, 110))
+    capture = CaptureLive()
+    t = 0.0
+
+    def clock():
+        nonlocal t
+        t += 0.01
+        return t
+
+    code = run_live_loop(_live_loop_args(synthetic_t3_dir, "10.0"), _adapter=adapter, _clock=clock,
+                         _live_cls=lambda **kw: capture)
+    assert code == 0
+    # Poll, key, resize and key frames all reuse the one published index.
+    assert len(calls) == 1 and calls[0] is not None and calls[0].tzinfo is not None
+    assert len(capture.updates) >= 4
+    for frame in capture.updates:
+        text = _frame_text(frame)
+        assert "Bash" in text and "1 running" in text
+
+
+def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
+    synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from datetime import datetime, timezone
+    import t3_telemetry.cli as cli_mod
+    from t3_telemetry.live_activity import LiveActivity
+
+    stamp = datetime.now(timezone.utc)
+    running = {"th-root-alpha": LiveActivity("running", "Bash", stamp, 22.0, "step")}
+    stopped = {"th-root-alpha": LiveActivity("completed", None, stamp)}
+    script = [running, RuntimeError("store busy"), stopped]
+
+    def fake_index(store, snapshot, now=None):
+        result = script.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    monkeypatch.setattr(cli_mod, "build_live_index", fake_index)
+    capture = CaptureLive()
+    t = 0.0
+    texts = []
+
+    class Watch(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal t
+            t += 2.0
+            if capture.updates:
+                texts.append(_frame_text(capture.updates[-1]))
+            return None
+
+    run_live_loop(_live_loop_args(synthetic_t3_dir), _adapter=Watch([], initial_size=(61, 110)),
+                  _clock=lambda: t, _max_iterations=3, _live_cls=lambda **kw: capture)
+    final = _frame_text(capture.updates[-1])
+    assert "Bash" in texts[0] and "22 out tok/s" in texts[0]
+    # The failed second build leaves the first index on screen.
+    assert "Bash" in texts[1]
+    assert "Bash" not in final and "tok/s" not in final
+
+
+def test_live_loop_redraws_when_visible_age_ticks(synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch):
+    from datetime import datetime, timedelta, timezone
+    import t3_telemetry.cli as cli_mod
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.quota_report import QuotaCache
+    from t3_telemetry.usage import UsageCache
+
+    base = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+    t = 0.0
+
+    class FrameClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = base + timedelta(seconds=t)
+            return value.astimezone(tz) if tz is not None else value
+
+    live = {"th-root-alpha": LiveActivity("running", None, base, None, None)}
+    monkeypatch.setattr(cli_mod, "datetime", FrameClock)
+    monkeypatch.setattr(cli_mod, "build_live_index", lambda store, snapshot, now=None: dict(live))
+
+    def clock():
+        nonlocal t
+        t += 1.5
+        return t
+
+    capture = CaptureLive()
+    run_live_loop(_live_loop_args(synthetic_t3_dir), _adapter=ScriptedAdapter([None, None], initial_size=(61, 110)),
+                  _clock=clock, _max_iterations=2, _live_cls=lambda **kw: capture,
+                  _quota_cache=QuotaCache(), _usage_cache=UsageCache(reader=lambda *_: None))
+    # Same index both polls; only the frame clock moved, so the age label changed and redrew.
+    assert len(capture.updates) == 2
+    ages = [line for line in _frame_text(capture.updates[0]).splitlines() if "Alpha" in line]
+    later = [line for line in _frame_text(capture.updates[1]).splitlines() if "Alpha" in line]
+    assert ages != later

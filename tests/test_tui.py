@@ -3400,3 +3400,43 @@ def test_rolling_calendar_window_mode_and_period_focus_flow():
         assert nav2.selected_period == "7d"
     finally:
         tui_mod.period_keys = orig
+
+
+def test_browser_frame_threads_live_index_through_every_screen_and_alias():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _home_header
+    from t3_telemetry.live_activity import LiveActivity
+
+    now = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+    node = _activity_node(n_children=2)
+    live = {"th": LiveActivity("running", "Bash", now - timedelta(seconds=7), 40.0, "step", 2, 2)}
+
+    def frame_text(nav, **kwargs):
+        buf = io.StringIO()
+        layout = _browser_frame([node], node=node, nav=nav, height=61, width=110, max_steps=50,
+                                now=now, live_index=live, **kwargs)
+        Console(file=buf, width=110, height=61, color_system=None).print(layout)
+        return buf.getvalue()
+
+    home = NavigationState()
+    home.reconcile([node.thread_id])
+    for kwargs in ({}, {"quota_effort": None}, {"period_effort": None}, {"effort": None}, {"unknown_metric": 1}):
+        text = frame_text(home, **kwargs)
+        assert "Bash" in text and "40 out tok/s" in text and "2 running" in text and "7s" in text
+    # Session precedence: the detail view renders its own screen; Overview live detail stays off it.
+    detail = _open_overview(node)
+    assert "out tok/s" not in frame_text(detail)
+
+    # Multiple providers: the running count follows the provider tab, external sessions included.
+    external = SimpleNamespace(thread_id="session:codex:ext", title="Ext", model="gpt-5-codex", provider="codex",
+                               origin="CLI", last_active="2026-11-20T13:59:00Z")
+    usage = SimpleNamespace(external=[external], chat_history=None, all_time={})
+    both = {**live, "session:codex:ext": LiveActivity("running", "exec_command", now)}
+    counts = {}
+    for provider in ("all", "claude", "codex", "antigravity"):
+        nav = NavigationState(home_provider=provider)
+        counts[provider] = _home_header([node], usage, nav, None, now, 110, live_index=both).plain
+    assert "● 2 running" in counts["all"]
+    assert "● 1 running" in counts["claude"] and "● 1 running" in counts["codex"]
+    assert "running" not in counts["antigravity"]
