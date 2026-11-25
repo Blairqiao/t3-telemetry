@@ -51,6 +51,16 @@ def antigravity_cli_dir() -> Path:
     return _env_path("ANTIGRAVITY_CLI_DIR") or Path.home() / ".gemini" / "antigravity-cli"
 
 
+def antigravity_app_dirs() -> list[Path]:
+    """Antigravity app data folders: ``ANTIGRAVITY_APP_DIRS`` (``os.pathsep``-separated) or
+    ``~/.gemini/antigravity`` and ``~/.gemini/antigravity-ide``."""
+    value = os.environ.get("ANTIGRAVITY_APP_DIRS")
+    if value:
+        return [Path(part).expanduser() for part in value.split(os.pathsep) if part]
+    gemini = Path.home() / ".gemini"
+    return [gemini / "antigravity", gemini / "antigravity-ide"]
+
+
 def t3_state_db(t3_userdata: Path) -> Path:
     """The ``statev2.sqlite`` file inside T3 userdata (or the path itself if it names a file)."""
     path = Path(t3_userdata)

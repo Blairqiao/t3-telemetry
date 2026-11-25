@@ -1,7 +1,7 @@
 import pytest
 
 _PATH_VARS = ("T3_TELEMETRY_STORE", "T3_TELEMETRY_T3_DIR", "T3CODE_HOME",
-              "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_CLI_DIR")
+              "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_CLI_DIR", "ANTIGRAVITY_APP_DIRS")
 
 
 @pytest.fixture(autouse=True)
