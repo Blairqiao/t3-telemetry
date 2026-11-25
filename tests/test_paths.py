@@ -57,3 +57,18 @@ def test_sync_without_t3_still_reads_native_sessions(tmp_path: Path, monkeypatch
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     assert main(["--sync", "--t3-dir", str(tmp_path / "nope")]) == 0
     assert "steps_written=1" in capsys.readouterr().out
+
+
+def test_antigravity_app_dirs_default_and_env(isolated_home: Path, tmp_path: Path, monkeypatch):
+    assert paths.antigravity_app_dirs() == [isolated_home / ".gemini/antigravity", isolated_home / ".gemini/antigravity-ide"]
+    assert isolated_home / ".gemini/antigravity/conversations" in default_roots(tmp_path / "t3").antigravity_dirs
+    monkeypatch.setenv("ANTIGRAVITY_APP_DIRS", f"{tmp_path / 'a'}:{tmp_path / 'b'}")
+    assert paths.antigravity_app_dirs() == [tmp_path / "a", tmp_path / "b"]
+
+
+def test_antigravity_app_dir_used_for_lookup(tmp_path: Path, monkeypatch):
+    app = tmp_path / "app"
+    (app / "conversations").mkdir(parents=True)
+    (app / "conversations/xyz.db").touch()
+    monkeypatch.setenv("ANTIGRAVITY_APP_DIRS", str(app))
+    assert find_agy_db_path("xyz", tmp_path / "no-t3") == app / "conversations/xyz.db"

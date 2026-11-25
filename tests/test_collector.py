@@ -178,6 +178,37 @@ def test_antigravity_origin_and_cli_names(tmp_path):
     store.close()
 
 
+
+def test_antigravity_app_folder_is_read_with_titles(tmp_path, monkeypatch):
+    import sqlite3
+
+    cli_dir, app_dir = tmp_path / "agy-cli", tmp_path / "agy-app"
+    monkeypatch.setenv("ANTIGRAVITY_CLI_DIR", str(cli_dir))
+    monkeypatch.setenv("ANTIGRAVITY_APP_DIRS", str(app_dir))
+    for folder, name in ((cli_dir, "cli-chat"), (app_dir, "app-chat")):
+        (folder / "conversations").mkdir(parents=True)
+        (folder / "conversations" / f"{name}.db").write_bytes(b"db")
+        index = sqlite3.connect(folder / "conversation_summaries.db")
+        index.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT)")
+        index.execute("INSERT INTO conversation_summaries VALUES (?, ?, '[]')", (name, f"{name} title"))
+        index.commit()
+        index.close()
+
+    def reader(native_id, t3_dir):
+        return ConversationTelemetry(native_id=native_id, steps=[ModelStep(step_index=1, started_at="2026-11-03T00:00:00Z")])
+
+    store = TelemetryStore(tmp_path / "store.db")
+    collector = Collector(store, default_roots(tmp_path / "t3"), reader=reader)
+    assert collector.agy_cli_dir == cli_dir
+    collector.sync()
+    sessions = store.sessions_by_key()
+    assert sessions["antigravity:app-chat"].title == "app-chat title"
+    assert sessions["antigravity:cli-chat"].title == "cli-chat title"
+    assert sessions["antigravity:cli-chat"].origin_hint == "cli"
+    assert sessions["antigravity:app-chat"].origin_hint == "unknown"
+    store.close()
+
+
 def test_untitled_sessions_are_named_by_first_prompt(tmp_path):
     from datetime import datetime, timezone
     from t3_telemetry.store import SessionRecord, StepRecord, TurnRecord

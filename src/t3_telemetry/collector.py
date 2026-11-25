@@ -31,6 +31,7 @@ def default_roots(t3_dir: Path) -> SourceRoots:
     codex = paths.codex_home()
     t3_dir = Path(t3_dir)
     agy = list((t3_dir / "providers" / "antigravity").glob("*/antigravity-acp/conversations"))
+    agy.extend(app / "conversations" for app in paths.antigravity_app_dirs())
     agy.append(paths.antigravity_cli_dir() / "conversations")
     return SourceRoots(claude / "projects", [codex / "sessions", codex / "archived_sessions"], agy, t3_dir)
 
@@ -49,14 +50,19 @@ class Collector:
         self.store = store
         self.roots = roots
         self.reader = reader
+        # Folders outside T3 that keep their own conversation_summaries.db index of titles.
+        native = [root.parent for root in roots.antigravity_dirs
+                  if root.name == "conversations" and root.parent.name != "antigravity-acp"]
         # Defaults to the CLI folder named among the roots, so a test's roots never read the real one.
-        self.agy_cli_dir = agy_cli_dir or next(
-            (root.parent for root in roots.antigravity_dirs if root.name == "conversations"
-             and root.parent.name != "antigravity-acp"), None)
+        cli = paths.antigravity_cli_dir()
+        self.agy_cli_dir = agy_cli_dir or (cli if cli in native else next(iter(native), None))
+        self.agy_name_dirs = list(dict.fromkeys(([self.agy_cli_dir] if self.agy_cli_dir else []) + native))
 
     def _name_agy_cli_sessions(self) -> None:
-        """Copy agy CLI titles and workspaces onto stored sessions that have neither."""
-        names = read_agy_cli_names(self.agy_cli_dir) if self.agy_cli_dir is not None else {}
+        """Copy agy CLI and Antigravity app titles and workspaces onto stored sessions that have neither."""
+        names: dict[str, tuple[str | None, str | None]] = {}
+        for folder in reversed(self.agy_name_dirs):  # the CLI index wins on a shared ID
+            names.update(read_agy_cli_names(folder))
         if not names:
             return
         updates = [
@@ -132,10 +138,14 @@ class Collector:
             except (OSError, sqlite3.Error, ValueError, json.JSONDecodeError):
                 stats.errors += 1
         # Antigravity files carry no origin; their folder says whether T3 or the agy CLI wrote them.
+        # The Antigravity app's own folders stay unknown.
         t3_providers = (self.roots.t3_dir / "providers").resolve()
         for root in self.roots.antigravity_dirs:
             resolved = root.resolve()
-            self.store.mark_origin_under(root, "t3" if resolved.is_relative_to(t3_providers) else "cli")
+            if resolved.is_relative_to(t3_providers):
+                self.store.mark_origin_under(root, "t3")
+            elif self.agy_cli_dir is None or root.parent == self.agy_cli_dir:
+                self.store.mark_origin_under(root, "cli")
         self._name_agy_cli_sessions()
         if snapshot is not None:
             mirror_t3_graph(self.store, snapshot)

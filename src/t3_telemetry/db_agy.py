@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from t3_telemetry.models import ConversationTelemetry, ModelStep, NativeLaunchRecord, ToolCallDetail
-from t3_telemetry.paths import antigravity_cli_dir
+from t3_telemetry.paths import antigravity_app_dirs, antigravity_cli_dir
 from t3_telemetry.protobuf import decode_gen_metadata_model, decode_step_metadata
 
 UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -94,6 +94,7 @@ def find_agy_db_path(native_id: str, t3_dir: Path | str) -> Path | None:
     1. <t3_dir>/providers/antigravity/*/antigravity-acp/conversations/<native_id>.db
     2. <t3_dir>/conversations/<native_id>.db
     3. <antigravity CLI dir>/conversations/<native_id>.db (see paths.antigravity_cli_dir)
+    4. <antigravity app dir>/conversations/<native_id>.db (see paths.antigravity_app_dirs)
     """
     base = Path(t3_dir).expanduser()
     db_filename = f"{native_id}.db"
@@ -113,6 +114,12 @@ def find_agy_db_path(native_id: str, t3_dir: Path | str) -> Path | None:
     if gemini_db.exists():
         return gemini_db
 
+    # 4. Antigravity app folders
+    for app_dir in antigravity_app_dirs():
+        app_db = app_dir / "conversations" / db_filename
+        if app_db.exists():
+            return app_db
+
     return None
 
 
@@ -124,6 +131,7 @@ def find_agy_transcript_path(native_id: str, t3_dir: Path | str) -> Path | None:
     2. <t3_dir>/brain/<native_id>/.system_generated/logs/transcript.jsonl
     3. <t3_dir>/transcripts/<native_id>.jsonl
     4. <antigravity CLI dir>/brain/<native_id>/.system_generated/logs/transcript.jsonl
+    5. <antigravity app dir>/brain/<native_id>/.system_generated/logs/transcript.jsonl
     """
     base = Path(t3_dir).expanduser()
 
@@ -152,6 +160,12 @@ def find_agy_transcript_path(native_id: str, t3_dir: Path | str) -> Path | None:
     )
     if gemini_transcript.exists():
         return gemini_transcript
+
+    # 5. Antigravity app folders
+    for app_dir in antigravity_app_dirs():
+        app_transcript = app_dir / "brain" / native_id / ".system_generated" / "logs" / "transcript.jsonl"
+        if app_transcript.exists():
+            return app_transcript
 
     return None
 
