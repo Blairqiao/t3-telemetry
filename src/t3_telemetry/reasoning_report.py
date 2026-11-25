@@ -61,6 +61,10 @@ class LevelStats:
     mean_output_cost: float = 0.0
     sum_thinking_cost: float = 0.0
     sum_output_cost: float = 0.0
+    median_output_cost: float = 0.0
+    priced_samples: int = 0
+    unpriced_samples: int = 0
+    unpriced_tokens: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +122,7 @@ class _Sample:
     steps: int = 0
     thinking_cost: float = 0.0
     output_cost: float = 0.0
+    unpriced_tokens: int = 0
 
     def add(self, step: _Sample) -> None:
         self.thinking += step.thinking
@@ -127,6 +132,7 @@ class _Sample:
         self.steps += step.steps
         self.thinking_cost += step.thinking_cost
         self.output_cost += step.output_cost
+        self.unpriced_tokens += step.unpriced_tokens
 
 
 type _ModelKey = tuple[str, str]
@@ -137,9 +143,12 @@ def _summarize(level: str, samples: list[_Sample]) -> LevelStats:
     thinking = [sample.thinking for sample in samples]
     output = [sample.output for sample in samples]
     total = [sample.total for sample in samples]
-    cost = [sample.cost for sample in samples]
-    th_cost = [sample.thinking_cost for sample in samples]
-    out_cost = [sample.output_cost for sample in samples]
+    priced = [sample for sample in samples if sample.unpriced_tokens == 0]
+    unpriced_samples = len(samples) - len(priced)
+    unpriced_tokens = sum(sample.unpriced_tokens for sample in samples)
+    cost = [sample.cost for sample in priced]
+    th_cost = [sample.thinking_cost for sample in priced]
+    out_cost = [sample.output_cost for sample in priced]
     steps = sum(sample.steps for sample in samples)
 
     return LevelStats(
@@ -153,16 +162,20 @@ def _summarize(level: str, samples: list[_Sample]) -> LevelStats:
         median_output=float(median(output)),
         mean_total=fmean(total),
         median_total=float(median(total)),
-        mean_cost=fmean(cost),
-        median_cost=median(cost),
+        mean_cost=fmean(cost) if priced else 0.0,
+        median_cost=float(median(cost)) if priced else 0.0,
         sum_thinking=sum(thinking),
         sum_output=sum(output),
         sum_total=sum(total),
-        sum_cost=fsum(cost),
-        mean_thinking_cost=fmean(th_cost),
-        mean_output_cost=fmean(out_cost),
-        sum_thinking_cost=fsum(th_cost),
-        sum_output_cost=fsum(out_cost),
+        sum_cost=fsum(sample.cost for sample in samples),
+        mean_thinking_cost=fmean(th_cost) if priced else 0.0,
+        mean_output_cost=fmean(out_cost) if priced else 0.0,
+        sum_thinking_cost=fsum(sample.thinking_cost for sample in samples),
+        sum_output_cost=fsum(sample.output_cost for sample in samples),
+        median_output_cost=float(median(out_cost)) if priced else 0.0,
+        priced_samples=len(priced),
+        unpriced_samples=unpriced_samples,
+        unpriced_tokens=unpriced_tokens,
     )
 
 
@@ -182,7 +195,11 @@ def _compare_models(buckets: _Buckets, baseline: str) -> tuple[ModelReasoningCom
                     thinking_ratio=_ratio(level.mean_thinking, base.mean_thinking),
                     output_ratio=_ratio(level.mean_output, base.mean_output),
                     total_ratio=_ratio(level.mean_total, base.mean_total),
-                    cost_ratio=_ratio(level.mean_cost, base.mean_cost),
+                    cost_ratio=(
+                        _ratio(level.mean_cost, base.mean_cost)
+                        if level.unpriced_samples == 0 and base.unpriced_samples == 0
+                        else None
+                    ),
                     median_output_ratio=_ratio(level.median_output, base.median_output),
                     median_total_ratio=_ratio(level.median_total, base.median_total),
                 )
@@ -260,12 +277,18 @@ def _build_reasoning_report(
         cache_read = row["cache_read_tokens"]
         cache_creation = row["cache_creation_tokens"]
         output = row["output_tokens"]
-        cb = step_cost(model, stamp, input_tokens, cache_read, cache_creation, output)
+        keys = row.keys()
+        speed = (row["speed"] if "speed" in keys else None) or "standard"
+        cache_write_1h = (row["cache_write_1h"] if "cache_write_1h" in keys else 0) or 0
+        cb = step_cost(
+            model, stamp, input_tokens, cache_read, cache_creation, output,
+            speed=speed, cache_write_1h=cache_write_1h,
+        )
         cost = cb.total
         th_cost = (row["thinking_tokens"] / output * cb.output) if output > 0 else 0.0
         sample = _Sample(
             row["thinking_tokens"], output, input_tokens + cache_read + cache_creation + output, cost, 1,
-            th_cost, cb.output,
+            th_cost, cb.output, cb.unpriced_tokens,
         )
         step_buckets[key][level].append(sample)
 
@@ -312,9 +335,18 @@ def _metric(value: str, ratio: float | None, *, baseline: bool, compact: bool) -
     return cell
 
 
+def _format_level_cost(cost: float, stats: LevelStats) -> str:
+    if stats.unpriced_samples > 0 and stats.priced_samples == 0:
+        return "unpriced"
+    cost_text = f"${cost:.2g}" if 0 < cost < 0.01 else format_usd(cost)
+    if stats.unpriced_samples > 0:
+        cost_text = f"{cost_text}+"
+    return cost_text
+
+
 def _row_cells(
     model: ModelReasoningComparison, index: int, stats: LevelStats,
-    *, show_steps: bool, show_median: bool, compact: bool,
+    *, show_steps: bool, show_median: bool, compact: bool, measure: str = "tokens",
 ) -> list[Text]:
     baseline = stats.level == model.baseline_level
     label = Text(stats.level, style="bold cyan" if baseline else "")
@@ -327,24 +359,26 @@ def _row_cells(
     cells = [Text(model.model if index == 0 else ""), label, count]
     if show_steps:
         cells.append(Text(f"{stats.avg_steps_per_sample:.1f}"))
-    metrics = [
-        (format_tokens(stats.mean_thinking), stats.thinking_ratio),
-        (format_tokens(stats.mean_output), stats.output_ratio),
-    ]
-    if show_median:
-        metrics.append((format_tokens(stats.median_output), stats.median_output_ratio))
-    cost = stats.mean_cost
-    cost_text = f"${cost:.2g}" if 0 < cost < 0.01 else format_usd(cost)
-    metrics.extend([
-        (format_tokens(stats.mean_total), stats.total_ratio),
-        (cost_text, stats.cost_ratio),
-    ])
+    if measure == "usd":
+        metrics: list[tuple[str, float | None]] = [
+            (_format_level_cost(stats.mean_output_cost, stats), None),
+        ]
+        if show_median:
+            metrics.append((_format_level_cost(stats.median_output_cost, stats), None))
+        metrics.append((_format_level_cost(stats.mean_cost, stats), stats.cost_ratio))
+    else:
+        metrics = [
+            (format_tokens(stats.mean_output), stats.output_ratio),
+        ]
+        if show_median:
+            metrics.append((format_tokens(stats.median_output), stats.median_output_ratio))
+        metrics.append((format_tokens(stats.mean_total), stats.total_ratio))
     cells.extend(_metric(value, ratio, baseline=baseline, compact=compact) for value, ratio in metrics)
     return cells
 
 
 def _provider_table(
-    family: str, models: list[ModelReasoningComparison], width: int, *, per_turn: bool,
+    family: str, models: list[ModelReasoningComparison], width: int, *, per_turn: bool, measure: str = "tokens",
 ) -> Table:
     model_width = max(5, min(max(len(model.model) for model in models), width // 4, 28))
     level_width = max(
@@ -353,6 +387,8 @@ def _provider_table(
     )
     level_width = max(5, min(level_width, width // 5, 20))
     count_header = "Turns" if per_turn else "Steps"
+    out_header = "Output $" if measure == "usd" else "Output"
+    tot_header = "Est. $" if measure == "usd" else "Total"
 
     # Width caps from the spec, then drop the redundant percent first, then the
     # median and steps columns, until every row fits on one line.
@@ -363,10 +399,10 @@ def _provider_table(
         )
     )
     for show_steps, show_median, compact in layouts:
-        headers = [count_header] + (["Steps/t"] if show_steps else []) + ["Think", "Output"]
-        headers += (["Med. Out"] if show_median else []) + ["Total", "Est. $"]
+        headers = [count_header] + (["Steps/t"] if show_steps else []) + [out_header]
+        headers += (["Med. Out"] if show_median else []) + [tot_header]
         rows = [
-            _row_cells(model, index, stats, show_steps=show_steps, show_median=show_median, compact=compact)
+            _row_cells(model, index, stats, show_steps=show_steps, show_median=show_median, compact=compact, measure=measure)
             for model in models for index, stats in enumerate(model.levels)
         ]
         widths = [
@@ -389,7 +425,7 @@ def _provider_table(
 
 
 def render_reasoning_report(
-    report: ReasoningReport, width: int, *, unit: str = "turn",
+    report: ReasoningReport, width: int, *, unit: str = "turn", measure: str = "tokens",
 ) -> list[RenderableType]:
     window = "all time" if report.days is None else f"last {report.days} days"
     header = Text(f"Reasoning level comparison (baseline: {report.baseline_level} = 1.00×)", style="bold")
@@ -417,7 +453,7 @@ def render_reasoning_report(
             result.append(Text(message, style="dim"))
         for family, group in groupby(models, key=lambda model: model.family):
             provider_models = list(group)
-            result.append(_provider_table(family, provider_models, width, per_turn=per_turn))
+            result.append(_provider_table(family, provider_models, width, per_turn=per_turn, measure=measure))
         low_samples |= any(stats.samples < LOW_SAMPLE_THRESHOLD for model in models for stats in model.levels)
 
     if low_samples:

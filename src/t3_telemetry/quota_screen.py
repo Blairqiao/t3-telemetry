@@ -168,8 +168,8 @@ def _relative_text(relative: float | None, *, dimmed: bool = False) -> Text:
 
 
 def _cost_text(cost_str: str, *, dimmed: bool = False) -> Text:
-    if cost_str == "—":
-        return Text("—", style="dim")
+    if cost_str in ("—", "unpriced"):
+        return Text(cost_str, style="dim")
     return Text(cost_str, style="dim" if dimmed else _PERIOD_COST_STYLE)
 
 
@@ -181,12 +181,38 @@ def _tokens_text(tok_str: str, *, dimmed: bool = False) -> Text:
     return magnitude_text(tok_str)
 
 
-def _left_tokens_str(entry: QuotaPoolEntry, model: ModelFit, now: datetime) -> str:
+def _remaining_str(entry: QuotaPoolEntry, model: ModelFit, now: datetime, *, measure: str) -> str:
     hr, fit = entry.headroom, entry.fit
-    if hr is None or fit is None or fit.r2 <= 0 or hr.resets_at <= now:
+    if hr is None or fit is None or hr.resets_at <= now:
         return "—"
-    _dollars, tokens = hr.left.get(model.model, (None, None))
-    return "—" if tokens is None else format_tokens(tokens)
+    remaining = max(0.0, 1.0 - hr.used)
+    if measure == "usd":
+        return format_quota_cost(fit, model, remaining)
+    return format_quota_tokens(fit, model, remaining)
+
+
+def _relative_usd(fit: PoolFit | None, model: ModelFit) -> float | None:
+    if fit is None or fit.r2 <= 0 or model.unpriced or model.per_dollar is None or model.per_dollar.value <= 0:
+        return None
+    if model.per_dollar.low is not None and model.per_dollar.low <= 0:
+        return None
+    base_per_dollar = next(
+        (
+            m.per_dollar.value
+            for m in fit.models
+            if m.confidence != "low"
+            and not m.unpriced
+            and m.per_dollar is not None
+            and m.per_dollar.value > 0
+            and (m.per_dollar.low is None or m.per_dollar.low > 0)
+            and m.relative is not None
+            and abs(m.relative - 1.0) < 0.005
+        ),
+        fit.reference_per_dollar,
+    )
+    if base_per_dollar is None or base_per_dollar <= 0:
+        return None
+    return model.per_dollar.value / base_per_dollar
 
 
 def _find_effort_entry(
@@ -239,8 +265,12 @@ def _model_effort_cell(
         return _effort_ratio_text(max(ratios))
     if len(entry.levels) == 1:
         return Text(entry.levels[0].level, style="bold bright_white")
-    if entry.levels:
+    if not entry.levels:
+        return Text("—", style="dim")
+    if not entry.has_baseline:
         return Text("no base", style="dim")
+    if measure == "usd" and any(level.unpriced_samples > 0 for level in entry.levels):
+        return Text("unpriced", style="dim")
     return Text("—", style="dim")
 
 
@@ -352,25 +382,32 @@ def _window_section_lines(
                 is_selected = selected_model_key is not None and m_key == selected_model_key
                 is_expanded = expanded_model_keys is not None and m_key in expanded_model_keys
                 low = model.confidence == "low"
+                rel = _relative_usd(entry.fit, model) if measure == "usd" else model.relative
                 m_line = Text("▶ " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
                 m_line.append(short_model(model.model), style="dim" if low else "bold")
                 if low:
                     m_line.append(" (low)", style="dim")
                 m_line.append("  ")
-                m_line.append_text(_relative_text(model.relative, dimmed=low))
+                m_line.append_text(_relative_text(rel, dimmed=low))
                 fitted_m_line = _fit(m_line, width)
                 if is_selected:
                     fitted_m_line.stylize(SELECTED_ROW_STYLE)
                 model_line_indices[m_key] = len(lines)
                 lines.append(fitted_m_line)
 
+                cap_str = (
+                    (format_quota_cost(entry.fit, model, 1.0) if measure == "usd" else format_quota_tokens(entry.fit, model, 1.0))
+                    if entry.fit is not None else "—"
+                )
+                left_str = _remaining_str(entry, model, now, measure=measure)
+                cap_text = _cost_text(cap_str, dimmed=low) if measure == "usd" else _tokens_text(cap_str, dimmed=low)
+                left_text = _cost_text(left_str, dimmed=low) if measure == "usd" else _tokens_text(left_str, dimmed=low)
+
                 stats = Text("    ", no_wrap=True)
                 stats.append("100% ", style="dim")
-                stats.append_text(_tokens_text(format_quota_tokens(entry.fit, model, 1.0), dimmed=low))
-                stats.append(" · ", style="dim")
-                stats.append_text(_cost_text(format_quota_cost(entry.fit, model, 1.0), dimmed=low))
+                stats.append_text(cap_text)
                 stats.append(" · left ", style="dim")
-                stats.append_text(_tokens_text(_left_tokens_str(entry, model, now), dimmed=low))
+                stats.append_text(left_text)
                 eff_cell = _model_effort_cell(effort, fam, model.model, measure=measure, unit=unit)
                 if eff_cell.plain != "—":
                     scale_tag = "$" if measure == "usd" else "tok"
@@ -402,10 +439,14 @@ def _window_section_lines(
         header_style="dim",
     )
     table.add_column("Pool / Model", ratio=2, no_wrap=True, overflow="ellipsis")
-    table.add_column("Quota (100%)" if width >= 76 else "100% tok", justify="right", no_wrap=True)
-    table.add_column("Est. cost" if width >= 76 else "Cost", justify="right", no_wrap=True)
-    table.add_column("Tokens left" if width >= 76 else "Left", justify="right", no_wrap=True)
-    table.add_column("Rel / tok" if width >= 76 else "Rel", justify="right", no_wrap=True)
+    if measure == "usd":
+        table.add_column("Quota (100%)" if width >= 76 else "100% $", justify="right", no_wrap=True)
+        table.add_column("Cost left" if width >= 76 else "Left", justify="right", no_wrap=True)
+        table.add_column("Rel / $" if width >= 76 else "Rel", justify="right", no_wrap=True)
+    else:
+        table.add_column("Quota (100%)" if width >= 76 else "100% tok", justify="right", no_wrap=True)
+        table.add_column("Tokens left" if width >= 76 else "Left", justify="right", no_wrap=True)
+        table.add_column("Rel / tok" if width >= 76 else "Rel", justify="right", no_wrap=True)
     if show_effort:
         scale_tag = "$" if measure == "usd" else "tok"
         scale_style = "dim green" if measure == "usd" else "dim cyan"
@@ -413,7 +454,7 @@ def _window_section_lines(
         eff_hdr.append(f" ({scale_tag})", style=scale_style)
         table.add_column(eff_hdr, justify="right", no_wrap=True)
 
-    pad_cols = ("", "", "", "", "") if show_effort else ("", "", "", "")
+    pad_cols = ("", "", "", "") if show_effort else ("", "", "")
     post_row_lines: dict[int, Text] = {}
     row_to_model_key: dict[int, QuotaModelKey] = {}
     row_index = 0
@@ -440,15 +481,19 @@ def _window_section_lines(
             m_name.append(short_model(model.model) if compact_names else model.model, style="dim" if low else "")
             if low:
                 m_name.append(" (low)", style="dim")
-            tok100 = format_quota_tokens(fit, model, 1.0) if fit is not None else "—"
-            cost100 = format_quota_cost(fit, model, 1.0) if fit is not None else "—"
-            left_tok = _left_tokens_str(entry, model, now)
+            cap_str = (
+                (format_quota_cost(fit, model, 1.0) if measure == "usd" else format_quota_tokens(fit, model, 1.0))
+                if fit is not None else "—"
+            )
+            left_str = _remaining_str(entry, model, now, measure=measure)
+            rel = _relative_usd(fit, model) if measure == "usd" else model.relative
+            cap_cell = _cost_text(cap_str, dimmed=low) if measure == "usd" else _tokens_text(cap_str, dimmed=low)
+            left_cell = _cost_text(left_str, dimmed=low) if measure == "usd" else _tokens_text(left_str, dimmed=low)
             row_cells = [
                 m_name,
-                _tokens_text(tok100, dimmed=low),
-                _cost_text(cost100, dimmed=low),
-                _tokens_text(left_tok, dimmed=low),
-                _relative_text(model.relative, dimmed=low),
+                cap_cell,
+                left_cell,
+                _relative_text(rel, dimmed=low),
             ]
             if show_effort:
                 row_cells.append(_model_effort_cell(effort, fam, model.model, measure=measure, unit=unit))

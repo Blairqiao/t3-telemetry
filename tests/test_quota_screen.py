@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 from argparse import Namespace
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -236,12 +237,13 @@ def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blo
     # Providers each have their own panels.
     assert "● Antigravity" in text and "● Claude" in text and "● Codex" in text
 
-    # Both 5h and weekly sections appear with capacity, cost, tokens left, and relative usage.
+    # Both 5h and weekly sections appear with active-unit capacity, remaining, and relative usage.
     assert "5-hour quota" in text and "Weekly quota" in text
     assert "Gemini - Main" in text and "Claude" in text
-    assert "118.6M" in text and "$29" in text and "104.3M" in text and "1.00×" in text
+    assert "118.6M" in text and "104.3M" in text and "1.00×" in text
+    assert "$29" not in text and "$299" not in text
     assert "1.90×" in text and "4.00×" in text
-    assert "492.6M" in text and "$299" in text and "108.2M" in text
+    assert "492.6M" in text and "108.4M" in text
     # Weak fit pool is marked cleanly without fake token estimates.
     assert "Codex" in text and "weak fit" in text
     # Burn/h, reset countdown, and blocks forecast are intentionally omitted.
@@ -504,6 +506,47 @@ def test_quota_effort_helpers():
     assert levels_usd is not None
     assert "effort (cost):" in levels_usd.plain
 
+    # Distinguish absent baseline ("no base") from incomplete pricing ("unpriced") and zero-cost ("—")
+    base_comp = effort.per_turn[0]
+    no_base = ModelReasoningComparison(
+        provider=base_comp.provider,
+        family=base_comp.family,
+        model="claude-no-base",
+        baseline_level="low",
+        has_baseline=False,
+        levels=(
+            replace(base_comp.levels[1], cost_ratio=None, total_ratio=None),
+            replace(base_comp.levels[2], cost_ratio=None, total_ratio=None),
+        ),
+    )
+    unpriced_base = ModelReasoningComparison(
+        provider=base_comp.provider,
+        family=base_comp.family,
+        model="claude-unpriced",
+        baseline_level="low",
+        has_baseline=True,
+        levels=(
+            replace(base_comp.levels[0], cost_ratio=None, priced_samples=0, unpriced_samples=5),
+            replace(base_comp.levels[1], cost_ratio=None, priced_samples=0, unpriced_samples=5),
+        ),
+    )
+    free_base = ModelReasoningComparison(
+        provider=base_comp.provider,
+        family=base_comp.family,
+        model="claude-free",
+        baseline_level="low",
+        has_baseline=True,
+        levels=(
+            replace(base_comp.levels[0], mean_cost=0.0, cost_ratio=None, priced_samples=5, unpriced_samples=0),
+            replace(base_comp.levels[1], mean_cost=0.0, cost_ratio=None, priced_samples=5, unpriced_samples=0),
+        ),
+    )
+    edge_effort = replace(effort, per_turn=(no_base, unpriced_base, free_base))
+    assert _model_effort_cell(edge_effort, "claudeAgent", "claude-no-base", measure="usd").plain == "no base"
+    assert _model_effort_cell(edge_effort, "claudeAgent", "claude-unpriced", measure="usd").plain == "unpriced"
+    assert _model_effort_cell(edge_effort, "claudeAgent", "claude-unpriced", measure="tokens").plain == "1.45×"
+    assert _model_effort_cell(edge_effort, "claudeAgent", "claude-free", measure="usd").plain == "—"
+
     # None when no effort or single level
     assert _model_effort_levels_text(None, "claudeAgent", "claude-opus-5-5") is None
 
@@ -681,4 +724,104 @@ def test_quota_tab_switches_provider_panels():
     assert nav.quota_win == "5h"
     browser.handle_key("a")
     assert nav.quota_win == "all"
+
+
+@pytest.mark.parametrize("size", [(61, 110), (32, 80), (32, 52)])
+def test_quota_screen_25pct_remaining_both_units_and_partial_pricing(size: tuple[int, int]):
+    height, width = size
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    fit = PoolFit(
+        instance_id="claudeAgent",
+        pool="all",
+        win="5h",
+        rows=20,
+        precise=True,
+        lag_seconds=0,
+        leak_per_hour=Estimate(0.0, 0.0, 0.0),
+        reference_per_dollar=0.01,
+        proportional=True,
+        r2=0.92,
+        models=[
+            ModelFit(
+                model="claude-opus-5-5",
+                per_dollar=Estimate(0.01, 0.008, 0.012),
+                per_mtok={},
+                per_mtok_mix=0.01,
+                relative=1.0,
+                implied_price=None,
+                solo_rows=10,
+                tokens=10_000_000,
+                confidence="high",
+                unpriced=False,
+            ),
+            ModelFit(
+                model="claude-unpriced-1",
+                per_dollar=None,
+                per_mtok={},
+                per_mtok_mix=0.02,
+                relative=2.0,
+                implied_price=None,
+                solo_rows=8,
+                tokens=5_000_000,
+                confidence="medium",
+                unpriced=True,
+            ),
+        ],
+        cross=[],
+    )
+    weak_fit = PoolFit(
+        instance_id="codex",
+        pool="all",
+        win="weekly",
+        rows=10,
+        precise=False,
+        lag_seconds=0,
+        leak_per_hour=Estimate(0.0, 0.0, 0.0),
+        reference_per_dollar=None,
+        proportional=None,
+        r2=-0.2,
+        models=[
+            ModelFit(
+                model="gpt-6.1-sol",
+                per_dollar=None,
+                per_mtok={},
+                per_mtok_mix=0.01,
+                relative=1.0,
+                implied_price=None,
+                solo_rows=5,
+                tokens=1_000_000,
+                confidence="medium",
+                unpriced=False,
+            ),
+        ],
+        cross=[],
+    )
+    hr = Headroom(
+        instance_id="claudeAgent",
+        pool="all",
+        win="5h",
+        used=0.75,
+        resets_at=now + timedelta(hours=2),
+        observed_at=now,
+        burn_per_hour=0.1,
+        blocks_at=None,
+        left={},
+    )
+    report = QuotaReport(now, 14, [fit, weak_fit], [], [hr], 0)
+    nav = NavigationState(quota_view=True, quota_expanded=True)
+    limits = [LimitRow("claudeAgent", "claude", "Claude"), LimitRow("codex", "codex", "Codex")]
+
+    tok_text = "\n".join(line.plain for line in _quota_body(report, nav, height - 4, width - 4, now, limits=limits))
+    assert "100.0M" in tok_text and "25.0M" in tok_text
+    assert "50.0M" in tok_text and "12.5M" in tok_text
+    assert "$100" not in tok_text and "$25" not in tok_text
+    assert "weak fit" in tok_text
+
+    nav.toggle_measure()
+    assert nav.measure == "usd"
+    usd_text = "\n".join(line.plain for line in _quota_body(report, nav, height - 4, width - 4, now, limits=limits))
+    assert "$100" in usd_text and "$25" in usd_text
+    assert "100.0M" not in usd_text and "25.0M" not in usd_text
+    assert "unpriced" in usd_text
+    assert "weak fit" in usd_text and "—" in usd_text
 

@@ -174,7 +174,19 @@ def build_intervals(
         ts = _parse_utc(step["ts"])
         cache_read = step["cache_read_tokens"]
         cache_write = step["cache_creation_tokens"]
-        cost = step_cost(model, ts, step["input_tokens"], cache_read, cache_write, step["output_tokens"])
+        keys = step.keys()
+        speed = (step["speed"] if "speed" in keys else None) or "standard"
+        cache_write_1h = (step["cache_write_1h"] if "cache_write_1h" in keys else 0) or 0
+        cost = step_cost(
+            model,
+            ts,
+            step["input_tokens"],
+            cache_read,
+            cache_write,
+            step["output_tokens"],
+            speed=speed,
+            cache_write_1h=cache_write_1h,
+        )
         counts = (cache_read, cache_write, step["input_tokens"], step["output_tokens"])
         pool = pool_for(step["provider"], model)
         split_until = (argon_split_until or {}).get(account)

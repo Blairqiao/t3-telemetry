@@ -6,8 +6,9 @@ import json
 import pytest
 from rich.console import Console
 
+from t3_telemetry.quota_fit import Estimate, ModelFit, PoolFit
 from t3_telemetry.quota_log import QuotaReading
-from t3_telemetry.quota_report import build_quota_report, render_quota_report
+from t3_telemetry.quota_report import build_quota_report, format_quota_cost, render_quota_report
 from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
 
 
@@ -113,3 +114,46 @@ def test_5h_fits_use_one_week_and_weekly_fits_two():
     groups = _group_intervals([interval(w, d) for w in ("5h", "weekly") for d in (1, 10)], now, 14)
     assert [i.end for i in groups["agy", "gemini", "5h"]] == [now - timedelta(days=1)]
     assert len(groups["agy", "gemini", "weekly"]) == 2
+
+
+def test_format_quota_cost_distinguishes_unpriced_from_insufficient_evidence():
+    leak = Estimate(0.0, 0.0, 0.0)
+    good_fit = PoolFit("agy", "gemini", "5h", 10, True, 0, leak, 0.01, True, 0.95, [], [])
+    bad_fit = PoolFit("agy", "gemini", "5h", 10, True, 0, leak, 0.01, True, 0.0, [], [])
+
+    priced = ModelFit("paid", Estimate(0.01, 0.008, 0.012), {}, 0.1, 1.0, None, 10, 500_000, "high")
+    free_or_sparse = ModelFit("free", None, {}, 0.1, 1.0, None, 10, 500_000, "medium", unpriced=False)
+    uncertain = ModelFit("uncertain", Estimate(0.01, 0.0, 0.02), {}, 0.1, 1.0, None, 2, 500_000, "low")
+    missing_rate = ModelFit("absent", None, {}, 0.1, 1.0, None, 10, 500_000, "medium", unpriced=True)
+
+    assert format_quota_cost(good_fit, priced, 1.0) == "$100"
+    assert format_quota_cost(good_fit, missing_rate, 1.0) == "unpriced"
+    assert format_quota_cost(bad_fit, missing_rate, 1.0) == "unpriced"
+    assert format_quota_cost(good_fit, free_or_sparse, 1.0) == "—"
+    assert format_quota_cost(good_fit, uncertain, 1.0) == "—"
+    assert format_quota_cost(bad_fit, priced, 1.0) == "—"
+
+
+def test_quota_report_defaults_to_tokens_in_headroom_and_preserves_fit_diagnostics():
+    from t3_telemetry.quota_fit import Headroom
+    from t3_telemetry.quota_report import QuotaReport
+
+    now = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
+    leak = Estimate(0.0, 0.0, 0.0)
+    model = ModelFit("gemini-4-hydrogen", Estimate(0.02, 0.018, 0.022), {}, 0.01, 1.0,
+                     {"input": 2.0, "output": 10.0}, 10, 1_000_000, "high")
+    fit = PoolFit("agy", "gemini", "5h", 10, True, 0, leak, 0.02, True, 0.95, [model], [])
+    hr = Headroom("agy", "gemini", "5h", 0.75, now + timedelta(hours=2), now, 0.1, None,
+                  {"gemini-4-hydrogen": (12.5, 25_000_000)})
+    report = QuotaReport(now, 14, [fit], [], [hr], 0)
+
+    console = Console(file=io.StringIO(), record=True, width=100)
+    for renderable in render_quota_report(report, console.width):
+        console.print(renderable)
+    output = console.export_text()
+    assert "quota/$1" in output
+    assert "2 / 10" in output
+    assert "tokens left" in output
+    assert "$ left / tokens left" not in output
+    assert "25.0M tok" in output
+    assert "$12.5" not in output
