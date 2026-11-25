@@ -751,3 +751,22 @@ def test_t3_antigravity_user_turn_id_matches_model_steps(tmp_path):
     assert build_live_index(store, snapshot, NOW)["agy-t3"].output_tps is None
     store.close()
 
+
+def test_zero_length_tool_just_before_step_does_not_shrink_window(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    snapshot = T3StateSnapshot()
+    key = _make_thread(snapshot, "cdx-instant", "codex", status="running")
+    store.upsert_sessions([SessionRecord(key, "codex", "nat-cdx-instant", model="gpt-5.4", last_ts=_ts(-1))])
+    store.replace_t3_graph([], [{"session_key": key, "thread_id": "cdx-instant", "provider_thread_id": "pt-cdx-instant"}])
+    store.upsert_turns([TurnRecord(key, "t1", started_at=_ts(-10), status="running")])
+    store.upsert_steps([
+        StepRecord(key, "resp-1", _ts(-5), model="gpt-5.4", output_tokens=30, turn_id="t1"),
+        StepRecord(key, "resp-2", _ts(-1), model="gpt-5.4", output_tokens=120, turn_id="t1"),
+    ])
+    store.upsert_items([
+        ItemRecord(key, "exec-1", "t1", 1, "run", status="completed",
+                   started_at=_ts(-1.05), completed_at=_ts(-1.05)),
+    ])
+    live = build_live_index(store, snapshot, NOW)["cdx-instant"]
+    assert live.output_tps == pytest.approx(30.0)
+    store.close()

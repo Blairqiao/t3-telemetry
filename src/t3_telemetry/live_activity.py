@@ -254,6 +254,10 @@ def _generation_window_start(
         if end is not None:
             if end <= prev_ts:
                 continue
+            if start is not None and start >= end:
+                # Codex logs instant commands with start == end, sometimes just before the
+                # usage record of the response that issued them; they hold no wait time.
+                continue
             if end > curr_ts:
                 if start is None or start < curr_ts:
                     return None
