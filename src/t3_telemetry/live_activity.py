@@ -273,6 +273,7 @@ def _compute_output_rate(
     items: Sequence[sqlite3.Row],
     current_turn: sqlite3.Row | None,
     preferred_turn_id: str | None = None,
+    user_turn_id: str | None = None,
 ) -> tuple[float | None, Literal["step", "interval"] | None]:
     if not steps:
         return None, None
@@ -280,39 +281,39 @@ def _compute_output_rate(
     if provider == "antigravity":
         turns_by_id = {turn["turn_id"]: turn for turn in turns}
         latest_step = steps[-1]
-        if preferred_turn_id is not None:
+        if user_turn_id is not None:
+            # T3 names the running user turn (`turn:N`); every model step in it qualifies.
+            if latest_step["user_turn_id"] != user_turn_id:
+                return None, None
+        elif preferred_turn_id is not None:
             if current_turn is None or latest_step["turn_id"] != preferred_turn_id:
                 return None, None
         elif current_turn is not None and latest_step["turn_id"] != current_turn["turn_id"]:
             return None, None
         latest_model = _norm_model(latest_step["model"] or session_model)
         latest_user_turn = latest_step["user_turn_id"]
-        candidate = latest_step
-        cand_turn = turns_by_id.get(candidate["turn_id"]) if candidate["turn_id"] else None
-        if cand_turn is None or cand_turn["completed_at"] is None:
-            # If the newest model step is still in-flight, allow the immediately preceding
-            # completed model step only within the same user turn and model.
-            if len(steps) < 2 or latest_user_turn is None:
-                return None, None
-            prev_step = steps[-2]
-            if prev_step["user_turn_id"] != latest_user_turn:
-                return None, None
-            prev_model = _norm_model(prev_step["model"] or session_model)
-            if latest_model is not None and prev_model != latest_model:
-                return None, None
-            candidate = prev_step
+        # The newest finished model step with output, staying within the same user turn and
+        # model. An in-flight step, or one that finished without output tokens (a tool call
+        # whose usage has not landed yet), falls back to the step before it.
+        for candidate in reversed(steps):
+            if candidate is not latest_step:
+                if latest_user_turn is None or candidate["user_turn_id"] != latest_user_turn:
+                    break
+                if latest_model is not None and _norm_model(candidate["model"] or session_model) != latest_model:
+                    break
             cand_turn = turns_by_id.get(candidate["turn_id"]) if candidate["turn_id"] else None
-        if cand_turn is None:
-            return None, None
-        start = _parse_utc(cand_turn["started_at"])
-        end = _parse_utc(cand_turn["completed_at"])
-        output = candidate["output_tokens"]
-        if start is None or end is None or output is None or output <= 0:
-            return None, None
-        elapsed = (end - start).total_seconds()
-        if elapsed <= 0.0:
-            return None, None
-        return output / elapsed, "step"
+            if cand_turn is None:
+                continue
+            start = _parse_utc(cand_turn["started_at"])
+            end = _parse_utc(cand_turn["completed_at"])
+            output = candidate["output_tokens"]
+            if start is None or end is None or output is None or output <= 0:
+                continue
+            elapsed = (end - start).total_seconds()
+            if elapsed <= 0.0:
+                continue
+            return output / elapsed, "step"
+        return None, None
 
     if provider in ("claude", "codex"):
         if current_turn is not None and current_turn["status"] in _EXPLICIT_TERMINAL_TURNS:
@@ -558,6 +559,19 @@ def build_live_index(
         if not any(turn["turn_id"] == preferred_turn_id for turn in turns):
             thread_meta[tid] = (current_key, snap_status, None)
 
+    # Antigravity's native turn from T3 is `<conversation>:turn:N`, a user turn, while its
+    # stored turns are model steps (`step:N`) tagged with `user_turn_id = turn:N`. Match on
+    # the user turn for the rate, and let the latest model step supply the current tool.
+    agy_user_turns: dict[str, str] = {}
+    for tid, (current_key, snap_status, preferred_turn_id) in list(thread_meta.items()):
+        session = sessions.get(current_key) if current_key is not None else None
+        if preferred_turn_id is None or session is None or session.provider != "antigravity":
+            continue
+        _, sep, number = preferred_turn_id.rpartition(":turn:")
+        if sep and number:
+            agy_user_turns[tid] = f"turn:{number}"
+            thread_meta[tid] = (current_key, snap_status, None)
+
     item_keys: list[str] = []
     seen_item_keys: set[str] = set()
     turn_ids_by_session: dict[str, str] = {}
@@ -617,6 +631,7 @@ def build_live_index(
             output_tps, rate_basis = _compute_output_rate(
                 current_session.provider, current_session.model,
                 turns, steps, items, current_turn, preferred_turn_id,
+                user_turn_id=agy_user_turns.get(tid),
             )
         else:
             current_tool = None
