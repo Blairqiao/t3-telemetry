@@ -285,3 +285,80 @@ def test_snapshot_status_triggers_and_running_roots():
     for identifier in ('provider', 'turn', 'link'):
         assert snapshot_thread_status(snapshot, identifier) == 'running'
     assert running_root_ids(snapshot) == ['provider', 'turn', 'link']
+
+
+def test_descendant_index_reconciles_aliases_orders_deterministically_and_guards_multiparent():
+    from t3_telemetry.aggregator import build_descendant_index
+    from t3_telemetry.store import SessionRecord
+
+    snap = T3StateSnapshot()
+    snap.threads["root"] = _app_thread("root", "Root", created="2026-11-03T10:00:00Z")
+    snap.threads["child_b"] = _app_thread("child_b", "B", parent="root", created="2026-11-03T10:02:00Z")
+    snap.threads["child_a"] = _app_thread("child_a", "A", parent="root", created="2026-11-03T10:01:00Z")
+    snap.threads["shared"] = _app_thread("shared", "Shared", parent="child_a", created="2026-11-03T10:03:00Z")
+    snap.subagents_by_parent["root"] = [_link("s-b", "root", "child_b", started="2026-11-03T10:02:00Z")]
+    snap.subagents_by_parent["child_a"] = [_link("s-a-shared", "child_a", "shared", started="2026-11-03T10:03:00Z")]
+    snap.subagents_by_parent["child_b"] = [_link("s-b-shared", "child_b", "shared", started="2026-11-03T10:04:00Z")]
+
+    sessions = {
+        "claude:root": SessionRecord("claude:root", "claude", "root", first_ts="2026-11-03T10:00:00Z"),
+        "claude:b": SessionRecord("claude:b", "claude", "b", parent_session_key="claude:root", first_ts="2026-11-03T10:02:00Z"),
+        "claude:u2": SessionRecord("claude:u2", "claude", "u2", parent_session_key="claude:root", first_ts="2026-11-03T10:05:00Z"),
+        "claude:u1": SessionRecord("claude:u1", "claude", "u1", parent_session_key="claude:root", first_ts="2026-11-03T10:04:00Z"),
+    }
+    bindings = {"claude:root": "root", "claude:b": "child_b"}
+
+    index = build_descendant_index(snap, sessions, bindings)
+    direct = index.direct_children("thread", "root")
+    assert [(ref.kind, ref.owner_id) for ref in direct] == [
+        ("thread", "child_b"),
+        ("thread", "child_a"),
+        ("session", "claude:u1"),
+        ("session", "claude:u2"),
+    ]
+    # Duplicate link + lineage + native parent_session_key all collapse into one DirectChildRef.
+    assert direct[0].from_lineage is True
+    assert direct[0].native_session_keys == ("claude:b",)
+
+    # Multi-parent shared descendant is claimed by the first owner and guarded before insertion on the second.
+    visited: set[tuple[str, str]] = set()
+    index.claim("thread", "root", visited)
+    index.claim("thread", "child_a", visited)
+    assert not index.is_claimed("thread", "shared", visited)
+    index.claim("thread", "shared", visited)
+    assert index.is_claimed("thread", "shared", visited)
+
+
+def test_descendant_index_resolves_native_only_bound_edges_unless_competing_owner():
+    from t3_telemetry.aggregator import build_descendant_index
+    from t3_telemetry.store import SessionRecord
+
+    snap = T3StateSnapshot()
+    snap.threads["root"] = _app_thread("root", "Root", created="2026-11-03T10:00:00Z")
+    snap.threads["other_parent"] = _app_thread("other_parent", "Other", created="2026-11-03T10:00:00Z")
+    snap.threads["native_only"] = _app_thread("native_only", "NativeOnly", parent=None, created="2026-11-03T10:01:00Z")
+    snap.threads["below_unbound"] = _app_thread("below_unbound", "BelowUnbound", parent=None, created="2026-11-03T10:03:00Z")
+    snap.threads["competing"] = _app_thread("competing", "Competing", parent="other_parent", created="2026-11-03T10:04:00Z")
+
+    sessions = {
+        "claude:root": SessionRecord("claude:root", "claude", "root", first_ts="2026-11-03T10:00:00Z"),
+        "claude:no": SessionRecord("claude:no", "claude", "no", parent_session_key="claude:root", first_ts="2026-11-03T10:01:00Z"),
+        "claude:u": SessionRecord("claude:u", "claude", "u", parent_session_key="claude:root", first_ts="2026-11-03T10:02:00Z"),
+        "claude:bu": SessionRecord("claude:bu", "claude", "bu", parent_session_key="claude:u", first_ts="2026-11-03T10:03:00Z"),
+        "claude:comp": SessionRecord("claude:comp", "claude", "comp", parent_session_key="claude:u", first_ts="2026-11-03T10:04:00Z"),
+    }
+    bindings = {
+        "claude:root": "root",
+        "claude:no": "native_only",
+        "claude:bu": "below_unbound",
+        "claude:comp": "competing",
+    }
+
+    index = build_descendant_index(snap, sessions, bindings)
+    assert [(ref.kind, ref.owner_id) for ref in index.direct_children("thread", "root")] == [
+        ("thread", "native_only"),
+        ("session", "claude:u"),
+    ]
+    assert [(ref.kind, ref.owner_id) for ref in index.direct_children("session", "claude:u")] == [
+        ("thread", "below_unbound"),
+    ]

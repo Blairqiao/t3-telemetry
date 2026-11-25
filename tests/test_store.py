@@ -535,3 +535,109 @@ def test_interim_v8_store_adds_turns_status_column_and_invalidates_files(tmp_pat
     store = TelemetryStore(path)
     assert store.get_file(source) == (10, 20, 10)
     store.close()
+
+
+def test_live_batched_queries_exclude_payloads_and_keep_running_items(tmp_path):
+    from t3_telemetry.store import ItemRecord, TurnRecord
+
+    store = TelemetryStore(tmp_path / "live.db")
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1")])
+    store.upsert_turns([
+        TurnRecord("claude:s1", "t1", started_at="2026-01-01T00:00:01Z", prompt="secret prompt", reply="secret reply", status="completed"),
+        TurnRecord("claude:s1", "t2", started_at="2026-01-01T00:00:02Z", prompt="next prompt", status="running"),
+    ])
+    store.upsert_steps([
+        StepRecord("claude:s1", "e1", "2026-01-01T00:00:01Z", model="claude-opus-4-6", output_tokens=10, turn_id="t1"),
+        StepRecord("claude:s1", "e2", "2026-01-01T00:00:02Z", model="claude-opus-4-6", output_tokens=20, turn_id="t2"),
+    ])
+    items = [
+        ItemRecord("claude:s1", f"done-{i}", "t2", i, "run", text=f"cmd {i}", status="completed",
+                   started_at=f"2026-01-01T00:00:{10 + i:02d}Z", completed_at=f"2026-01-01T00:00:{11 + i:02d}Z",
+                   tool_name="Bash", fields={"command": f"echo {i}"})
+        for i in range(5)
+    ]
+    items.append(ItemRecord(
+        "claude:s1", "live-1", "t2", 0, "run", text="secret command", status="running",
+        started_at="2026-01-01T00:00:03Z", tool_name="Bash", fields={"command": "secret"},
+    ))
+    store.upsert_items(items)
+
+    assert store.live_turns_for([]) == {}
+    assert store.live_steps_for([]) == {}
+    assert store.live_items_for([]) == {}
+
+    turns = store.live_turns_for(["claude:s1"], limit_per_session=2)["claude:s1"]
+    assert [t["turn_id"] for t in turns] == ["t1", "t2"]
+    assert "prompt" not in turns[0].keys()
+    assert "reply" not in turns[0].keys()
+
+    steps = store.live_steps_for(["claude:s1"], limit_per_session=2)["claude:s1"]
+    assert [s["event_id"] for s in steps] == ["e1", "e2"]
+
+    live_items = store.live_items_for(["claude:s1"], limit_per_session=2)["claude:s1"]
+    assert "live-1" in {i["item_id"] for i in live_items}
+    assert "text" not in live_items[0].keys()
+    assert "fields_json" not in live_items[0].keys()
+    store.close()
+
+
+def test_live_queries_use_indexes_bound_running_items_and_avoid_temp_btrees(tmp_path):
+    from t3_telemetry.store import ItemRecord, TurnRecord
+
+    store = TelemetryStore(tmp_path / "indexed.db")
+    store.upsert_sessions([
+        SessionRecord("claude:s1", "claude", "s1"),
+        SessionRecord("claude:s2", "claude", "s2"),
+    ])
+    store.upsert_turns([
+        TurnRecord("claude:s1", f"t{i:03d}", started_at=f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", status="completed")
+        for i in range(150)
+    ])
+    store.upsert_steps([
+        StepRecord("claude:s1", f"e{i:03d}", f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+                   model="claude-opus-4-6", output_tokens=10, turn_id=f"t{i:03d}")
+        for i in range(150)
+    ])
+    store.upsert_items([
+        ItemRecord("claude:s1", f"run-{i:03d}", "t149", i, "run", status="running",
+                   started_at=f"2026-01-01T01:{i // 60:02d}:{i % 60:02d}Z", tool_name="Bash")
+        for i in range(50)
+    ] + [
+        ItemRecord("claude:s1", f"other-{i}", "t148", i, "run", status="running",
+                   started_at=f"2026-01-01T02:00:{i:02d}Z", tool_name="Bash")
+        for i in range(10)
+    ] + [
+        ItemRecord("claude:s1", f"done-{i}", "t149", 50 + i, "run", status="completed")
+        for i in range(10)
+    ])
+
+    executed: list[str] = []
+    store.conn.set_trace_callback(executed.append)
+    turns = store.live_turns_for(["claude:s1", "claude:s2"], limit_per_session=4)
+    steps = store.live_steps_for(["claude:s1", "claude:s2"], limit_per_session=8)
+    items = store.live_items_for(
+        ["claude:s1", "claude:s2"],
+        turn_ids_by_session={"claude:s1": "t149"},
+        limit_per_session=5,
+    )
+    store.conn.set_trace_callback(None)
+
+    # Exactly 1 batched statement per live_* method.
+    assert len(executed) == 3
+    assert [t["turn_id"] for t in turns["claude:s1"]] == ["t146", "t147", "t148", "t149"]
+    assert [s["event_id"] for s in steps["claude:s1"]] == [f"e{i:03d}" for i in range(142, 150)]
+    # Running items are strictly bounded (never all 50).
+    assert len(items["claude:s1"]) <= 10
+    assert "run-049" in {i["item_id"] for i in items["claude:s1"]}
+    assert {i["turn_id"] for i in items["claude:s1"]} == {"t149"}
+
+    # Verify every executed live query uses indexed lookups with no temp B-tree sorts or full table scans.
+    for sql in executed:
+        plan_lines = [row[3] for row in store.conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()]
+        plan_text = "\n".join(plan_lines)
+        assert "TEMP B-TREE" not in plan_text, plan_text
+        assert "SCAN turns" not in plan_text, plan_text
+        assert "SCAN steps" not in plan_text, plan_text
+        assert "SCAN turn_items" not in plan_text, plan_text
+        assert "USING INDEX" in plan_text, plan_text
+    store.close()
