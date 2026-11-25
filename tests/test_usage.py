@@ -1074,3 +1074,458 @@ def test_rolling_report_boundaries_providers_cache_and_controls(tmp_path):
 
     store.close()
     empty_store.close()
+
+
+def _tiered_speed_catalog():
+    return {
+        "model-a": {
+            "input_cost_per_token": 2.0 / 1_000_000,
+            "output_cost_per_token": 10.0 / 1_000_000,
+            "cache_read_input_token_cost": 0.2 / 1_000_000,
+            "cache_creation_input_token_cost": 2.5 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr": 4.0 / 1_000_000,
+            "input_cost_per_token_priority": 4.0 / 1_000_000,
+            "output_cost_per_token_priority": 20.0 / 1_000_000,
+            "cache_read_input_token_cost_priority": 0.4 / 1_000_000,
+            "cache_creation_input_token_cost_priority": 5.0 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr_priority": 8.0 / 1_000_000,
+            "input_cost_per_token_above_100k_tokens": 5.0 / 1_000_000,
+            "output_cost_per_token_above_100k_tokens": 25.0 / 1_000_000,
+            "cache_read_input_token_cost_above_100k_tokens": 0.5 / 1_000_000,
+            "cache_creation_input_token_cost_above_100k_tokens": 6.25 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr_above_100k_tokens": 10.0 / 1_000_000,
+            "input_cost_per_token_above_100k_tokens_priority": 10.0 / 1_000_000,
+            "output_cost_per_token_above_100k_tokens_priority": 50.0 / 1_000_000,
+            "cache_read_input_token_cost_above_100k_tokens_priority": 1.0 / 1_000_000,
+            "cache_creation_input_token_cost_above_100k_tokens_priority": 12.5 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr_above_100k_tokens_priority": 20.0 / 1_000_000,
+        },
+        "model-b": {
+            "input_cost_per_token": 1.0 / 1_000_000,
+            "output_cost_per_token": 4.0 / 1_000_000,
+            "cache_read_input_token_cost": 0.1 / 1_000_000,
+            "cache_creation_input_token_cost": 1.25 / 1_000_000,
+            "input_cost_per_token_ultrafast": 6.0 / 1_000_000,
+            "output_cost_per_token_ultrafast": 24.0 / 1_000_000,
+            "cache_read_input_token_cost_ultrafast": 0.6 / 1_000_000,
+            "cache_creation_input_token_cost_ultrafast": 7.5 / 1_000_000,
+            "input_cost_per_token_above_200k_tokens": 3.0 / 1_000_000,
+            "output_cost_per_token_above_200k_tokens": 12.0 / 1_000_000,
+            "cache_read_input_token_cost_above_200k_tokens": 0.3 / 1_000_000,
+            "cache_creation_input_token_cost_above_200k_tokens": 3.75 / 1_000_000,
+            "input_cost_per_token_above_200k_tokens_ultrafast": 18.0 / 1_000_000,
+            "output_cost_per_token_above_200k_tokens_ultrafast": 72.0 / 1_000_000,
+            "cache_read_input_token_cost_above_200k_tokens_ultrafast": 1.8 / 1_000_000,
+            "cache_creation_input_token_cost_above_200k_tokens_ultrafast": 22.5 / 1_000_000,
+        },
+        "model-free": {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "cache_read_input_token_cost": 0.0,
+            "cache_creation_input_token_cost": 0.0,
+        },
+    }
+
+
+def test_request_accurate_node_turn_and_stats_folding(rate_catalog_writer):
+    from t3_telemetry.models import RequestUsage, TurnMetrics
+    from t3_telemetry.usage import (
+        filter_period_stats,
+        node_cost,
+        pricing_state,
+        step_usd,
+        turn_cost,
+    )
+
+    rate_catalog_writer(_tiered_speed_catalog())
+
+    # Turn 1: two requests in one combined turn (80k + 80k = 160k > 100k threshold),
+    # neither request alone exceeds 100k; also switches model mid-turn (model-a -> model-b).
+    p1 = RequestUsage(
+        model="model-a",
+        timestamp="2026-11-04T19:00:00Z",
+        input=50_000,
+        cache_read=20_000,
+        cache_write=10_000,
+        output=5_000,
+        speed="standard",
+        cache_write_1h=4_000,
+    )
+    p2 = RequestUsage(
+        model="model-b",
+        timestamp="2026-11-04T19:01:00Z",
+        input=40_000,
+        cache_read=30_000,
+        cache_write=10_000,
+        output=2_000,
+        speed="ultrafast",
+    )
+    turn1 = ModelStep(
+        step_index=1,
+        provider_turn_id="t1",
+        turn_key="s|t1",
+        started_at="2026-11-04T19:00:00Z",
+        model="model-a",
+        input_tokens=90_000,
+        cache_read_tokens=50_000,
+        cache_creation_tokens=20_000,
+        output_tokens=7_000,
+        thinking_tokens=300,
+        usage_parts=(p1, p2),
+    )
+
+    # Turn 2: >100k fast request + $0 free zero-input/zero-output request + unknown model request.
+    p3 = RequestUsage(
+        model="model-a",
+        timestamp="2026-11-04T19:10:00Z",
+        input=60_000,
+        cache_read=50_000,
+        cache_write=10_000,
+        output=1_000,
+        speed="fast",
+        cache_write_1h=2_000,
+    )
+    p4 = RequestUsage(
+        model="model-free",
+        timestamp="2026-11-04T19:11:00Z",
+        input=0,
+        cache_read=15_000,
+        cache_write=0,
+        output=0,
+        speed=None,
+    )
+    p5 = RequestUsage(
+        model="model-unknown",
+        timestamp="2026-11-04T19:12:00Z",
+        input=5_000,
+        cache_read=0,
+        cache_write=3_000,
+        output=2_000,
+        speed="fast",
+    )
+    turn2 = ModelStep(
+        step_index=2,
+        provider_turn_id="t2",
+        turn_key="s|t2",
+        started_at="2026-11-04T19:10:00Z",
+        model="model-a",
+        input_tokens=65_000,
+        cache_read_tokens=65_000,
+        cache_creation_tokens=13_000,
+        output_tokens=3_000,
+        usage_parts=(p3, p4, p5),
+    )
+
+    # Turn 3: empty usage_parts denotes missing observations (0 cost, 0 unpriced).
+    turn3 = ModelStep(
+        step_index=3,
+        provider_turn_id="t3",
+        turn_key="s|t3",
+        started_at="2026-11-04T19:20:00Z",
+        model="model-a",
+        usage_parts=(),
+    )
+
+    # Turn 4: legacy aggregate (usage_parts=None) with its own step.model != root.model.
+    turn4 = ModelStep(
+        step_index=4,
+        provider_turn_id="t4",
+        turn_key="s|t4",
+        started_at="2026-11-04T19:30:00Z",
+        model="model-b",
+        input_tokens=100_000,
+        cache_read_tokens=0,
+        cache_creation_tokens=0,
+        output_tokens=10_000,
+        usage_parts=None,
+    )
+
+    # Child subagent with >200k ultrafast request + unknown standard request.
+    c1 = RequestUsage(
+        model="model-b",
+        timestamp="2026-11-04T19:15:00Z",
+        input=210_000,
+        cache_read=0,
+        cache_write=0,
+        output=1_000,
+        speed="ultrafast",
+    )
+    c2 = RequestUsage(
+        model="model-unknown",
+        timestamp="2026-11-04T19:16:00Z",
+        input=4_000,
+        cache_read=1_000,
+        cache_write=0,
+        output=500,
+        speed="standard",
+    )
+    child = ThreadTelemetryNode(
+        thread_id="kid",
+        title="Kid",
+        driver="codex",
+        provider_instance_id=None,
+        model="model-b",
+        steps=[
+            ModelStep(
+                step_index=1,
+                provider_turn_id="ct1",
+                turn_key="child|ct1",
+                started_at="2026-11-04T19:15:00Z",
+                model="model-b",
+                input_tokens=214_000,
+                cache_read_tokens=1_000,
+                output_tokens=1_500,
+                usage_parts=(c1, c2),
+            )
+        ],
+    )
+    root = ThreadTelemetryNode(
+        thread_id="root",
+        title="Root",
+        driver="claude",
+        provider_instance_id=None,
+        model="model-a",
+        steps=[turn1, turn2, turn3, turn4],
+        subagents=[child],
+    )
+
+    # Independent per-request arithmetic:
+    # p1: model-a standard (<=100k): in=2, cr=0.2, cw5m=2.5, cw1h=4.0, out=10
+    p1_in = 50_000 * 2.0 / 1e6
+    p1_cr = 20_000 * 0.2 / 1e6
+    p1_cw = (6_000 * 2.5 + 4_000 * 4.0) / 1e6
+    p1_out = 5_000 * 10.0 / 1e6
+    p1_usd = p1_in + p1_cr + p1_cw + p1_out
+
+    # p2: model-b ultrafast (<=200k): in=6, cr=0.6, cw=7.5, out=24
+    p2_usd = (40_000 * 6.0 + 30_000 * 0.6 + 10_000 * 7.5 + 2_000 * 24.0) / 1e6
+
+    # p3: model-a fast (>100k): in=10, cr=1.0, cw5m=12.5, cw1h=20.0, out=50
+    p3_usd = (60_000 * 10.0 + 50_000 * 1.0 + 8_000 * 12.5 + 2_000 * 20.0 + 1_000 * 50.0) / 1e6
+
+    # p4: model-free ($0 rate), p5: unpriced (10k tokens)
+    # turn4: legacy aggregate on model-b standard (<=200k): in=1, out=4
+    t4_usd = (100_000 * 1.0 + 10_000 * 4.0) / 1e6
+
+    # c1: model-b ultrafast (>200k): in=18, out=72; c2: unpriced (5_500 tokens)
+    c1_usd = (210_000 * 18.0 + 1_000 * 72.0) / 1e6
+
+    # Verify step_usd, turn_cost, node_cost (self and rollup), and stats_for_node all agree
+    assert step_usd(root.model, turn1).total == pytest.approx(p1_usd + p2_usd)
+    assert step_usd(root.model, turn2).total == pytest.approx(p3_usd)
+    assert step_usd(root.model, turn2).unpriced_tokens == 10_000
+    assert step_usd(root.model, turn2).unpriced_input == 5_000
+    assert step_usd(root.model, turn2).unpriced_cache_write == 3_000
+    assert step_usd(root.model, turn2).unpriced_output == 2_000
+    assert step_usd(root.model, turn3).total == 0.0
+    assert step_usd(root.model, turn3).unpriced_tokens == 0
+    assert step_usd(root.model, turn4).total == pytest.approx(t4_usd)
+
+    root.current_turn_metrics = TurnMetrics(turn_id="t1")
+    assert turn_cost(root).total == pytest.approx(p1_usd + p2_usd)
+    root.current_turn_metrics = TurnMetrics(turn_id="t2")
+    t2_cost = turn_cost(root)
+    assert t2_cost.total == pytest.approx(p3_usd)
+    assert t2_cost.unpriced_tokens == 10_000
+
+    self_cost = node_cost(root, rollup=False)
+    assert self_cost.total == pytest.approx(p1_usd + p2_usd + p3_usd + t4_usd)
+    assert self_cost.unpriced_tokens == 10_000
+
+    rollup = node_cost(root, rollup=True)
+    stats = stats_for_node(root)
+    assert rollup.total == pytest.approx(self_cost.total + c1_usd)
+    assert stats.cost.total == pytest.approx(rollup.total)
+    assert stats.cost.unpriced_tokens == 15_500
+    assert stats.cost.unpriced_input == 9_000
+    assert stats.cost.unpriced_cache_read == 1_000
+    assert stats.cost.unpriced_cache_write == 3_000
+    assert stats.cost.unpriced_output == 2_500
+
+    # Mid-turn model switch allocated each part's 4 token counts and dollars to its own model row.
+    claude_a = stats.provider_models["Claude"]["model-a"]
+    claude_b = stats.provider_models["Claude"]["model-b"]
+    claude_free = stats.provider_models["Claude"]["model-free"]
+    assert claude_a.tokens.total == 85_000 + 121_000
+    assert claude_a.cost.total == pytest.approx(p1_usd + p3_usd)
+    assert claude_b.tokens.total == 82_000 + 110_000
+    assert claude_b.cost.total == pytest.approx(p2_usd + t4_usd)
+    assert claude_free.tokens.total == 15_000
+    assert claude_free.cost.total == 0.0
+    assert claude_free.cost.unpriced_tokens == 0
+    assert pricing_state(claude_free.tokens.total, claude_free.cost.unpriced_tokens) == "known"
+
+    # Large-context steps counted per request (only c1 has >200k prompt tokens).
+    assert stats.large_context_steps == 1
+    assert stats.thinking_tokens == 300
+
+    # Exact reconciliation across speed rows and model rows before rounding.
+    assert set(stats.by_speed) == {"standard", "fast", "ultrafast"}
+    assert sum(u.cost.total for u in stats.by_speed.values()) == pytest.approx(stats.cost.total)
+    assert sum(u.cost.input for u in stats.by_speed.values()) == pytest.approx(stats.cost.input)
+    assert sum(u.cost.cache_read for u in stats.by_speed.values()) == pytest.approx(stats.cost.cache_read)
+    assert sum(u.cost.cache_write for u in stats.by_speed.values()) == pytest.approx(stats.cost.cache_write)
+    assert sum(u.cost.output for u in stats.by_speed.values()) == pytest.approx(stats.cost.output)
+    assert sum(u.cost.unpriced_tokens for u in stats.by_speed.values()) == stats.cost.unpriced_tokens
+    assert sum(u.tokens.total for u in stats.by_speed.values()) == stats.tokens.total
+    assert stats.by_speed["standard"].cost.total == pytest.approx(p1_usd + t4_usd)
+    assert stats.by_speed["fast"].cost.total == pytest.approx(p3_usd)
+    assert stats.by_speed["ultrafast"].cost.total == pytest.approx(p2_usd + c1_usd)
+
+    # Provider filtering agrees with provider-specific speed cells.
+    claude_only = filter_period_stats(stats, "claude")
+    codex_only = filter_period_stats(stats, "codex")
+    assert set(claude_only.by_speed) == {"standard", "fast", "ultrafast"}
+    assert set(codex_only.by_speed) == {"standard", "ultrafast"}
+    assert claude_only.by_speed["ultrafast"].cost.total == pytest.approx(p2_usd)
+    assert codex_only.by_speed["ultrafast"].cost.total == pytest.approx(c1_usd)
+    assert codex_only.by_speed["standard"].cost.unpriced_tokens == 5_500
+
+
+def test_store_usage_report_speed_reconciliation_and_hour_pricing_states(tmp_path, rate_catalog_writer):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import (
+        build_store_usage_report,
+        filter_period_stats,
+        period_spark_unpriced,
+        pricing_state,
+    )
+
+    rate_catalog_writer(_tiered_speed_catalog())
+
+    store = TelemetryStore(tmp_path / "speed-reconcile.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:main", "claude", "c-main", model="model-a"),
+        SessionRecord("codex:child", "codex", "x-child", model="model-b"),
+        SessionRecord("codex:free", "codex", "x-free", model="model-free"),
+    ])
+    store.replace_t3_graph(
+        [
+            {"thread_id": "root", "title": "Root"},
+            {"thread_id": "child", "title": "Child", "parent_thread_id": "root"},
+        ],
+        [
+            {"session_key": "claude:main", "thread_id": "root"},
+            {"session_key": "codex:child", "thread_id": "child"},
+        ],
+    )
+
+    # NOW is 2026-11-04 20:00 America/Los_Angeles
+    h18 = datetime(2026, 11, 4, 18, 15, tzinfo=ZONE)
+    h19 = datetime(2026, 11, 4, 19, 15, tzinfo=ZONE)
+    h20 = datetime(2026, 11, 4, 20, 0, tzinfo=ZONE)
+    yest = datetime(2026, 11, 3, 15, 0, tzinfo=ZONE)
+
+    store.upsert_steps([
+        # Hour 18: unpriced-only bucket (Claude unknown model)
+        StepRecord("claude:main", "e18", utc_iso(h18), model="mystery-x", input_tokens=1_000, output_tokens=500, speed="fast"),
+        # Hour 19: two priced requests with different speeds and 1h cache writes
+        StepRecord(
+            "claude:main", "e19a", utc_iso(h19), model="model-a",
+            input_tokens=50_000, cache_read_tokens=10_000, cache_creation_tokens=10_000, output_tokens=2_000,
+            speed=None, cache_write_1h=4_000,
+        ),
+        StepRecord(
+            "codex:child", "e19b", utc_iso(h19), model="model-b",
+            input_tokens=20_000, cache_read_tokens=5_000, cache_creation_tokens=0, output_tokens=1_000,
+            speed="ultrafast",
+        ),
+        # Hour 20 (latest hour): mix of $0 free (Codex) and unpriced (Claude) -> partial overall, known Codex, all_unpriced Claude
+        StepRecord("codex:free", "e20a", utc_iso(h20), model="model-free", input_tokens=0, cache_read_tokens=3_000, output_tokens=0, speed="standard"),
+        StepRecord("claude:main", "e20b", utc_iso(h20), model="mystery-y", input_tokens=2_000, output_tokens=1_000, speed="fast"),
+        # Yesterday (offset -1): fast Claude request
+        StepRecord("claude:main", "eyest", utc_iso(yest), model="model-a", input_tokens=10_000, output_tokens=1_000, speed="fast"),
+    ])
+
+    report = build_store_usage_report(store, NOW)
+
+    # UsageStep preserves source speed (None vs recorded) and cache_write_1h.
+    by_counts = {s.counts: s for s in report.steps}
+    step_19a = by_counts[(50_000, 10_000, 10_000, 2_000)]
+    assert step_19a.speed is None
+    assert step_19a.cache_write_1h == 4_000
+    step_19b = by_counts[(20_000, 5_000, 0, 1_000)]
+    assert step_19b.speed == "ultrafast"
+
+    # Independent arithmetic for priced steps
+    e19a_usd = (50_000 * 2.0 + 10_000 * 0.2 + 6_000 * 2.5 + 4_000 * 4.0 + 2_000 * 10.0) / 1e6
+    e19b_usd = (20_000 * 6.0 + 5_000 * 0.6 + 1_000 * 24.0) / 1e6
+    eyest_usd = (10_000 * 4.0 + 1_000 * 20.0) / 1e6
+
+    # Reconcile across periods, offsets, and provider filters before rounding.
+    for key, offset in (("today", 0), ("today", -1), ("week", 0), ("24h", 0), ("lifetime", 0)):
+        p = report.period(key, offset, "all")
+        assert sum(u.cost.total for u in p.stats.by_speed.values()) == pytest.approx(p.stats.cost.total)
+        assert (
+            p.stats.cost.input + p.stats.cost.cache_read + p.stats.cost.cache_write + p.stats.cost.output
+        ) == pytest.approx(p.stats.cost.total)
+        assert sum(t.cost.total for t in p.threads) == pytest.approx(p.stats.cost.total)
+        assert sum(t.cost.unpriced_tokens for t in p.threads) == p.stats.cost.unpriced_tokens
+        assert sum(sum(b.values()) for b in p.unpriced_buckets) == p.stats.cost.unpriced_tokens
+        assert sum(sum(b.values()) for b in p.scope_unpriced_buckets) == p.stats.cost.unpriced_tokens
+
+        for prov in ("claude", "codex"):
+            filtered = filter_period_stats(p.stats, prov)
+            direct = report.period(key, offset, prov).stats
+            assert set(filtered.by_speed) == set(direct.by_speed)
+            for tier in filtered.by_speed:
+                assert filtered.by_speed[tier].tokens == direct.by_speed[tier].tokens
+                assert filtered.by_speed[tier].cost.total == pytest.approx(direct.by_speed[tier].cost.total)
+                assert filtered.by_speed[tier].cost.unpriced_tokens == direct.by_speed[tier].cost.unpriced_tokens
+
+    # Lifetime stats agree with lifetime period across providers
+    for prov in ("all", "claude", "codex"):
+        fl = filter_period_stats(report.lifetime_stats, prov)
+        pl = report.period("lifetime", 0, prov).stats
+        assert set(fl.by_speed) == set(pl.by_speed)
+        for tier in fl.by_speed:
+            assert fl.by_speed[tier].cost.total == pytest.approx(pl.by_speed[tier].cost.total)
+            assert fl.by_speed[tier].tokens == pl.by_speed[tier].tokens
+
+    today = report.periods["today"]
+    assert today.stats.cost.total == pytest.approx(e19a_usd + e19b_usd)
+    assert report.period("today", -1).stats.cost.total == pytest.approx(eyest_usd)
+
+    # Chart bucket pricing states distinguish all-unpriced, partial, and known zero.
+    states_all = today.bucket_pricing_states("provider", "all")
+    assert states_all[17] == "known"          # empty bucket -> known zero
+    assert states_all[18] == "all_unpriced"   # unpriced-only bucket
+    assert states_all[19] == "known"          # fully priced bucket
+    assert states_all[20] == "partial"        # $0 free + unpriced mix -> partial!
+
+    states_claude = today.bucket_pricing_states("provider", "claude")
+    assert states_claude[18] == "all_unpriced"
+    assert states_claude[20] == "all_unpriced"
+
+    states_codex = today.bucket_pricing_states("provider", "codex")
+    assert states_codex[20] == "known"        # $0 free model is known $0, not unpriced!
+
+    spark_unp = period_spark_unpriced(today, NOW, "all")
+    assert spark_unp[18] == 1_500
+    assert spark_unp[19] == 0
+    assert spark_unp[20] == 3_000
+    assert spark_unp[21] is None
+
+    # Latest hour summary distinguishes all-unpriced, partial, and known $0.
+    hr_all = report.hour_summary(NOW, measure="usd", provider="all")
+    assert hr_all.value == 0.0
+    assert (hr_all.tokens, hr_all.unpriced_tokens) == (6_000, 3_000)
+    assert hr_all.pricing_state == "partial"
+
+    hr_claude = report.hour_summary(NOW, measure="usd", provider="claude")
+    assert hr_claude.value == 0.0
+    assert (hr_claude.tokens, hr_claude.unpriced_tokens) == (3_000, 3_000)
+    assert hr_claude.pricing_state == "all_unpriced"
+
+    hr_codex = report.hour_summary(NOW, measure="usd", provider="codex")
+    assert hr_codex.value == 0.0
+    assert (hr_codex.tokens, hr_codex.unpriced_tokens) == (3_000, 0)
+    assert hr_codex.pricing_state == "known"
+
+    # Total pricing_state edge cases
+    assert pricing_state(0, 0) == "known"
+    assert pricing_state(100, 0) == "known"
+    assert pricing_state(100, 100) == "all_unpriced"
+    assert pricing_state(100, 40) == "partial"
+
+    store.close()
