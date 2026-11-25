@@ -183,6 +183,30 @@ def test_thread_settings_applied_service_tier_without_turn_id_and_resume(tmp_pat
     assert resumed.sessions[0].speed == "standard"
 
 
+def test_thread_settings_without_service_tier_resets_to_standard(tmp_path):
+    path = tmp_path / "rollout-tier-reset.jsonl"
+
+    def usage(event_id):
+        return line("token_usage_record", {"response_id": event_id, "usage": {"input_tokens": 7}})
+
+    path.write_bytes(
+        line("session_meta", {"id": "session-id"})
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}})
+        + usage("fast-1")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": None}})
+        + usage("null-tier")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}})
+        + usage("fast-2")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"model": "gpt-6.2-sol"}})
+        + usage("absent-tier")
+    )
+    result = parse_codex_file(path)
+    assert [(s.event_id, s.speed) for s in result.steps] == [
+        ("fast-1", "fast"), ("null-tier", "standard"), ("fast-2", "fast"), ("absent-tier", "standard"),
+    ]
+    assert result.sessions[0].speed == "standard"
+
+
 def test_codex_item_started_completed_parallel_error_and_replay_convergence(tmp_path):
     from t3_telemetry.store import TelemetryStore
 

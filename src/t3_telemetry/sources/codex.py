@@ -157,9 +157,9 @@ def parse_codex_file(
             if event_type == "thread_settings_applied":
                 thread_settings = payload.get("thread_settings")
                 if isinstance(thread_settings, dict):
+                    # T3 bills a missing, null or default tier as standard (Standard sends no service_tier).
                     tier = normalize_speed(thread_settings.get("service_tier"))
-                    if tier is not None:
-                        speed = session.speed = tier
+                    speed = session.speed = tier if tier in ("fast", "ultrafast") else "standard"
                 continue
             turn_id = payload.get("turn_id")
             if not isinstance(turn_id, str) or not turn_id:
