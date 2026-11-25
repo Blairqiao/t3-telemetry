@@ -85,7 +85,9 @@ def test_overview_geometry_and_graph_growth():
             assert any("Providers & models" in line for line in text)
             assert any("About" in line for line in text)
             assert ("About" in usage_heading) == (width >= 76)
-            assert any(thread.updated_at in line for line in text)
+            # About says how long ago the agent was active, never a raw ISO timestamp.
+            assert any("active " in line for line in text)
+            assert not any(thread.updated_at in line for line in text)
             graph_start = next(i for i, line in enumerate(text) if "Context" in line and line.startswith("╭"))
             provider_start = next(i for i, line in enumerate(text) if "Providers & models" in line)
             graph_heights.append(provider_start - graph_start)
@@ -265,7 +267,7 @@ def test_session_screens_cache_warmth_and_rewrites():
     # 5. Field order: empty and unpriced nodes have Steps before Context; priced has cache after Context
     empty_node = node("EmptyNode")
     empty_lines = [line.plain for line in _about_lines(empty_node, 60, now=now)]
-    assert next(i for i, l in enumerate(empty_lines) if "Steps" in l) < next(i for i, l in enumerate(empty_lines) if "Context" in l)
+    assert next(i for i, l in enumerate(empty_lines) if "steps" in l) < next(i for i, l in enumerate(empty_lines) if "Context" in l)
     assert not any("Cache" in l for l in empty_lines)
 
     unpriced_node = node("UnpricedNode")
@@ -274,11 +276,11 @@ def test_session_screens_cache_warmth_and_rewrites():
     unpriced_node.steps = [ModelStep(step_index=1, input_tokens=100, completed_at=now.isoformat())]
     unpriced_node.combined_steps = unpriced_node.steps
     unpriced_lines = [line.plain for line in _about_lines(unpriced_node, 60, now=now)]
-    assert next(i for i, l in enumerate(unpriced_lines) if "Steps" in l) < next(i for i, l in enumerate(unpriced_lines) if "Context" in l)
+    assert next(i for i, l in enumerate(unpriced_lines) if "steps" in l) < next(i for i, l in enumerate(unpriced_lines) if "Context" in l)
     assert not any("Cache" in l for l in unpriced_lines)
 
     priced_lines = [line.plain for line in warm_lines]
-    steps_idx = next(i for i, l in enumerate(priced_lines) if "Steps" in l)
+    steps_idx = next(i for i, l in enumerate(priced_lines) if "steps" in l)
     ctx_idx = next(i for i, l in enumerate(priced_lines) if "Context" in l)
     cache_idx = next(i for i, l in enumerate(priced_lines) if "Cache warm" in l)
     assert steps_idx < ctx_idx < cache_idx
@@ -400,7 +402,7 @@ def test_subagents_tab_pins_own_usage_that_reconciles_with_rollup_header():
         head = next(line for line in lines if "Steps" in line)
         assert head.index("Mix") < head.index("Total") < head.index("Hit %")
         # Running is a distinct count; direct vs recursive counts are labeled.
-        assert "Subagents 2 direct/3 total · 2 running" in panel.title.plain
+        assert "Subagents 2 direct · 3 total · 2 running" in panel.title.plain
         assert "● 1 running" in rows[0] and "(+1 sub)" in rows[0]
 
 

@@ -2392,6 +2392,10 @@ def _inspector_breakdown_lines(tokens, cost, measure: str, width: int) -> list[T
             *_kind_legend_lines(values, measure, width, detailed=False, marker="■", cost=cost, tokens=tokens)]
 
 
+# Page headers (Overview, Usage, Quota, Session) separate their parts the same way.
+HEADER_SEP = "  ·  "
+
+
 def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: str, width: int, now: datetime) -> Text:
     """Render the session identity strip with its date at the right edge."""
     width = max(0, width)
@@ -2417,7 +2421,7 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     optional = [status] + ([running_subs] if running_subs.plain else []) + [total, pill]
     def size() -> int:
         parts = [prefix] + ([crumb] if crumb.plain else []) + [part for part in optional if part.plain] + [date]
-        return sum(part.cell_len for part in parts) + max(0, len(parts) - 1) * 3
+        return sum(part.cell_len for part in parts) + max(0, len(parts) - 1) * len(HEADER_SEP)
     while size() > width and optional:
         optional.pop()
     if size() > width and crumb.plain:
@@ -2434,7 +2438,7 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     result = Text(no_wrap=True)
     for part in parts:
         if result.plain:
-            result.append(" · ", style="dim")
+            result.append(HEADER_SEP, style="dim")
         result.append_text(part)
     if result.cell_len + date.cell_len + 1 <= width:
         result.append(" " * (width - result.cell_len - date.cell_len))
@@ -2509,14 +2513,14 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     info.append(f" · steps {child.rollup_metrics.step_count} · {format_duration(child.rollup_metrics.duration_seconds)}", style="dim")
     if child.rollup_metrics.active_subagents > 0:
         info.append(" · ", style="dim")
-        info.append(f"{child.rollup_metrics.active_subagents} running", style="bold bright_green")
+        info.append(f"● {child.rollup_metrics.active_subagents} running", style="bold bright_green")
     direct_count = len(child.subagents)
     total_desc = child.rollup_metrics.total_subagents
     if total_desc > 0:
         if direct_count != total_desc:
-            info.append(f" · {direct_count} direct, {total_desc} total", style="dim")
+            info.append(f" · {direct_count} direct · {total_desc} total", style="dim")
         else:
-            info.append(f" · {direct_count} sub", style="dim")
+            info.append(f" · {subagent_count(direct_count)}", style="dim")
     stats = stats_for_node(child)
     content = [title, model, info, reasoning_line(child.model, child.thinking_level), Text("")]
     content.extend(_inspector_breakdown_lines(stats.tokens, stats.cost, measure, iw))
@@ -3477,7 +3481,7 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
         ("Whole chat · this agent",
          amount(node.self_metrics.total_tokens, node_cost(node, rollup=False) if usd else None),
          format_duration(node.self_metrics.duration_seconds)),
-        (f"Chat + subagents (+{n_sub} subs)" if n_sub > 0 else "Chat + subagents",
+        (f"Chat + subagents (+{subagent_count(n_sub)})" if n_sub > 0 else "Chat + subagents",
          amount(node.rollup_metrics.total_tokens, node_cost(node) if usd else None),
          format_duration(node.rollup_metrics.duration_seconds)),
     ]

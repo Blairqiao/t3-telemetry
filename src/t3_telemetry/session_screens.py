@@ -52,6 +52,8 @@ from t3_telemetry.ui import (
     model_provider_line,
     reasoning_line,
     format_tokens,
+    format_ago,
+    CHART_AQUA,
     build_action_detail_lines,
     build_activity_table,
     build_provider_model_table,
@@ -283,7 +285,7 @@ def _subagents_tab_body(
         box_title.append(f" ({direct_count} direct · {total_desc} total)", style="dim")
     if running_desc > 0:
         box_title.append(" · ", style="dim")
-        box_title.append(f"{running_desc} running", style="bold bright_green")
+        box_title.append(f"● {running_desc} running", style="bold bright_green")
     listing = boxed(content, list_w, title=box_title, note=note, focused=True, height=list_h)[:list_h]
     if not inspector_h:
         return listing
@@ -353,11 +355,15 @@ def _about_lines(
     level = reasoning_line(node.model, node.thinking_level)
     status = Text()
     status.append(node.status.upper(), style=get_status_style(node.status))
-    status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")
+    running = node.status == "running"
+    updated = _parse_iso(node.updated_at)
+    ago = "now" if running else (format_ago(updated, now or datetime.now(timezone.utc)) if updated else "unknown")
+    status.append(" · ", style="dim")
+    status.append(f"active {ago}", style=CHART_AQUA if running else "dim")
     limit = node.context_limit or node.context_max_tokens
     used = format_tokens(node.context_used_tokens)
     context = f"Context {used} / {format_tokens(limit)} tok ({node.context_pct:.0f}%)" if limit else f"Context {used} tok / unknown"
-    steps = Text(f"Steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}")
+    steps = Text(f"steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}", style="dim")
     fields = [model, level, status, steps, Text(context)]
     snap = node_cache_snapshot(node, cache_history)
     if snap is not None:
@@ -366,6 +372,16 @@ def _about_lines(
         fields.extend(format_session_cache_lines(est, width))
     console = Console(width=width)
     return [line for field in fields for line in field.wrap(console, width)]
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _overview_body(
@@ -476,7 +492,7 @@ def session_frame(
         total_desc = node.rollup_metrics.total_subagents
         running_desc = node.rollup_metrics.active_subagents
         if total_desc > 0 and direct_count != total_desc:
-            sub_label = f"Subagents {direct_count} direct/{total_desc} total"
+            sub_label = f"Subagents {direct_count} direct · {total_desc} total"
         else:
             sub_label = f"Subagents {direct_count}"
         if running_desc > 0:
