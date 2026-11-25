@@ -212,10 +212,10 @@ def test_period_reasoning_report_matches_historical_model_row_and_clips_crossing
     assert (rolling.total_steps, rolling.unlabeled_steps, high.sum_output) == (6, 1, 330)
 
 
-def render(report, width, unit):
+def render(report, width, unit, *, measure="tokens"):
     out = io.StringIO()
     console = Console(file=out, width=width)
-    for item in render_reasoning_report(report, width, unit=unit):
+    for item in render_reasoning_report(report, width, unit=unit, measure=measure):
         console.print(item)
     return out.getvalue()
 
@@ -258,10 +258,11 @@ def test_reasoning_report_keeps_each_row_on_one_line(store, width):
         step("low", "low", 13_100, thinking_tokens=3_000, input_tokens=880_000),
     ])
     output = render(build_reasoning_report(store, NOW), width, "turn")
+    assert "Think" not in output and "Est. $" not in output
     rows = [line for line in output.splitlines()[1:] if "×" in line or "(base)" in line]
     assert len(rows) == 3
-    assert all(line.count("×") in (0, 4 if width < 115 else 5) for line in rows)
-    assert ("Steps/t" in output) == (width >= 140)  # dropped at 100 so outlier rows fit
+    assert all(line.count("×") in (0, 2 if width < 115 else 3) for line in rows)
+    assert "Steps/t" in output
 
 
 def test_reasoning_report_empty_and_ungrouped_messages(store):
@@ -345,7 +346,9 @@ def test_reasoning_report_prices_fast_1h_free_absent_and_mixed_samples(store):
     assert abs_high.output_ratio == pytest.approx(2.0)
 
     rendered = render(report, 140, "turn")
-    assert "unpriced" in rendered
+    assert "Think" not in rendered and "Est. $" not in rendered
+    rendered_usd = render(report, 140, "turn", measure="usd")
+    assert "unpriced" in rendered_usd
 
 
 def test_reasoning_report_mixed_pricing_excludes_cost_ratio_and_marks_partial(store):
@@ -385,4 +388,6 @@ def test_reasoning_report_mixed_pricing_excludes_cost_ratio_and_marks_partial(st
     assert med.unpriced_tokens + high.unpriced_tokens == usage_report.lifetime_stats.cost.unpriced_tokens
 
     rendered = render(report, 140, "turn")
-    assert "$0.002+" in rendered
+    assert "Think" not in rendered and "Est. $" not in rendered
+    rendered_usd = render(report, 140, "turn", measure="usd")
+    assert "$0.002+" in rendered_usd

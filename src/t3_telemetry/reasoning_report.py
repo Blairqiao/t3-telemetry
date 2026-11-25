@@ -335,9 +335,18 @@ def _metric(value: str, ratio: float | None, *, baseline: bool, compact: bool) -
     return cell
 
 
+def _format_level_cost(cost: float, stats: LevelStats) -> str:
+    if stats.unpriced_samples > 0 and stats.priced_samples == 0:
+        return "unpriced"
+    cost_text = f"${cost:.2g}" if 0 < cost < 0.01 else format_usd(cost)
+    if stats.unpriced_samples > 0:
+        cost_text = f"{cost_text}+"
+    return cost_text
+
+
 def _row_cells(
     model: ModelReasoningComparison, index: int, stats: LevelStats,
-    *, show_steps: bool, show_median: bool, compact: bool,
+    *, show_steps: bool, show_median: bool, compact: bool, measure: str = "tokens",
 ) -> list[Text]:
     baseline = stats.level == model.baseline_level
     label = Text(stats.level, style="bold cyan" if baseline else "")
@@ -350,29 +359,26 @@ def _row_cells(
     cells = [Text(model.model if index == 0 else ""), label, count]
     if show_steps:
         cells.append(Text(f"{stats.avg_steps_per_sample:.1f}"))
-    metrics = [
-        (format_tokens(stats.mean_thinking), stats.thinking_ratio),
-        (format_tokens(stats.mean_output), stats.output_ratio),
-    ]
-    if show_median:
-        metrics.append((format_tokens(stats.median_output), stats.median_output_ratio))
-    if stats.unpriced_samples > 0 and stats.priced_samples == 0:
-        cost_text = "unpriced"
+    if measure == "usd":
+        metrics: list[tuple[str, float | None]] = [
+            (_format_level_cost(stats.mean_output_cost, stats), None),
+        ]
+        if show_median:
+            metrics.append((_format_level_cost(stats.median_output_cost, stats), None))
+        metrics.append((_format_level_cost(stats.mean_cost, stats), stats.cost_ratio))
     else:
-        cost = stats.mean_cost
-        cost_text = f"${cost:.2g}" if 0 < cost < 0.01 else format_usd(cost)
-        if stats.unpriced_samples > 0:
-            cost_text = f"{cost_text}+"
-    metrics.extend([
-        (format_tokens(stats.mean_total), stats.total_ratio),
-        (cost_text, stats.cost_ratio),
-    ])
+        metrics = [
+            (format_tokens(stats.mean_output), stats.output_ratio),
+        ]
+        if show_median:
+            metrics.append((format_tokens(stats.median_output), stats.median_output_ratio))
+        metrics.append((format_tokens(stats.mean_total), stats.total_ratio))
     cells.extend(_metric(value, ratio, baseline=baseline, compact=compact) for value, ratio in metrics)
     return cells
 
 
 def _provider_table(
-    family: str, models: list[ModelReasoningComparison], width: int, *, per_turn: bool,
+    family: str, models: list[ModelReasoningComparison], width: int, *, per_turn: bool, measure: str = "tokens",
 ) -> Table:
     model_width = max(5, min(max(len(model.model) for model in models), width // 4, 28))
     level_width = max(
@@ -381,6 +387,8 @@ def _provider_table(
     )
     level_width = max(5, min(level_width, width // 5, 20))
     count_header = "Turns" if per_turn else "Steps"
+    out_header = "Output $" if measure == "usd" else "Output"
+    tot_header = "Est. $" if measure == "usd" else "Total"
 
     # Width caps from the spec, then drop the redundant percent first, then the
     # median and steps columns, until every row fits on one line.
@@ -391,10 +399,10 @@ def _provider_table(
         )
     )
     for show_steps, show_median, compact in layouts:
-        headers = [count_header] + (["Steps/t"] if show_steps else []) + ["Think", "Output"]
-        headers += (["Med. Out"] if show_median else []) + ["Total", "Est. $"]
+        headers = [count_header] + (["Steps/t"] if show_steps else []) + [out_header]
+        headers += (["Med. Out"] if show_median else []) + [tot_header]
         rows = [
-            _row_cells(model, index, stats, show_steps=show_steps, show_median=show_median, compact=compact)
+            _row_cells(model, index, stats, show_steps=show_steps, show_median=show_median, compact=compact, measure=measure)
             for model in models for index, stats in enumerate(model.levels)
         ]
         widths = [
@@ -417,7 +425,7 @@ def _provider_table(
 
 
 def render_reasoning_report(
-    report: ReasoningReport, width: int, *, unit: str = "turn",
+    report: ReasoningReport, width: int, *, unit: str = "turn", measure: str = "tokens",
 ) -> list[RenderableType]:
     window = "all time" if report.days is None else f"last {report.days} days"
     header = Text(f"Reasoning level comparison (baseline: {report.baseline_level} = 1.00×)", style="bold")
@@ -445,7 +453,7 @@ def render_reasoning_report(
             result.append(Text(message, style="dim"))
         for family, group in groupby(models, key=lambda model: model.family):
             provider_models = list(group)
-            result.append(_provider_table(family, provider_models, width, per_turn=per_turn))
+            result.append(_provider_table(family, provider_models, width, per_turn=per_turn, measure=measure))
         low_samples |= any(stats.samples < LOW_SAMPLE_THRESHOLD for model in models for stats in model.levels)
 
     if low_samples:
