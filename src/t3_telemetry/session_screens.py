@@ -37,6 +37,9 @@ from t3_telemetry.ui import (
     SELECTED_ROW_STYLE,
     _kind_values_of,
     _period_metric_cells,
+    USAGE_METRICS,
+    fit_usage_columns,
+    subagent_count,
     kind_bar_line,
     activity_range_label,
     activity_preview_lines,
@@ -104,11 +107,17 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     return _fit(title, width)
 
 
-# (metric cell key, compact header) in the shared usage-row order.
-_CHILD_DETAIL_COLUMNS = (("Cache hit", "Hit"), ("Cache write", "Write"), ("Uncached", "Uncached"),
-                         ("Output", "Out"), ("Hit %", "Hit %"))
-_CHILD_MIX_WIDTH = 8
 _CHILD_NAME_MIN = 24
+_CHILD_NAME_MAX = 36
+
+
+def _unit_note(measure: str) -> str:
+    """Box-note suffix naming the unit of every usage column, as the Chats list does."""
+    return " · est. $" if measure == "usd" else " · tokens"
+
+
+def _row_pill(node: ThreadTelemetryNode) -> Text:
+    return model_pill(node.model, family_label(node.provider or provider_key(node.driver, node.provider_instance_id)))
 
 
 def _unit_usage(metrics, cost) -> tuple[TokenBreakdown, Any]:
@@ -122,67 +131,27 @@ def _unit_usage(metrics, cost) -> tuple[TokenBreakdown, Any]:
     return tokens, cost
 
 
-def _child_columns(width: int) -> tuple[bool, bool, bool]:
-    """(model, mix, detail) columns that fit.
-
-    The name, total, steps and time always show. Detail columns go as a group first,
-    then Mix, then the model.
-    """
-    show_detail = width >= 100
-    show_mix = width >= 64
-    show_model = width >= (116 if show_detail else 46)
-    return show_model, show_mix, show_detail
-
-
-def _child_row_cells(title: Text, model_cell, tokens: TokenBreakdown, cost, measure: str, metrics,
-                     columns: tuple[bool, bool, bool]) -> list[Any]:
-    show_model, show_mix, show_detail = columns
-    metric_cells = _period_metric_cells(tokens, cost, measure)
-    cells: list[Any] = [title]
-    if show_model:
-        cells.append(model_cell)
-    if show_mix:
-        cells.append(kind_bar_line(_kind_values_of(tokens, cost, measure), _CHILD_MIX_WIDTH))
-    cells.append(metric_cells["Total"])
-    if show_detail:
-        cells.extend(metric_cells[key] for key, _ in _CHILD_DETAIL_COLUMNS)
-    cells.extend([str(metrics.step_count), format_duration(metrics.duration_seconds)])
-    return cells
-
-
 def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, show_header: bool, focused: bool, width: int, range_label: str, measure: str = "tokens") -> Table:
     """This agent's own usage, pinned, above one row per immediate child's subtree.
 
     Every row uses the selected unit, so the pinned row plus all child rows add up
-    to the session header's rollup total. Only child rows are selectable.
+    to the session header's rollup total. Only child rows are selectable. Usage
+    columns follow the same cascade as the Usage page and Activity tables.
     """
     table = Table(box=None, expand=True, padding=(0, 1), show_header=show_header,
                   pad_edge=False, show_edge=False, header_style="dim")
-    columns = _child_columns(width)
-    show_model, show_mix, show_detail = columns
-    table.add_column("", ratio=2, min_width=_CHILD_NAME_MIN if show_detail else None, no_wrap=True, overflow="ellipsis")
-    if show_model:
-        table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
-    if show_mix:
-        table.add_column("Mix", width=_CHILD_MIX_WIDTH, no_wrap=True)
-    table.add_column("Cost" if measure == "usd" else "Tokens", justify="right", no_wrap=True)
-    if show_detail:
-        for _, label in _CHILD_DETAIL_COLUMNS:
-            table.add_column(label, justify="right", no_wrap=True)
-    table.add_column("Steps", justify="right", no_wrap=True)
-    table.add_column("Time", justify="right", no_wrap=True)
-
-    # Pinned exclusive usage of this agent (never selectable).
-    self_title = Text("  ")
-    self_title.append("This agent", style="bold")
-    self_title.append(" (own)", style="dim")
-    tokens, cost = _unit_usage(node.self_metrics, node_cost(node, rollup=False))
-    table.add_row(*_child_row_cells(self_title, model_pill(node.model, node.provider), tokens, cost,
-                                    measure, node.self_metrics, columns), style="dim" if not node.self_metrics.total_tokens else "")
 
     selected_id = screen.selected_child_id
     if selected_id not in [child.thread_id for child in node.subagents] and node.subagents:
         selected_id = node.subagents[0].thread_id
+
+    # (title, model, tokens, cost, metrics, row style) for the pinned row, then each child.
+    self_title = Text("  ")
+    self_title.append("This agent", style="bold")
+    self_title.append(" (own)", style="dim")
+    tokens, cost = _unit_usage(node.self_metrics, node_cost(node, rollup=False))
+    rows = [(self_title, _row_pill(node), tokens, cost, node.self_metrics,
+             "dim" if not node.self_metrics.total_tokens else "")]
     for child in window:
         selected = child.thread_id == selected_id
         highlighted = selected and focused
@@ -195,11 +164,44 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
         if running > 0:
             title.append(f" ● {running} running", style="bold bright_green")
         if total > 0:
-            title.append(f" (+{total} sub)", style="dim")
+            title.append(f" (+{subagent_count(total)})", style="dim")
         tokens, cost = _unit_usage(child.rollup_metrics, node_cost(child, rollup=True))
-        cells = _child_row_cells(title, model_pill(child.model, child.provider), tokens, cost,
-                                 measure, child.rollup_metrics, columns)
-        table.add_row(*cells, style=SELECTED_ROW_STYLE if highlighted else "")
+        rows.append((title, _row_pill(child), tokens, cost, child.rollup_metrics,
+                     SELECTED_ROW_STYLE if highlighted else ""))
+
+    cells = [_period_metric_cells(tokens, cost, measure) for _, _, tokens, cost, _, _ in rows]
+    steps = [str(metrics.step_count) for *_, metrics, _ in rows]
+    times = [format_duration(metrics.duration_seconds) for *_, metrics, _ in rows]
+    tail_w = max(len("Steps"), *(len(v) for v in steps)) + 2 + max(len("Time"), *(len(v) for v in times)) + 2
+    # Names keep room for their running/descendant counts before detail columns appear.
+    name_min = max(_CHILD_NAME_MIN, min(_CHILD_NAME_MAX, max(title.cell_len for title, *_ in rows)))
+    available = width - name_min - 2 - tail_w
+    pills = [pill for _, pill, *_ in rows]
+    model_w = max(pill.cell_len for pill in pills) + 2
+    mix_width, labels, metrics = fit_usage_columns(available - model_w, cells)
+    show_model = len(metrics) == len(USAGE_METRICS)
+    if not show_model:
+        mix_width, labels, metrics = fit_usage_columns(available, cells)
+
+    table.add_column("", ratio=2, min_width=name_min, no_wrap=True, overflow="ellipsis")
+    if show_model:
+        table.add_column("Model", no_wrap=True, overflow="ellipsis")
+    if mix_width:
+        table.add_column("Mix", width=mix_width, no_wrap=True)
+    for label in metrics:
+        table.add_column(labels.get(label, label), justify="right", no_wrap=True)
+    table.add_column("Steps", justify="right", no_wrap=True)
+    table.add_column("Time", justify="right", no_wrap=True)
+
+    for (title, _, tokens, cost, _, style), row_cells, pill, step, time in zip(rows, cells, pills, steps, times):
+        values: list[Any] = [title]
+        if show_model:
+            values.append(pill)
+        if mix_width:
+            values.append(kind_bar_line(_kind_values_of(tokens, cost, measure), mix_width))
+        values.extend(row_cells[label] for label in metrics)
+        values.extend([step, time])
+        table.add_row(*values, style=style)
     return table
 
 
@@ -222,7 +224,7 @@ def _activity_tab_body(
     start = window_start(len(entries), selected, screen.activity_offset, rows)
     screen.activity_offset = start
     window = entries[start:start + rows]
-    note = activity_range_label(start, len(window), len(entries))
+    note = activity_range_label(start, len(window), len(entries)) + _unit_note(nav.measure)
     if entries:
         table = build_activity_table(
             window, selected_id=ids[selected], focused=True, interactive=True,
@@ -263,7 +265,7 @@ def _subagents_tab_body(
     start = window_start(len(children), selected, screen.child_scroll, child_rows)
     screen.child_scroll = start
     window = children[start:start + child_rows]
-    note = activity_range_label(start, len(window), len(children))
+    note = activity_range_label(start, len(window), len(children)) + _unit_note(nav.measure)
     if children:
         # Use the effective selection for both the highlight and inspector.
         table = _child_table(node, screen, window, header > 0, True, table_w, note, nav.measure)

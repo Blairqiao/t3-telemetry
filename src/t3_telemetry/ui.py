@@ -146,6 +146,11 @@ def short_model(model: str | None) -> str:
     return s
 
 
+def subagent_count(n: int) -> str:
+    """'1 sub' / '3 subs': the one short count used wherever descendants are tallied."""
+    return f"{n} sub" if n == 1 else f"{n} subs"
+
+
 def model_pill(model: str | None, family: str | None = None) -> Text:
     """Formatted model badge with provider dot and short model name."""
     style = PROVIDER_STYLES.get(family, CHART_NEUTRAL)
@@ -511,6 +516,8 @@ KIND_LABELS = {"cache_read": "Cache hit", "cache_write": "Cache write", "input":
 KIND_STYLES = {"cache_read": CHART_BLUE, "cache_write": CHART_ORANGE, "output": CHART_AQUA, "input": CHART_YELLOW}
 # One solid glyph so every bar segment shows exactly its kind's text color.
 KIND_GLYPHS = dict.fromkeys(("cache_read", "cache_write", "output", "input"), "█")
+# Color keys (legends, breakdown tables) use one small square; bars use KIND_GLYPHS.
+LEGEND_GLYPH = "■"
 KIND_MEANINGS = {
     "cache_read": "context re-read from cache",
     "cache_write": "new context written to cache",
@@ -694,6 +701,43 @@ _SUMMARY_LEVELS = (
 )
 
 
+USAGE_METRICS = ("Total", *(KIND_LABELS[kind] for kind in KINDS), "Hit %")
+USAGE_SHORT_LABELS = {KIND_LABELS[kind]: _SHORT_KIND_LABELS[kind] for kind in KINDS}
+# (mix width, short labels, metrics), richest first. Every usage table walks the same cascade.
+_USAGE_COLUMN_CASCADE = (
+    (10, False, USAGE_METRICS),
+    (10, True, USAGE_METRICS),
+    (6, True, USAGE_METRICS),
+    (10, False, ("Total", "Hit %")),
+    (6, True, ("Total", "Hit %")),
+    (6, True, ("Total",)),
+    (0, True, ("Total",)),
+)
+
+
+def usage_columns_width(mix_width: int, labels: Mapping[str, str], metrics: Sequence[str],
+                        entries: Sequence[Mapping[str, Text]]) -> int:
+    """Cells the Mix and metric columns take, with the table's 2-cell column padding."""
+    def value_width(label: str) -> int:
+        return max((cells[label].cell_len for cells in entries if cells and label in cells), default=0)
+    mix_col = (mix_width + 2) if mix_width > 0 else 0
+    return mix_col + sum(max(value_width(label), len(labels.get(label, label))) + 2 for label in metrics)
+
+
+def fit_usage_columns(available: int, entries: Sequence[Mapping[str, Text]]) -> tuple[int, dict[str, str], tuple[str, ...]]:
+    """Pick the richest Mix width, header labels and metric columns that fit ``available`` cells.
+
+    ``entries`` are per-row ``_period_metric_cells`` results. Shared by the Usage page,
+    the session Providers & models, Activity and Subagents tables so they shrink alike.
+    """
+    for mix, short, metrics in _USAGE_COLUMN_CASCADE:
+        labels = dict(USAGE_SHORT_LABELS) if short else {}
+        if usage_columns_width(mix, labels, metrics, entries) <= available:
+            return mix, labels, metrics
+    mix, _, metrics = _USAGE_COLUMN_CASCADE[-1]
+    return mix, dict(USAGE_SHORT_LABELS), metrics
+
+
 def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Text]:
     """One line: total and cost, each token kind in its bar color, then hit %.
 
@@ -828,39 +872,14 @@ def build_period_model_table(
               if row.usage is not None and effort and effort_key(row) in effort}
     effort_width = max((cell.cell_len for cell in effort.values()), default=0)
     effort_width = max(effort_width, 5) + 2 if effort else 0
-    kind_labels = [KIND_LABELS[kind] for kind in KINDS]
-    full_metrics = ["Total", *kind_labels, "Hit %"]
-    short_labels = {KIND_LABELS[kind]: _SHORT_KIND_LABELS[kind] for kind in KINDS}
     entries = [_period_metric_cells(row.usage.tokens, row.usage.cost, measure) if row.usage else {} for row in rows]
     marker_width = 2 if selected is not None else 0
     name_width = min(20, max((cell_len(row.label) + marker_width for row in rows), default=4))
-    value_widths = {
-        label: max((cells[label].cell_len for cells in entries if cells), default=0)
-        for label in full_metrics
-    }
-
-    def total_width(mix_w: int, label_map: dict[str, str], metrics: Sequence[str]) -> int:
-        mix_col = (mix_w + 2) if mix_w > 0 else 0
-        cols_w = sum(max(value_widths[label], len(label_map.get(label, label))) + 2 for label in metrics)
-        return name_width + 2 + mix_col + cols_w
-
-    candidates: list[tuple[int, dict[str, str], list[str]]] = [
-        (10, {}, full_metrics),
-        (10, short_labels, full_metrics),
-        (6, short_labels, full_metrics),
-        (10, {}, ["Total", "Hit %"]),
-        (6, short_labels, ["Total", "Hit %"]),
-        (6, short_labels, ["Total"]),
-        (0, short_labels, ["Total"]),
-    ]
-    mix_width, labels, metrics = candidates[-1]
-    for cand_mix, cand_labels, cand_metrics in candidates:
-        if total_width(cand_mix, cand_labels, cand_metrics) <= width:
-            mix_width, labels, metrics = cand_mix, cand_labels, cand_metrics
-            break
+    mix_width, labels, metrics = fit_usage_columns(width - name_width - 2, entries)
+    need = usage_columns_width(mix_width, labels, metrics, entries)
 
     show_mix = mix_width > 0
-    show_effort = bool(effort) and total_width(mix_width, labels, metrics) + effort_width <= width
+    show_effort = bool(effort) and name_width + 2 + need + effort_width <= width
 
     table.add_column("Name", ratio=1, no_wrap=True, overflow="ellipsis")
     if show_mix:
@@ -936,7 +955,7 @@ def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detai
         head, amounts, shares = Text(" " * label_w), Text("Est. $".ljust(label_w) if measure == "usd" else "Tokens".ljust(label_w), style="dim"), Text("Share".ljust(label_w), style="dim")
         for kind in KINDS:
             v = values.get(kind, 0.0)
-            cell = Text(KIND_GLYPHS[kind], style=KIND_STYLES[kind])
+            cell = Text(LEGEND_GLYPH, style=KIND_STYLES[kind])
             cell.append(f" {KIND_LABELS[kind]}", style="bold")
             cell.truncate(cw, overflow="ellipsis")
             head.append(" " * (cw - cell.cell_len))
@@ -965,7 +984,7 @@ def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detai
         pct = share_label(v, total)
         label = KIND_LABELS[kind]
         item = Text()
-        item.append(marker or KIND_GLYPHS[kind], style=KIND_STYLES[kind])
+        item.append(marker or LEGEND_GLYPH, style=KIND_STYLES[kind])
         item.append(f" {label} {pct} {amount}" if amount != "unpriced" else f" {label} unpriced")
         items.append(item)
 
@@ -1650,6 +1669,28 @@ def activity_tokens_cell(entry: ActivityEntry, measure: str = "tokens", model: s
     return format_tokens(entry.total_tokens) + ("~" if approx else "")
 
 
+ACTIVITY_NAME_MIN = 40
+
+
+def _activity_metric_cells(entry: ActivityEntry, measure: str, model: str | None, syncing: bool) -> dict[str, Text]:
+    """Usage-table cells for one activity row; empty for rows without their own usage."""
+    if syncing:
+        return {"Total": Text("syncing…", style="dim")}
+    if entry.is_launch:
+        return {}
+    step = entry.detail
+    if step is None or entry.total_tokens is None or entry.usage_status == "unavailable":
+        dash = Text("—", style="dim")
+        return {label: dash for label in USAGE_METRICS} if step is not None else {"Total": dash}
+    step_tokens = TokenBreakdown()
+    step_tokens.add_step(step)
+    cells = _period_metric_cells(step_tokens, step_usd(step.model or model, step), measure)
+    if entry.usage_provenance == "cumulative_fallback" or entry.usage_status == "partial":
+        cells["Total"] = cells["Total"].copy()
+        cells["Total"].append("~", style="yellow")
+    return cells
+
+
 def build_activity_table(
     entries: list[ActivityEntry],
     *,
@@ -1666,19 +1707,13 @@ def build_activity_table(
     detailed: bool = False,
     width: int = 80,
 ) -> Table:
-    """Compact activity feed: descriptive title, total tokens, duration.
+    """Activity feed: title, then the shared usage columns (Mix, Total, kinds, Hit %), then time.
 
     Shared by the live browser (``interactive`` adds the selection marker and
-    highlight) and the one-shot snapshot.
+    highlight) and the one-shot snapshot. ``detailed`` interactive tables walk the
+    same column cascade as the Usage page and Subagents tables; otherwise only the
+    total and time show.
     """
-    is_detailed = detailed and interactive
-    if is_detailed and width >= 100:
-        mode = "wide"
-    elif is_detailed and 70 <= width < 100:
-        mode = "medium"
-    else:
-        mode = "compact"
-
     if interactive:
         # The section rule above carries the name, range and focus; the header names columns only.
         table = Table(box=None, expand=True, padding=(0, 1), show_header=show_header, pad_edge=False, show_edge=False, header_style="dim")
@@ -1686,41 +1721,42 @@ def build_activity_table(
         table = Table(title=title, box=box_style, expand=True, show_header=show_header)
 
     header = "" if interactive else "Activity"
-    tokens_col = "Cost" if measure == "usd" else "Tokens"
+    cells_by_entry = [_activity_metric_cells(entry, measure, model, syncing) for entry in entries]
+    durations = ["—" if entry.is_launch else format_duration(entry.duration_seconds) for entry in entries]
+    time_w = max([len("Time"), *(len(d) for d in durations)]) + 2
 
-    if mode == "wide":
+    if detailed and interactive:
+        available = width - ACTIVITY_NAME_MIN - 2 - time_w
         distinct_models = {
             entry.detail.model or model
             for entry in entries
             if not entry.is_launch and entry.detail is not None
         }
-        show_model = len(distinct_models) >= 2
-
-        table.add_column(header, ratio=1, no_wrap=True, overflow="ellipsis")
-        if show_model:
-            table.add_column("Model", no_wrap=True)
-        table.add_column("Mix", justify="left", no_wrap=True)
-        table.add_column(tokens_col, justify="right", no_wrap=True)
-        table.add_column("Hit", justify="right", no_wrap=True)
-        table.add_column("Write", justify="right", no_wrap=True)
-        table.add_column("Uncached", justify="right", no_wrap=True)
-        table.add_column("Out", justify="right", no_wrap=True)
-        table.add_column("Hit %", justify="right", no_wrap=True)
-        table.add_column("Time", justify="right", no_wrap=True)
-    elif mode == "medium":
-        table.add_column(header, ratio=1, no_wrap=True, overflow="ellipsis")
-        table.add_column("Mix", justify="left", no_wrap=True)
-        table.add_column(tokens_col, justify="right", no_wrap=True)
-        table.add_column("Time", justify="right", no_wrap=True)
+        model_names = [split_model_reasoning(entry.detail.model or model)[0] or "" if (not entry.is_launch and entry.detail is not None) else ""
+                       for entry in entries]
+        model_w = max((len(name) for name in model_names), default=0) + 2
+        # A mixed-model feed names each row's model while every usage column still fits.
+        show_model = False
+        if len(distinct_models) >= 2:
+            mix_width, labels, metrics = fit_usage_columns(available - model_w, cells_by_entry)
+            show_model = len(metrics) == len(USAGE_METRICS)
+        if not show_model:
+            mix_width, labels, metrics = fit_usage_columns(available, cells_by_entry)
     else:
-        table.add_column(header, ratio=1, no_wrap=True, overflow="ellipsis")
-        table.add_column(tokens_col, justify="right", no_wrap=True)
-        table.add_column("Time", justify="right", no_wrap=True)
+        mix_width, labels, metrics = 0, {}, ("Total",)
+        model_names = [""] * len(entries)
+        show_model = False
 
-    for entry in entries:
-        duration = "—" if entry.is_launch else format_duration(entry.duration_seconds)
-        tokens_str = magnitude_text(activity_tokens_cell(entry, measure, model, syncing))
+    table.add_column(header, ratio=1, no_wrap=True, overflow="ellipsis")
+    if show_model:
+        table.add_column("Model", no_wrap=True)
+    if mix_width:
+        table.add_column("Mix", width=mix_width, no_wrap=True)
+    for label in metrics:
+        table.add_column(labels.get(label, label), justify="right", no_wrap=True)
+    table.add_column("Time", justify="right", no_wrap=True)
 
+    for entry, cells, duration, model_name in zip(entries, cells_by_entry, durations, model_names):
         is_sel = entry.entry_id == selected_id
         highlighted = is_sel and focused
         if interactive:
@@ -1729,63 +1765,20 @@ def build_activity_table(
             title_text.append(entry.title)
         else:
             title_text = Text(entry.title)
-
-        if mode == "wide":
-            if entry.is_launch or entry.detail is None or entry.total_tokens is None or entry.usage_status == "unavailable":
-                model_cell = ""
-                mix_cell = ""
-                cache_hit_cell = "—" if (entry.detail is not None and entry.usage_status == "unavailable") else ""
-                cache_write_cell = "—" if cache_hit_cell else ""
-                uncached_cell = "—" if cache_hit_cell else ""
-                out_cell = "—" if cache_hit_cell else ""
-                hit_pct_cell = "—" if cache_hit_cell else ""
-            else:
-                step = entry.detail
-                step_model = step.model or model
-                model_cell = split_model_reasoning(step_model)[0] or ""
+        row: list[Any] = [title_text]
+        if show_model:
+            row.append(Text(model_name, style="dim"))
+        if mix_width:
+            step = entry.detail
+            if cells and step is not None and "Cache hit" in cells and cells["Cache hit"].plain != "—":
                 step_tokens = TokenBreakdown()
                 step_tokens.add_step(step)
-                step_cost = step_usd(step_model, step)
-                values = _kind_values_of(step_tokens, step_cost, measure)
-                mix_cell = kind_bar_line(values, 8)
-                overall_unpriced = measure == "usd" and pricing_state(step_tokens.total, step_cost.unpriced_tokens) == "all_unpriced"
-
-                def _fmt_step_kind(kind: str) -> Text:
-                    if measure == "usd":
-                        tok = _kind_token_count(step_tokens, kind)
-                        return Text(format_cost_value(getattr(step_cost, kind), tok, step_cost.unpriced_for(kind), zero_as_dash=overall_unpriced))
-                    return magnitude_text(format_tokens(values[kind]))
-
-                cache_hit_cell = _fmt_step_kind("cache_read")
-                cache_write_cell = _fmt_step_kind("cache_write")
-                uncached_cell = _fmt_step_kind("input")
-                out_cell = _fmt_step_kind("output")
-                hit = cache_hit_pct(step_tokens)
-                hit_pct_cell = f"{hit:.0f}%" if hit is not None else "—"
-
-            row_cells = [title_text]
-            if show_model:
-                row_cells.append(model_cell)
-            row_cells.extend([mix_cell, tokens_str, cache_hit_cell, cache_write_cell, uncached_cell, out_cell, hit_pct_cell, duration])
-            table.add_row(*row_cells, style=SELECTED_ROW_STYLE if highlighted else "")
-        elif mode == "medium":
-            if entry.is_launch or entry.detail is None or entry.total_tokens is None or entry.usage_status == "unavailable":
-                mix_cell = ""
+                row.append(kind_bar_line(_kind_values_of(step_tokens, step_usd(step.model or model, step), measure), mix_width))
             else:
-                step = entry.detail
-                step_model = step.model or model
-                step_tokens = TokenBreakdown()
-                step_tokens.add_step(step)
-                step_cost = step_usd(step_model, step)
-                values = _kind_values_of(step_tokens, step_cost, measure)
-                mix_cell = kind_bar_line(values, 6)
-            table.add_row(title_text, mix_cell, tokens_str, duration, style=SELECTED_ROW_STYLE if highlighted else "")
-        else:
-            cells: list[Any] = [title_text, tokens_str, duration]
-            if interactive:
-                table.add_row(*cells, style=SELECTED_ROW_STYLE if highlighted else "")
-            else:
-                table.add_row(*cells)
+                row.append("")
+        row.extend(cells.get(label, "") for label in metrics)
+        row.append(Text(duration, style="dim") if duration == "—" else duration)
+        table.add_row(*row, style=SELECTED_ROW_STYLE if highlighted else "")
 
     if interactive and not entries:
         table.add_row("No recorded activity for this agent.", *([""] * (len(table.columns) - 1)))
@@ -3431,7 +3424,7 @@ def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, w
 
     def row_line(glyph_kind: str, label: str, tokens: str, pct: str, usd: str, note: str = "", style: str = "") -> Text:
         line = Text("  ")
-        line.append(KIND_GLYPHS[glyph_kind] if glyph_kind else " ", style=KIND_STYLES.get(glyph_kind, ""))
+        line.append(LEGEND_GLYPH if glyph_kind else " ", style=KIND_STYLES.get(glyph_kind, ""))
         line.append(" " + label.ljust(label_w), style=style)
         line.append(tokens.rjust(tok_w), style=style)
         line.append("  " + pct.rjust(share_w), style="dim" if style != "dim" else style)

@@ -398,7 +398,7 @@ def test_subagents_tab_pins_own_usage_that_reconciles_with_rollup_header():
             assert "(rollup)" in header.plain and "$" in self_row
         # Header labels: Mix leads the selected-unit breakdown.
         head = next(line for line in lines if "Steps" in line)
-        assert head.index("Mix") < head.index("Cost" if measure == "usd" else "Tokens") < head.index("Hit %")
+        assert head.index("Mix") < head.index("Total") < head.index("Hit %")
         # Running is a distinct count; direct vs recursive counts are labeled.
         assert "Subagents 2 direct/3 total · 2 running" in panel.title.plain
         assert "● 1 running" in rows[0] and "(+1 sub)" in rows[0]
@@ -434,6 +434,6 @@ def test_subagents_table_narrow_keeps_total_and_drops_detail_as_a_group():
         _, _, lines = _frame_lines(parent, nav, height=40, width=width)
         head = next(line for line in lines if "Steps" in line)
         assert ("Mix" in head) == expect_mix
-        assert ("Uncached" in head) == expect_detail and ("Hit %" in head) == expect_detail
-        assert "Tokens" in head
+        assert ("Uncached" in head) == expect_detail
+        assert "Total" in head
         assert all(len(line) <= width for line in lines)
