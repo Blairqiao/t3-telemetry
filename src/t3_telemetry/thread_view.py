@@ -16,6 +16,7 @@ from t3_telemetry.aggregator import (
 )
 from t3_telemetry.context_limits import context_limit_for
 from t3_telemetry.db_t3 import T3StateSnapshot, parse_iso_duration
+from t3_telemetry.live_activity import native_explicit_status
 from t3_telemetry.models import (
     ContextSample, ModelStep, RecordedText, RequestUsage, SubagentLaunch, ThreadTelemetryNode,
     TokenMetricsSummary, ToolCallDetail, TurnItem, TurnMetrics,
@@ -228,13 +229,19 @@ def _build_native_child_node(session_key: str, parent_node: ThreadTelemetryNode,
     sessions, index = ctx["sessions"], ctx["index"]
     index.claim("session", session_key, visited)
     session = sessions[session_key]
-    child_steps, child_fields, child_metrics = _own_data([session_key], ctx, False)
+    store = ctx["store"]
+    explicit = native_explicit_status(
+        store.live_turns_for([session_key]).get(session_key, ()),
+        store.live_items_for([session_key]).get(session_key, ()),
+    )
+    child_status = explicit if explicit in ("running", "failed") else "completed"
+    child_steps, child_fields, child_metrics = _own_data([session_key], ctx, child_status == "running")
     child_model = session.model or next((step.model for step in reversed(child_steps) if step.model), None)
     child = ThreadTelemetryNode(
         thread_id=session.native_id, title=session.title or f"Native subagent {session.native_id[:8]}",
         driver=parent_node.driver, provider_instance_id=parent_node.provider_instance_id,
         provider=session.provider, model=child_model or split_model_reasoning(parent_node.model)[0] or "unknown",
-        status="completed",
+        status=child_status,
         thinking_level=normalize_reasoning_level(session.reasoning_level) or extract_model_reasoning_level(child_model),
         native_id=session.native_id, active_provider_thread_id=session.native_id,
         store_state=parent_node.store_state, steps=child_steps, combined_steps=list(child_steps),
@@ -381,16 +388,27 @@ def _build_session_node(key, ctx, visited, now):
     index = ctx["index"]
     index.claim("session", key, visited)
     session = ctx["sessions"][key]
+    store = ctx["store"]
+    explicit = native_explicit_status(
+        store.live_turns_for([key]).get(key, ()),
+        store.live_items_for([key]).get(key, ()),
+    )
     last = parse_iso_timestamp(session.last_ts)
-    running = last is not None and now.timestamp() - last < RECENT_SECONDS
-    steps, fields, metrics = _own_data([key], ctx, running)
+    if explicit == "running":
+        status = "running"
+    elif explicit in ("completed", "failed"):
+        status = explicit
+    else:
+        running = last is not None and now.timestamp() - last < RECENT_SECONDS
+        status = "running" if running else "idle"
+    steps, fields, metrics = _own_data([key], ctx, status == "running")
     model = session.model or next((step.model for step in reversed(steps) if step.model), None) or "unknown"
     node = ThreadTelemetryNode(
         thread_id=SESSION_PREFIX + key, title=session_title(session, ctx["prompts"].get(key)), driver=session.provider,
         provider_instance_id=None, provider=session.provider,
         model=model,
         thinking_level=normalize_reasoning_level(session.reasoning_level) or extract_model_reasoning_level(model),
-        updated_at=session.last_ts, status="running" if running else "idle",
+        updated_at=session.last_ts, status=status,
         native_id=session.native_id, active_provider_thread_id=session.native_id,
         store_state="syncing" if ctx["syncing"] else "ready", steps=steps, combined_steps=list(steps),
         self_metrics=metrics, rollup_metrics=replace(metrics), **fields,
