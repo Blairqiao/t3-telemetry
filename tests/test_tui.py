@@ -2409,11 +2409,11 @@ def test_footer_line_cost_and_split():
 
     # Period screen with empty stack
     nav = NavigationState(period="week")
-    assert _footer_line(nav, None, 140).plain == "V rolling  A/D period  [/] dates  T now  $ cost  Tab models  W/S move  Esc home  E/Enter open  1-4 provider  M/F models  G split  q quit"
+    assert _footer_line(nav, None, 140).plain == "Tab models  W/S move  A/D period  V rolling  $ cost  [/] dates  E/Enter open  T now  M/F models  G split  1-4 provider  Esc home  q quit"
     nav.measure = "usd"
-    assert _footer_line(nav, None, 140).plain == "V rolling  A/D period  [/] dates  T now  $ tokens  Tab models  W/S move  Esc home  E/Enter open  1-4 provider  M/F models  G split  q quit"
+    assert _footer_line(nav, None, 140).plain == "Tab models  W/S move  A/D period  V rolling  $ tokens  [/] dates  E/Enter open  T now  M/F models  G split  1-4 provider  Esc home  q quit"
     # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  $ cost  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  W/S move  A/D tab  E/Enter open  I inspector  $ cost  5 quota  1-4 provider  q quit"
 
     # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")

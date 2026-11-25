@@ -855,32 +855,44 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         models = "M confident" if nav.quota_expanded else "M all"
         action = "W/S model  E effort" if nav.quota_model_keys else "W/S scroll"
         panel = "Tab panel  " if len(nav.quota_panel_families) > 1 or nav.home_provider != "all" else ""
-        keys = f"{action}  {panel}Esc home  A/D win:{nav.quota_win}  1-4 provider  U {nav.reasoning_unit}  B base:{nav.reasoning_baseline}  {money}  {models}  R refresh  q quit"
+        keys = f"{action}  {panel}A/D win:{nav.quota_win}  U {nav.reasoning_unit}  B base:{nav.reasoning_baseline}  {money}  {models}  R refresh  1-4 provider  Esc home  q quit"
     elif nav.reasoning_view:
         details = "M compact" if nav.reasoning_expanded else "M stats"
-        keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
+        keys = f"W/S scroll  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  Esc back  q quit"
     elif nav.period and not nav.stack:
         mode = ("V roll" if width < 96 else "V rolling") if nav.window_mode == "calendar" else ("V cal" if width < 96 else "V calendar")
         dates = "[/] win" if width < 96 else "[/] dates"
         focus_hint = "Tab threads" if nav.period_focus == "models" else "Tab models"
         models = "M/F fewer models" if nav.period_focus == "models" else "M/F models"
         prov = "1-4 prov" if width < 96 else "1-4 provider"
-        keys = f"{mode}  A/D period  {dates}  T now  {money}  {focus_hint}  W/S move  Esc home  E/Enter open  {prov}  {models}  G split  q quit"
+        keys = f"{focus_hint}  W/S move  A/D period  {mode}  {money}  {dates}  E/Enter open  T now  {models}  G split  {prov}  Esc home  q quit"
     else:
         if nav.home_focus == "usage":
             mode = ("V roll" if width < 96 else "V rolling") if nav.window_mode == "calendar" else ("V cal" if width < 96 else "V calendar")
-            keys = f"Tab chats  E/Enter open  A/D period  {mode}  {money}  5 quota  1-4 provider  q quit"
+            keys = f"Tab chats  A/D period  E/Enter open  {mode}  {money}  5 quota  1-4 provider  q quit"
         else:
-            keys = f"Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  {money}  q quit"
+            keys = f"Tab usage  W/S move  A/D tab  E/Enter open  I inspector  {money}  5 quota  1-4 provider  q quit"
     foot = Text()
     if nav.notice:
         foot.append(nav.notice, style="bold yellow")
         foot.append("  ·  ")
 
     items = keys.split("  ")
+    if not nav.stack:
+        # Every footer ends with how to leave (Esc …, q quit); keep those and drop
+        # the lowest-priority keys before them when the line is too narrow.
+        tail = [item for item in items if item.startswith(("Esc ", "q "))]
+        body = [item for item in items if item not in tail]
+        budget = width - foot.cell_len - sum(len(item) + 2 for item in tail)
+        kept: list[str] = []
+        for item in body:
+            if sum(len(k) + 2 for k in kept) + len(item) > budget:
+                break
+            kept.append(item)
+        items = kept + tail
+        while items and foot.cell_len + sum(len(item) for item in items) + 2 * (len(items) - 1) > width:
+            items.pop()
     for i, item in enumerate(items):
-        if not nav.stack and foot.cell_len + len(item) + (2 if i else 0) > width:
-            break
         if i > 0:
             foot.append("  ")
         parts = item.split(" ", 1)
@@ -1197,7 +1209,7 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
         hour_val = usage.hour_value(now, nav.measure, nav.home_provider)
     else:
         hour_val = 0
-    this_hour_seg.append(format_measure(hour_val, nav.measure))
+    this_hour_seg.append_text(magnitude_text(format_measure(hour_val, nav.measure)))
 
     running_count = 0
     visible = home_roots(home_chats(roots, usage.external if usage else (), getattr(usage, "chat_history", None)), nav.home_provider)

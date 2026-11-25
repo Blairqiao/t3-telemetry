@@ -222,11 +222,11 @@ def test_period_screen_footer_line():
 
     nav = NavigationState(period="week")
     foot = _footer_line(nav, None, 140).plain
-    assert foot == "V rolling  A/D period  [/] dates  T now  $ cost  Tab models  W/S move  Esc home  E/Enter open  1-4 provider  M/F models  G split  q quit"
+    assert foot == "Tab models  W/S move  A/D period  V rolling  $ cost  [/] dates  E/Enter open  T now  M/F models  G split  1-4 provider  Esc home  q quit"
 
     nav.measure = "usd"
     foot_usd = _footer_line(nav, None, 140).plain
-    assert "V rolling  A/D period  [/] dates  T now  $ tokens  Tab models  W/S move  Esc home" in foot_usd
+    assert "V rolling  $ tokens  [/] dates  E/Enter open" in foot_usd
 
     foot_80 = _footer_line(nav, None, 80).plain
     for hint in ("V roll", "A/D period", "[/] win", "$ tokens"):

@@ -489,7 +489,7 @@ def test_home_footer_keys():
 
     # 1. Usage focused at width 140
     nav_usage = NavigationState(home_focus="usage")
-    assert _footer_line(nav_usage, None, 140).plain == "Tab chats  E/Enter open  A/D period  V rolling  $ cost  5 quota  1-4 provider  q quit"
+    assert _footer_line(nav_usage, None, 140).plain == "Tab chats  A/D period  E/Enter open  V rolling  $ cost  5 quota  1-4 provider  q quit"
     foot_usage_80 = _footer_line(nav_usage, None, 80).plain
     for hint in ("A/D period", "V roll", "$ cost"):
         assert hint in foot_usage_80
@@ -497,10 +497,10 @@ def test_home_footer_keys():
     # 2. The inspector toggle is available for side-by-side and stacked layouts.
     nav_t3 = NavigationState(home_focus="threads")
     foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  $ cost  q quit"
+    assert foot_140 == "Tab usage  W/S move  A/D tab  E/Enter open  I inspector  $ cost  5 quota  1-4 provider  q quit"
 
     foot_90 = _footer_line(nav_t3, None, 90).plain
-    assert foot_90 == "Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  $ cost"
+    assert foot_90 == "Tab usage  W/S move  A/D tab  E/Enter open  I inspector  $ cost  5 quota  q quit"
 
 
 

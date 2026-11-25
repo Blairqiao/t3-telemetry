@@ -843,8 +843,9 @@ def test_session_header_segments_and_unicode_truncation():
     assert any(span.style == "bold bright_green" for span in wide.spans)
     short = session_header(node, ["Parent", "Child"], "tokens", 40, now).plain
     assert "Parent" in short and "Total" not in short and "sonnet" not in short
-    long = session_header(node, ["長い親の名前", "子供の名前"], "tokens", 35, now)
-    assert long.cell_len == 35 and "… " in long.plain and "子供の名前" in long.plain
+    long = session_header(node, ["長い親の名前", "子供の名前"], "tokens", 39, now)
+    assert "t3-top  ·  " in long.plain  # the page headers' shared separator
+    assert long.cell_len == 39 and "… " in long.plain and "子供の名前" in long.plain
     # The fixture's steps carry no timestamp, so they have no list price: 'unpriced', never '$0.00'.
     assert "Total unpriced" in session_header(node, ["Child"], "usd", 120, now).plain
     from t3_telemetry.models import ModelStep, ThreadTelemetryNode
