@@ -216,3 +216,56 @@ def test_api_request_reasoning_and_resume(tmp_path, params, level):
     resumed = parse_claude_file(path, first.offset, reasoning_level=level)
     assert full.steps == resumed.steps
     assert resumed.steps[0].reasoning_level == resumed.sessions[0].reasoning_level == level
+
+
+def test_duplicate_claude_message_preserves_speed_and_cache_write_1h(tmp_path):
+    path = tmp_path / "session.jsonl"
+    ts = "2026-11-03T22:08:01Z"
+    path.write_bytes(b"".join(line(entry) for entry in [
+        assistant("m1", ts, {
+            "input_tokens": 10, "cache_creation_input_tokens": 500, "output_tokens": 1,
+            "speed": "priority",
+            "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 400},
+        }, []),
+        assistant("m1", ts, {
+            "input_tokens": 10, "cache_creation_input_tokens": 500, "output_tokens": 25,
+        }, []),
+        assistant("m2", ts, {"input_tokens": 5, "speed": "ultrafast"}, []),
+        assistant("m3", ts, {"input_tokens": 5, "speed": "default"}, []),
+        assistant("m4", ts, {"input_tokens": 5}, []),
+    ]))
+    result = parse_claude_file(path)
+    by_id = {step.event_id: step for step in result.steps}
+    assert (by_id["m1"].speed, by_id["m1"].cache_creation_tokens, by_id["m1"].cache_write_1h, by_id["m1"].output_tokens) == (
+        "fast", 500, 400, 25,
+    )
+    assert by_id["m2"].speed == "ultrafast"
+    assert by_id["m3"].speed == "standard"
+    assert by_id["m4"].speed is None
+
+
+def test_synthetic_claude_one_hour_cache_write_subset(tmp_path):
+    path = tmp_path / "session.jsonl"
+    ts = "2026-11-03T22:08:01Z"
+    path.write_bytes(b"".join(line(entry) for entry in [
+        {"type": "api-request", "timestamp": ts, "params": {"model": "claude-opus-4-6"}},
+        assistant("syn-subset", ts, {
+            "cache_creation_input_tokens": 600,
+            "cache_creation": {"ephemeral_1h_input_tokens": 450, "ephemeral_5m_input_tokens": 150},
+            "speed": "fast",
+        }, [], model="<synthetic>"),
+        assistant("syn-clamped", ts, {
+            "cache_creation_input_tokens": 200,
+            "cache_creation": {"ephemeral_1h_input_tokens": 500},
+        }, [], model="<synthetic>"),
+        assistant("syn-derived", ts, {
+            "cache_creation": {"ephemeral_1h_input_tokens": 300, "ephemeral_5m_input_tokens": 100},
+        }, [], model="<synthetic>"),
+    ]))
+    result = parse_claude_file(path)
+    by_id = {step.event_id: step for step in result.steps}
+    assert (by_id["syn-subset"].model, by_id["syn-subset"].cache_creation_tokens, by_id["syn-subset"].cache_write_1h, by_id["syn-subset"].speed) == (
+        "claude-opus-4-6", 600, 450, "fast",
+    )
+    assert (by_id["syn-clamped"].cache_creation_tokens, by_id["syn-clamped"].cache_write_1h) == (200, 200)
+    assert (by_id["syn-derived"].cache_creation_tokens, by_id["syn-derived"].cache_write_1h) == (400, 300)

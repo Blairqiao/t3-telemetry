@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 
+from t3_telemetry.models import normalize_speed
 from t3_telemetry.reasoning import normalize_reasoning_level
 from t3_telemetry.sources._jsonl import read_jsonl
 from t3_telemetry.store import (
@@ -14,9 +15,11 @@ from t3_telemetry.store import (
 def parse_codex_file(
     path: Path, offset: int = 0, session_id: str | None = None, *,
     model: str | None = None, reasoning_level: str | None = None,
+    speed: str | None = None,
 ) -> ParseResult:
     """Parse complete new records using the saved turn context when resuming."""
     reasoning_level = normalize_reasoning_level(reasoning_level)
+    speed = normalize_speed(speed)
     path = Path(path)
     native_id = session_id or path.stem[-36:]
     session = SessionRecord(session_key=f"codex:{native_id}", provider="codex", native_id=native_id)
@@ -84,6 +87,13 @@ def parse_codex_file(
                 reasoning_level = session.reasoning_level = level
         elif kind == "event_msg":
             event_type = payload.get("type")
+            if event_type == "thread_settings_applied":
+                thread_settings = payload.get("thread_settings")
+                if isinstance(thread_settings, dict):
+                    tier = normalize_speed(thread_settings.get("service_tier"))
+                    if tier is not None:
+                        speed = session.speed = tier
+                continue
             turn_id = payload.get("turn_id")
             if not isinstance(turn_id, str) or not turn_id:
                 continue
@@ -185,9 +195,11 @@ def parse_codex_file(
                 cache_read_tokens=cached, cache_creation_tokens=cache_write,
                 output_tokens=usage.get("output_tokens") or 0,
                 thinking_tokens=usage.get("reasoning_output_tokens") or 0, turn_id=turn_id,
-                reasoning_level=reasoning_level,
+                reasoning_level=reasoning_level, speed=speed,
             ))
             session.model = model
             if reasoning_level is not None:
                 session.reasoning_level = reasoning_level
+            if speed is not None:
+                session.speed = speed
     return ParseResult(sessions=[session], steps=steps, offset=offset, turns=list(turns.values()), items=items)
