@@ -132,3 +132,28 @@ def test_format_quota_cost_distinguishes_unpriced_from_insufficient_evidence():
     assert format_quota_cost(good_fit, free_or_sparse, 1.0) == "—"
     assert format_quota_cost(good_fit, uncertain, 1.0) == "—"
     assert format_quota_cost(bad_fit, priced, 1.0) == "—"
+
+
+def test_quota_report_defaults_to_tokens_in_headroom_and_preserves_fit_diagnostics():
+    from t3_telemetry.quota_fit import Headroom
+    from t3_telemetry.quota_report import QuotaReport
+
+    now = datetime(2026, 11, 23, 12, tzinfo=timezone.utc)
+    leak = Estimate(0.0, 0.0, 0.0)
+    model = ModelFit("gemini-4-hydrogen", Estimate(0.02, 0.018, 0.022), {}, 0.01, 1.0,
+                     {"input": 2.0, "output": 10.0}, 10, 1_000_000, "high")
+    fit = PoolFit("agy", "gemini", "5h", 10, True, 0, leak, 0.02, True, 0.95, [model], [])
+    hr = Headroom("agy", "gemini", "5h", 0.75, now + timedelta(hours=2), now, 0.1, None,
+                  {"gemini-4-hydrogen": (12.5, 25_000_000)})
+    report = QuotaReport(now, 14, [fit], [], [hr], 0)
+
+    console = Console(file=io.StringIO(), record=True, width=100)
+    for renderable in render_quota_report(report, console.width):
+        console.print(renderable)
+    output = console.export_text()
+    assert "quota/$1" in output
+    assert "2 / 10" in output
+    assert "tokens left" in output
+    assert "$ left / tokens left" not in output
+    assert "25.0M tok" in output
+    assert "$12.5" not in output

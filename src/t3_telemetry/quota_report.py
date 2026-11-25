@@ -194,7 +194,7 @@ def _local_time(stamp: datetime | None) -> str:
     return "—" if stamp is None else stamp.astimezone().strftime("%m-%d %H:%M")
 
 
-def _headroom_table(rows: list[Headroom], width: int) -> Table:
+def _headroom_table(rows: list[Headroom], width: int, *, measure: str = "tokens") -> Table:
     table = Table(title="Headroom", title_justify="left", box=box.SIMPLE, width=width,
                   padding=(0, 1, 0, 0), pad_edge=False, show_edge=False)
     table.add_column("Pool", overflow="fold", width=18)
@@ -202,11 +202,16 @@ def _headroom_table(rows: list[Headroom], width: int) -> Table:
     table.add_column("resets", width=11)
     table.add_column("burn/h", justify="right", width=6)
     table.add_column("blocks at", width=11)
-    table.add_column("$ left / tokens left", overflow="fold", width=max(18, width - 62))
+    table.add_column("$ left" if measure == "usd" else "tokens left", overflow="fold", width=max(18, width - 62))
     for row in rows:
         left = Text("\n").join(
-            Text(f"{model}:\n" + (f"${dollars:.3g}" if dollars is not None else "—")
-                 + " · " + (f"{format_tokens(tokens)} tok" if tokens is not None else "—"))
+            Text(
+                f"{model}:\n" + (
+                    (f"${dollars:.3g}" if dollars is not None else "—")
+                    if measure == "usd"
+                    else (f"{format_tokens(tokens)} tok" if tokens is not None else "—")
+                )
+            )
             for model, (dollars, tokens) in row.left.items()
         )
         table.add_row(Text(f"{row.instance_id}\n{row.pool} · {row.win}"), _percent(row.used),
@@ -215,7 +220,7 @@ def _headroom_table(rows: list[Headroom], width: int) -> Table:
     return table
 
 
-def render_quota_report(report: QuotaReport, width: int) -> list[RenderableType]:
+def render_quota_report(report: QuotaReport, width: int, *, measure: str = "tokens") -> list[RenderableType]:
     output = []
     if report.fits:
         output.append(Text("Token estimates use each window’s observed mix, including cached tokens.", style="dim"))
@@ -234,7 +239,7 @@ def render_quota_report(report: QuotaReport, width: int) -> list[RenderableType]
         output.append(Text(f"{instance} · {pool} · {win} — collecting ({rows} rows)", style="dim"))
     if report.unmapped_steps:
         output.append(Text(f"Steps without a quota account: {report.unmapped_steps:,}", style="dim"))
-    output.append(_headroom_table(report.headroom, width) if report.headroom
+    output.append(_headroom_table(report.headroom, width, measure=measure) if report.headroom
                   else Text("Headroom — no current quota readings"))
     return output
 
