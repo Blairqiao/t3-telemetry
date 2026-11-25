@@ -32,6 +32,7 @@ class ModelFit:
     solo_rows: int
     tokens: int
     confidence: str
+    unpriced: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,12 +282,13 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
     mix = {kind: kind_totals[kind] / total if total else 0.0 for kind in KINDS}
     precise = all(interval.precise for interval in intervals)
 
+    unpriced_models = {model for row in rows for model in row.unpriced}
     models = []
     for model in sorted(model_totals.keys() | priced):
         dollar = dollars.get(model)
         per_mtok = {kind: Estimate(weight.value * 1e6, weight.low * 1e6, weight.high * 1e6)
                     for kind in KINDS if (weight := weights.get((model, kind))) is not None}
-        rate = rate_for(model, now) if dollar is not None else None
+        rate = rate_for(model, now)
         mix_weight = None
         if dollar is not None and rate is not None and total:
             mix_weight = dollar.value * sum(mix[kind] * getattr(rate, kind) for kind in KINDS)
@@ -295,11 +297,13 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
         solo = _solo_rows(model, initial_cost_rows if model in priced else initial_rows, priced=model in priced)
         estimate = dollar or max(per_mtok.values(), key=lambda e: e.value, default=None)
         model_tokens = model_totals[model]
+        is_unpriced = model in unpriced_models or (dollar is None and rate is None)
         models.append(ModelFit(model, dollar, per_mtok, mix_weight, None, None, solo,
-                               model_tokens, _confidence(precise, solo, estimate, model_tokens)))
+                               model_tokens, _confidence(precise, solo, estimate, model_tokens),
+                               unpriced=is_unpriced))
 
     comparable = [m for m in models if m.confidence != "low" and m.model not in extra_models]
-    comparable_dollars = [m.per_dollar for m in comparable if m.per_dollar is not None]
+    comparable_dollars = [m.per_dollar for m in comparable if m.per_dollar is not None and not m.unpriced]
     reference = median(e.value for e in comparable_dollars) if comparable_dollars else None
     proportional = None
     if len(comparable_dollars) >= 2:
@@ -381,7 +385,7 @@ def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval]
         left = {}
         fit = by_pool.get(key)
         for model in fit.models if fit is not None and fit.r2 > 0 else ():
-            per_dollar = model.per_dollar.value if model.per_dollar is not None else 0
+            per_dollar = model.per_dollar.value if (model.per_dollar is not None and not model.unpriced) else 0
             left[model.model] = (remaining / per_dollar if per_dollar > 0 else None,
                                  fit.tokens_for_quota(model, remaining))
         result.append(Headroom(*key, high, last.resets_at, last.observed_at, burn, blocks_at, left))

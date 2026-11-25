@@ -6,8 +6,9 @@ import json
 import pytest
 from rich.console import Console
 
+from t3_telemetry.quota_fit import Estimate, ModelFit, PoolFit
 from t3_telemetry.quota_log import QuotaReading
-from t3_telemetry.quota_report import build_quota_report, render_quota_report
+from t3_telemetry.quota_report import build_quota_report, format_quota_cost, render_quota_report
 from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
 
 
@@ -113,3 +114,21 @@ def test_5h_fits_use_one_week_and_weekly_fits_two():
     groups = _group_intervals([interval(w, d) for w in ("5h", "weekly") for d in (1, 10)], now, 14)
     assert [i.end for i in groups["agy", "gemini", "5h"]] == [now - timedelta(days=1)]
     assert len(groups["agy", "gemini", "weekly"]) == 2
+
+
+def test_format_quota_cost_distinguishes_unpriced_from_insufficient_evidence():
+    leak = Estimate(0.0, 0.0, 0.0)
+    good_fit = PoolFit("agy", "gemini", "5h", 10, True, 0, leak, 0.01, True, 0.95, [], [])
+    bad_fit = PoolFit("agy", "gemini", "5h", 10, True, 0, leak, 0.01, True, 0.0, [], [])
+
+    priced = ModelFit("paid", Estimate(0.01, 0.008, 0.012), {}, 0.1, 1.0, None, 10, 500_000, "high")
+    free_or_sparse = ModelFit("free", None, {}, 0.1, 1.0, None, 10, 500_000, "medium", unpriced=False)
+    uncertain = ModelFit("uncertain", Estimate(0.01, 0.0, 0.02), {}, 0.1, 1.0, None, 2, 500_000, "low")
+    missing_rate = ModelFit("absent", None, {}, 0.1, 1.0, None, 10, 500_000, "medium", unpriced=True)
+
+    assert format_quota_cost(good_fit, priced, 1.0) == "$100"
+    assert format_quota_cost(good_fit, missing_rate, 1.0) == "unpriced"
+    assert format_quota_cost(bad_fit, missing_rate, 1.0) == "unpriced"
+    assert format_quota_cost(good_fit, free_or_sparse, 1.0) == "—"
+    assert format_quota_cost(good_fit, uncertain, 1.0) == "—"
+    assert format_quota_cost(bad_fit, priced, 1.0) == "—"

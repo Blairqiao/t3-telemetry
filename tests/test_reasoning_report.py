@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from rich.console import Console
 
+from t3_telemetry.prices import RateCatalog, step_cost, use_catalog
 from t3_telemetry.reasoning_report import (
     ReasoningScope,
     build_period_reasoning_report,
@@ -272,3 +273,116 @@ def test_reasoning_report_empty_and_ungrouped_messages(store):
     output = render(build_reasoning_report(store, NOW), 100, "both")
     assert "No labeled steps with a turn ID were found." in output
     assert MODEL in output
+
+
+def test_reasoning_report_prices_fast_1h_free_absent_and_mixed_samples(store):
+    catalog = RateCatalog.from_document({
+        "hand-paid": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+            "cache_creation_input_token_cost_above_1hr": 5e-6,
+            "provider_specific_entry": {"fast": 2.0},
+        },
+        "hand-free": {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "cache_read_input_token_cost": 0.0,
+            "cache_creation_input_token_cost": 0.0,
+        },
+    })
+    store.upsert_steps([
+        # Fast request with 1h cache writes:
+        # input=1000*$4/M + cr=2000*$0.4/M + cw5m=1000*$5/M + cw1h=1000*$10/M + out=500*$20/M
+        step("paid-med", "medium", 500, model="hand-paid", turn="t1",
+             input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=2000,
+             speed="fast", cache_write_1h=1000),
+        step("paid-high-1", "high", 1000, model="hand-paid", turn="t2"),
+        step("paid-high-2", "high", 2000, model="hand-paid", turn="t3"),
+        step("paid-high-3", "high", 5000, model="hand-paid", turn="t4"),
+        # Free model
+        step("free-med", "medium", 100, model="hand-free", turn="tf1"),
+        step("free-high", "high", 300, model="hand-free", turn="tf2"),
+        # Absent model
+        step("abs-med", "medium", 100, model="hand-absent", turn="ta1"),
+        step("abs-high", "high", 200, model="hand-absent", turn="ta2"),
+    ])
+
+    with use_catalog(catalog):
+        report = build_reasoning_report(store, NOW, provider="codex")
+        expected_paid_med = step_cost(
+            "hand-paid", NOW, 1000, 2000, 2000, 500, speed="fast", cache_write_1h=1000,
+        )
+
+    by_model = {m.model: m for m in report.per_turn}
+    paid = by_model["hand-paid"]
+    paid_med, paid_high = paid.levels
+    expected_med_usd = (1000 * 4.0 + 2000 * 0.4 + 1000 * 5.0 + 1000 * 10.0 + 500 * 20.0) / 1e6
+    expected_med_out_usd = 500 * 20.0 / 1e6
+    assert paid_med.mean_cost == pytest.approx(expected_paid_med.total)
+    assert paid_med.mean_cost == pytest.approx(expected_med_usd)
+    assert paid_med.mean_output_cost == pytest.approx(expected_paid_med.output)
+    assert paid_med.mean_output_cost == pytest.approx(expected_med_out_usd)
+    assert paid_med.median_output_cost == pytest.approx(expected_med_out_usd)
+    assert paid_med.priced_samples == 1 and paid_med.unpriced_samples == 0
+    assert paid_high.median_output_cost == pytest.approx(2000 * 10.0 / 1e6)
+    assert paid_high.mean_output_cost == pytest.approx(((1000 + 2000 + 5000) / 3) * 10.0 / 1e6)
+    assert paid_high.cost_ratio == pytest.approx(paid_high.mean_cost / expected_med_usd)
+
+    free = by_model["hand-free"]
+    free_med, free_high = free.levels
+    assert free_med.unpriced_samples == 0 and free_high.unpriced_samples == 0
+    assert free_med.mean_cost == 0.0 and free_high.mean_cost == 0.0
+    assert free_high.cost_ratio is None
+    assert free_high.output_ratio == pytest.approx(3.0)
+
+    absent = by_model["hand-absent"]
+    abs_med, abs_high = absent.levels
+    assert abs_med.priced_samples == 0 and abs_med.unpriced_samples == 1
+    assert abs_med.unpriced_tokens == 100
+    assert abs_high.cost_ratio is None
+    assert abs_high.output_ratio == pytest.approx(2.0)
+
+    rendered = render(report, 140, "turn")
+    assert "unpriced" in rendered
+
+
+def test_reasoning_report_mixed_pricing_excludes_cost_ratio_and_marks_partial(store):
+    catalog = RateCatalog.from_document({
+        "hand-paid-20260101": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+        },
+    })
+    store.upsert_steps([
+        step("base", "medium", 100, model="hand-paid-20260101", turn="t1"),
+        step("mixed-paid", "high", 200, model="hand-paid-20260101", turn="t2"),
+        step("mixed-unpriced", "high", 400, model="hand-paid", turn="t3"),
+    ])
+
+    with use_catalog(catalog):
+        report = build_reasoning_report(store, NOW, provider="codex")
+        usage_report = build_store_usage_report(store, NOW)
+
+    comp, = report.per_turn
+    assert comp.model == "hand-paid"
+    med, high = comp.levels
+    assert med.mean_cost == pytest.approx(100 * 10.0 / 1e6)
+    assert high.samples == 2
+    assert high.priced_samples == 1
+    assert high.unpriced_samples == 1
+    assert high.unpriced_tokens == 400
+    assert high.mean_output == 300.0
+    assert high.output_ratio == pytest.approx(3.0)
+    assert high.mean_cost == pytest.approx(200 * 10.0 / 1e6)
+    assert high.sum_cost == pytest.approx(200 * 10.0 / 1e6)
+    assert high.cost_ratio is None
+
+    assert med.sum_cost + high.sum_cost == pytest.approx(usage_report.lifetime_stats.cost.total)
+    assert med.unpriced_tokens + high.unpriced_tokens == usage_report.lifetime_stats.cost.unpriced_tokens
+
+    rendered = render(report, 140, "turn")
+    assert "$0.002+" in rendered
