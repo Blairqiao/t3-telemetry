@@ -5,7 +5,7 @@ from typing import Callable
 
 from t3_telemetry.activity import describe_tool
 from t3_telemetry.db_agy import read_agy_conversation
-from t3_telemetry.models import ConversationTelemetry
+from t3_telemetry.models import ConversationTelemetry, normalize_speed
 from t3_telemetry.reasoning import extract_model_reasoning_level
 from t3_telemetry.store import (
     MAX_ITEM_CHARS,
@@ -36,6 +36,7 @@ def parse_antigravity_conversation(
     turns: list[TurnRecord] = []
     items: list[ItemRecord] = []
     session_level = extract_model_reasoning_level(conv.model_name)
+    session_speed: str | None = None
     for step in conv.steps:
         if not step.started_at:
             continue
@@ -44,6 +45,8 @@ def parse_antigravity_conversation(
         step_level = extract_model_reasoning_level(step_model)
         if step_level is not None:
             session_level = step_level
+        step_speed = normalize_speed(getattr(step, "speed", None)) or "standard"
+        session_speed = step_speed
         user_turn_index = getattr(step, "user_turn_index", None)
         step_rec = StepRecord(
             session_key=session_key,
@@ -59,6 +62,7 @@ def parse_antigravity_conversation(
             turn_id=turn_id,
             reasoning_level=step_level,
             user_turn_id=f"turn:{user_turn_index}" if user_turn_index is not None else None,
+            speed=step_speed,
         )
         steps.append(step_rec)
 
@@ -75,6 +79,7 @@ def parse_antigravity_conversation(
             reply = asst_rec.text
             reply_truncated = asst_rec.truncated
 
+        step_status = getattr(step, "status", None)
         turns.append(
             TurnRecord(
                 session_key=session_key,
@@ -86,6 +91,7 @@ def parse_antigravity_conversation(
                 prompt_truncated=prompt_truncated,
                 reply=reply,
                 reply_truncated=reply_truncated,
+                status=step_status if step_status in ("running", "completed", "failed") else None,
             )
         )
 
@@ -100,6 +106,9 @@ def parse_antigravity_conversation(
                     kind="tool",
                     text=item_text or "",
                     truncated=item_truncated,
+                    status="completed",
+                    started_at=None,
+                    completed_at=None,
                     tool_name=detail.name,
                     fields=detail.fields,
                     truncated_fields=detail.truncated,
@@ -119,6 +128,7 @@ def parse_antigravity_conversation(
         first_ts=first_ts,
         last_ts=last_ts,
         reasoning_level=session_level,
+        speed=session_speed,
     )
 
     return ParseResult(sessions=[session], steps=steps, offset=0, turns=turns, items=items)

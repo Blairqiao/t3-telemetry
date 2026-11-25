@@ -3,15 +3,22 @@
 import json
 from pathlib import Path
 
+from t3_telemetry.models import normalize_speed
 from t3_telemetry.reasoning import normalize_reasoning_level
 from t3_telemetry.sources._jsonl import read_jsonl
 from t3_telemetry.store import (
     MAX_ITEM_CHARS, MAX_TEXT_CHARS, ItemRecord, ParseResult, SessionRecord,
-    StepRecord, TurnRecord, bounded, utc_iso,
+    StepRecord, TurnRecord, bounded, merge_item_record, utc_iso,
 )
 
 
 _ORIGIN_RANK = {"unknown": 0, "sdk": 1, "cli": 2, "t3": 3}
+
+
+def _nonneg_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
 
 
 def _prompt_text(content: object) -> str | None:
@@ -74,7 +81,7 @@ def parse_claude_file(
 
     steps: dict[str, StepRecord] = {}
     turns: list[TurnRecord] = []
-    items: list[ItemRecord] = []
+    items: dict[str, ItemRecord] = {}
     current_turn = turn_id
     seq_base = offset * 1000
     api_model: str | None = None
@@ -138,28 +145,35 @@ def parse_claude_file(
                           and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content))
         if current_turn and ts and (entry_type == "assistant" or is_tool_result):
             turns.append(TurnRecord(session_key, current_turn, completed_at=ts))
-        if current_turn and isinstance(content, list):
+        if isinstance(content, list):
             message_id = message.get("id") if isinstance(message, dict) else None
             for index, block in enumerate(content):
                 if not isinstance(block, dict):
                     continue
                 block_type = block.get("type")
-                if entry_type == "assistant" and block_type == "text" and isinstance(block.get("text"), str):
+                if current_turn and entry_type == "assistant" and block_type == "text" and isinstance(block.get("text"), str):
                     reply, truncated = bounded(block["text"], MAX_TEXT_CHARS)
                     if reply is not None:
                         turns.append(TurnRecord(session_key, current_turn, reply=reply, reply_truncated=truncated))
-                elif entry_type == "assistant" and block_type == "tool_use" and isinstance(block.get("id"), str):
+                elif current_turn and entry_type == "assistant" and block_type == "tool_use" and isinstance(block.get("id"), str) and block["id"]:
                     name = block.get("name") if isinstance(block.get("name"), str) else ""
                     kind, text = _tool_item(name, block.get("input"))
                     text, truncated = bounded(text, MAX_ITEM_CHARS)
-                    items.append(ItemRecord(session_key, block["id"], current_turn, seq_base + len(items),
-                                            kind, text or "", truncated, "running", started_at=ts))
-                elif entry_type == "assistant" and block_type == "thinking" and isinstance(message_id, str):
-                    items.append(ItemRecord(session_key, f"{message_id}:think:{index}", current_turn,
-                                            seq_base + len(items), "think", started_at=ts, completed_at=ts))
-                elif entry_type == "user" and block_type == "tool_result" and isinstance(block.get("tool_use_id"), str):
-                    items.append(ItemRecord(session_key, block["tool_use_id"], current_turn, 0, "tool",
-                                            status="failed" if block.get("is_error") else "completed", completed_at=ts))
+                    merge_item_record(items, ItemRecord(
+                        session_key, block["id"], current_turn, seq_base + len(items),
+                        kind, text or "", truncated, "running", started_at=ts,
+                        tool_name=name or None,
+                    ))
+                elif current_turn and entry_type == "assistant" and block_type == "thinking" and isinstance(message_id, str):
+                    merge_item_record(items, ItemRecord(
+                        session_key, f"{message_id}:think:{index}", current_turn,
+                        seq_base + len(items), "think", started_at=ts, completed_at=ts,
+                    ))
+                elif entry_type == "user" and block_type == "tool_result" and isinstance(block.get("tool_use_id"), str) and block["tool_use_id"]:
+                    merge_item_record(items, ItemRecord(
+                        session_key, block["tool_use_id"], current_turn or "", seq_base + len(items), "tool",
+                        status="failed" if block.get("is_error") else "completed", completed_at=ts,
+                    ))
         if entry_type != "assistant" or not isinstance(message, dict):
             continue
         msg_model = message.get("model")
@@ -183,9 +197,26 @@ def parse_claude_file(
             details = {}
         in_tok = usage.get("input_tokens") or 0
         read_tok = usage.get("cache_read_input_tokens") or 0
-        create_tok = usage.get("cache_creation_input_tokens") or 0
+        cache_creation = usage.get("cache_creation")
+        raw_create = usage.get("cache_creation_input_tokens")
+        if raw_create is not None:
+            create_tok = _nonneg_int(raw_create)
+        elif isinstance(cache_creation, dict):
+            create_tok = (
+                _nonneg_int(cache_creation.get("ephemeral_1h_input_tokens"))
+                + _nonneg_int(cache_creation.get("ephemeral_5m_input_tokens"))
+            )
+        else:
+            create_tok = 0
+        if isinstance(cache_creation, dict) and "ephemeral_1h_input_tokens" in cache_creation:
+            cache_write_1h = min(_nonneg_int(cache_creation.get("ephemeral_1h_input_tokens")), create_tok)
+        elif previous_step is not None:
+            cache_write_1h = min(previous_step.cache_write_1h, create_tok)
+        else:
+            cache_write_1h = 0
         out_tok = usage.get("output_tokens") or 0
         think_tok = details.get("thinking_tokens") or 0
+        step_speed = normalize_speed(usage.get("speed")) or (previous_step.speed if previous_step else None)
 
         step_model = msg_model if isinstance(msg_model, str) else None
         if not step_model or step_model.startswith("<"):
@@ -209,6 +240,7 @@ def parse_claude_file(
             output_tokens=out_tok,
             thinking_tokens=think_tok,
             tool_names=tools, turn_id=current_turn, reasoning_level=step_level,
+            speed=step_speed, cache_write_1h=cache_write_1h,
         )
         steps[event_id] = step
         if step_level is not None:
@@ -216,4 +248,4 @@ def parse_claude_file(
         if step_model and not step_model.startswith("<"):
             session.model = step_model
 
-    return ParseResult(sessions=[session], steps=list(steps.values()), offset=offset, turns=turns, items=items)
+    return ParseResult(sessions=[session], steps=list(steps.values()), offset=offset, turns=turns, items=list(items.values()))
