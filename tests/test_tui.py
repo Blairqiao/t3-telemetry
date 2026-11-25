@@ -2407,9 +2407,9 @@ def test_footer_line_cost_and_split():
 
     # Period screen with empty stack
     nav = NavigationState(period="week")
-    assert _footer_line(nav, None, 140).plain == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ cost  G split  q quit"
+    assert _footer_line(nav, None, 140).plain == "V rolling  A/D period  [/] dates  T now  $ cost  Tab models  W/S move  Esc home  E/Enter open  1-4 provider  M/F models  G split  q quit"
     nav.measure = "usd"
-    assert _footer_line(nav, None, 140).plain == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  G split  q quit"
+    assert _footer_line(nav, None, 140).plain == "V rolling  A/D period  [/] dates  T now  $ tokens  Tab models  W/S move  Esc home  E/Enter open  1-4 provider  M/F models  G split  q quit"
     # Home offers the toggle too.
     assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  $ cost  q quit"
 
@@ -3140,12 +3140,12 @@ def test_period_keys_are_noop_outside_home_and_period_inspector_is_noop():
         assert nav_session.inspector is True
         assert nav_session.selected_period == "today"
 
-    # 2. In a period screen (period is not None)
+    # 2. In a period screen (period is not None), inspector keys are no-ops
     nav_period = NavigationState(period="week")
     browser_period = TelemetryBrowser(TerminalAdapter(), nav_period)
 
     assert nav_period.inspector is True
-    for key in ("a", "A", "d", "D", "h", "l", "i", "I", "LEFT", "RIGHT"):
+    for key in ("i", "I"):
         handled = browser_period.handle_key(key)
         assert handled is True
         assert nav_period.inspector is True
@@ -3158,25 +3158,25 @@ def test_period_offset_navigation_and_clamping():
     browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"), clock=lambda: NOW)
     nav = browser.navigation
 
-    # A twice gives offset -2
-    browser.handle_key("a")
+    # [ twice gives offset -2
+    browser.handle_key("[")
     assert nav.period_offset == -1
-    browser.handle_key("A")
+    browser.handle_key("[")
     assert nav.period_offset == -2
 
-    # D three times clamps to 0
-    browser.handle_key("d")
+    # ] three times clamps to 0
+    browser.handle_key("]")
     assert nav.period_offset == -1
-    browser.handle_key("D")
+    browser.handle_key("]")
     assert nav.period_offset == 0
-    browser.handle_key("d")
+    browser.handle_key("]")
     assert nav.period_offset == 0
 
-    # With sync_period_bounds({"week": -1}), A twice stops at -1
+    # With sync_period_bounds({"week": -1}), [ twice stops at -1
     nav.sync_period_bounds({"week": -1})
-    browser.handle_key("a")
+    browser.handle_key("[")
     assert nav.period_offset == -1
-    browser.handle_key("a")
+    browser.handle_key("[")
     assert nav.period_offset == -1
 
     # sync_period_bounds re-clamps an offset that is already lower
@@ -3191,29 +3191,29 @@ def test_period_granularity_cycling_and_anchors():
     browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"), clock=lambda: NOW)
     nav = browser.navigation
 
-    # Shift-Tab from week at offset -1 gives today at the offset of that week's Monday
+    # A / LEFT from week at offset -1 gives today at the offset of that week's Monday
     nav.period_offset = -1
-    browser.handle_key("SHIFT_TAB")
+    browser.handle_key("LEFT")
     assert nav.period == "today"
     # Week at offset -1 for Apr 15 2026 has Monday on Apr 6 2026. Apr 6 - Apr 15 = -9 days.
     assert nav.period_offset == -9
 
-    # Tab from today at offset 0 gives week at offset 0
+    # D / RIGHT from today at offset 0 gives week at offset 0
     nav.period = "today"
     nav.period_offset = 0
-    browser.handle_key("TAB")
+    browser.handle_key("d")
     assert nav.period == "week"
     assert nav.period_offset == 0
 
-    # Tab from month at offset -1 gives lifetime at offset 0
+    # D / RIGHT from month at offset -1 gives lifetime at offset 0
     nav.period = "month"
     nav.period_offset = -1
-    browser.handle_key("TAB")
+    browser.handle_key("RIGHT")
     assert nav.period == "lifetime"
     assert nav.period_offset == 0
 
-    # Tab from lifetime gives today at offset 0
-    browser.handle_key("TAB")
+    # D / RIGHT from lifetime gives today at offset 0
+    browser.handle_key("D")
     assert nav.period == "today"
     assert nav.period_offset == 0
 
@@ -3315,3 +3315,88 @@ def test_home_mixed_chat_survives_filter_refresh():
     lines = _home_body([root], usage, nav, None, 4, 56, now := datetime.now(timezone.utc))
     browser.handle_key("V")  # no history page: V is inert
     assert nav.selected_id == "mixed" and not nav.stack
+
+
+def test_rolling_calendar_window_mode_and_period_focus_flow():
+    from datetime import datetime, timezone
+    from t3_telemetry.usage import period_window
+
+    NOW = datetime(2026, 11, 19, 12, 0, tzinfo=timezone.utc)
+    nav = NavigationState(home_focus="usage")
+    assert nav.window_mode == "calendar"
+    browser = TelemetryBrowser(TerminalAdapter(), nav, clock=lambda: NOW)
+
+    # V on Overview usage switches calendar <-> rolling using corresponding slots
+    browser.handle_key("d")
+    assert nav.selected_period == "week"
+    browser.handle_key("v")
+    assert nav.window_mode == "rolling"
+    assert nav.selected_period == "7d"
+
+    # A/D on Overview usage moves across rolling keys and clamps
+    browser.handle_key("d")
+    assert nav.selected_period == "30d"
+    browser.handle_key("d")
+    assert nav.selected_period == "90d"
+    browser.handle_key("d")
+    assert nav.selected_period == "90d"
+    browser.handle_key("a")
+    browser.handle_key("a")
+    assert nav.selected_period == "7d"
+
+    # V on Overview chats is a no-op
+    browser.handle_key("TAB")
+    assert nav.home_focus == "threads"
+    browser.handle_key("v")
+    assert nav.window_mode == "rolling"
+    browser.handle_key("TAB")
+    assert nav.home_focus == "usage"
+
+    # Enter opens rolling 7d, [ shifts to -1, T resets, provider filter works
+    browser.handle_key("ENTER")
+    assert nav.period == "7d"
+    assert nav.period_offset == 0
+    browser.handle_key("[")
+    assert nav.period_offset == -1
+    browser.handle_key("2")
+    assert nav.home_provider == "claude"
+    browser.handle_key("t")
+    assert nav.period_offset == 0
+
+    # Tab/Shift-Tab in Usage toggles focus between threads and models; empty models stays threads
+    browser.handle_key("TAB")
+    assert nav.period_focus == "threads"
+    nav.sync_period_models([("claude", "claude-opus-4-5")], period_window("7d", NOW))
+    browser.handle_key("TAB")
+    assert nav.period_focus == "models" and nav.models_expanded
+    browser.handle_key("SHIFT_TAB")
+    assert nav.period_focus == "threads"
+
+    # V in Usage resets comparison offset and maps slot
+    browser.handle_key("[")
+    assert nav.period_offset == -1
+    browser.handle_key("V")
+    assert nav.window_mode == "calendar"
+    assert nav.period == "week"
+    assert nav.period_offset == 0
+
+    # Esc preserves selected key and resets offset
+    browser.handle_key("[")
+    browser.handle_key("ESC")
+    assert nav.period is None
+    assert nav.selected_period == "week"
+    assert nav.period_offset == 0
+
+    # Switching back to rolling works with monkeypatched shorter key tuple (no global PERIODS length assumption)
+    import t3_telemetry.tui as tui_mod
+    orig = tui_mod.period_keys
+    try:
+        tui_mod.period_keys = lambda mode: ("today", "week") if mode == "calendar" else ("24h", "7d")
+        nav2 = NavigationState(home_focus="usage", selected_period="week")
+        b2 = TelemetryBrowser(TerminalAdapter(), nav2, clock=lambda: NOW)
+        b2.handle_key("d")
+        assert nav2.selected_period == "week"
+        b2.handle_key("v")
+        assert nav2.selected_period == "7d"
+    finally:
+        tui_mod.period_keys = orig

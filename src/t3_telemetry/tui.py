@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping
 from t3_telemetry.context_history import ContextHistoryStore
 from t3_telemetry.providers import provider_family, provider_key
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
-from t3_telemetry.usage import PERIODS, ChatModelHistory, PeriodWindow, offset_for, period_window
+from t3_telemetry.usage import ChatModelHistory, PeriodWindow, offset_for, period_keys, period_window
 
 
 if TYPE_CHECKING:
@@ -159,6 +159,7 @@ class NavigationState:
     provider_ids: dict[str, list[str]] = field(default_factory=dict)
     scope_provider_ids: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     selected_period: str = "today"
+    window_mode: str = "calendar"
     period: str | None = None
     period_offset: int = 0
     period_min_offsets: dict[str, int] = field(default_factory=dict)
@@ -397,16 +398,37 @@ class NavigationState:
         self.selected_top_id = None
         self.top_scroll = 0
 
+    def toggle_window_mode(self) -> None:
+        old_keys = period_keys(self.window_mode)
+        new_mode = "rolling" if self.window_mode == "calendar" else "calendar"
+        new_keys = period_keys(new_mode)
+        if self.selected_period in old_keys:
+            self.selected_period = new_keys[old_keys.index(self.selected_period)]
+        elif self.selected_period not in new_keys:
+            self.selected_period = new_keys[0]
+        if self.period:
+            if self.period in old_keys:
+                self.period = new_keys[old_keys.index(self.period)]
+            elif self.period not in new_keys:
+                self.period = new_keys[0]
+            self.selected_period = self.period
+            self.period_offset = 0
+            self.selected_top_id = None
+            self.top_scroll = 0
+        self.window_mode = new_mode
+
     def cycle_period(self, now: datetime, reverse: bool = False) -> None:
-        if not self.period or self.period not in PERIODS:
+        keys = period_keys(self.window_mode)
+        if not self.period or self.period not in keys:
             return
-        curr_idx = PERIODS.index(self.period)
+        curr_idx = keys.index(self.period)
         step = -1 if reverse else 1
-        new_key = PERIODS[(curr_idx + step) % len(PERIODS)]
+        new_key = keys[(curr_idx + step) % len(keys)]
         w = period_window(self.period, now, self.period_offset)
         anchor = now if (w.start <= now < w.end) else w.start
         new_offset = self._clamp_offset(new_key, offset_for(new_key, anchor, now))
         self.period = new_key
+        self.selected_period = new_key
         self.period_offset = new_offset
         self.selected_top_id = None
         self.top_scroll = 0
@@ -473,8 +495,9 @@ class NavigationState:
                 i = self.top_ids.index(self.selected_top_id) if self.selected_top_id in self.top_ids else 0
                 self.selected_top_id = self.top_ids[max(0, min(len(self.top_ids) - 1, i + delta))]
         elif self.home_focus == "usage":
-            i = PERIODS.index(self.selected_period)
-            self.selected_period = PERIODS[max(0, min(len(PERIODS) - 1, i + delta))]
+            keys = period_keys(self.window_mode)
+            i = keys.index(self.selected_period) if self.selected_period in keys else 0
+            self.selected_period = keys[max(0, min(len(keys) - 1, i + delta))]
         elif self.ids:
             i = self.ids.index(self.selected_id) if (self.selected_id and self.selected_id in self.ids) else 0
             self.selected_id = self.ids[max(0, min(len(self.ids) - 1, i + delta))]
@@ -572,6 +595,15 @@ class NavigationState:
             return
         elif self.quota_view:
             self.cycle_quota_panel(-1 if reverse else 1)
+        elif self.period:
+            if self.period_model_keys:
+                if self.period_focus == "models":
+                    self.period_focus = "threads"
+                else:
+                    self.period_focus = "models"
+                    self.models_expanded = True
+            else:
+                self.period_focus = "threads"
         elif not self.period:
             self.home_focus = "threads" if self.home_focus == "usage" else "usage"
 
@@ -765,6 +797,8 @@ class TelemetryBrowser:
                 nav.move(1)
             elif not nav.reasoning_view and nav.home_focus == "threads":
                 nav.cycle_home_chat_scope(1)
+        elif not nav.stack and not nav.period and not nav.quota_view and not nav.reasoning_view and nav.home_focus == "usage" and key in ("v", "V"):
+            nav.toggle_window_mode()
         elif not nav.stack and not nav.period and not nav.quota_view and not nav.reasoning_view and key in ("i", "I"):
             nav.toggle_inspector()
         elif nav.reasoning_view and not nav.stack and key in ("r", "R"):
@@ -783,16 +817,18 @@ class TelemetryBrowser:
             nav.cycle_reasoning_baseline()
         elif nav.quota_view and not nav.stack and not nav.reasoning_view and key == "$":
             nav.toggle_measure()
+        elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("v", "V"):
+            nav.toggle_window_mode()
         elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("LEFT", "a", "A", "h"):
-            nav.shift_period(-1)
+            nav.cycle_period(self.clock(), reverse=True)
         elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("RIGHT", "d", "D", "l"):
+            nav.cycle_period(self.clock(), reverse=False)
+        elif nav.period and not (nav.stack or nav.reasoning_view) and key == "[":
+            nav.shift_period(-1)
+        elif nav.period and not (nav.stack or nav.reasoning_view) and key == "]":
             nav.shift_period(1)
         elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("t", "T"):
             nav.reset_period_offset()
-        elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("TAB", "\t"):
-            nav.cycle_period(self.clock())
-        elif nav.period and not (nav.stack or nav.reasoning_view) and key in ("SHIFT_TAB", "shift_tab"):
-            nav.cycle_period(self.clock(), reverse=True)
         elif key in ("UP", "k", "w", "W"):
             self.navigation.move(-1)
         elif key in ("DOWN", "j", "s", "S"):

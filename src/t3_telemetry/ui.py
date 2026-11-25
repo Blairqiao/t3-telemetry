@@ -756,6 +756,58 @@ def period_summary_lines(stats: UsageStats, measure: str, width: int) -> list[Te
     return [line]
 
 
+SPEED_ORDER = ("standard", "fast", "ultrafast")
+SPEED_LABELS = {"standard": "Standard", "fast": "Fast", "ultrafast": "Ultrafast"}
+
+
+def period_speed_lines(stats: UsageStats, measure: str, width: int) -> list[Text]:
+    """Speed totals for nonempty tiers in fixed Standard/Fast/Ultrafast order."""
+    tiers: list[tuple[str, ModelUsage]] = []
+    for tier in SPEED_ORDER:
+        mu = stats.by_speed.get(tier)
+        if mu is not None and (mu.tokens.total > 0 or mu.steps > 0):
+            tiers.append((tier, mu))
+    if not tiers:
+        return []
+
+    def format_tier(tier: str, mu: ModelUsage) -> Text:
+        item = Text()
+        item.append(f"{SPEED_LABELS[tier]} ", style="dim")
+        if measure == "usd":
+            val_str = format_cost_value(mu.cost.total, mu.tokens.total, mu.cost.unpriced_tokens)
+            item.append(val_str, style="dim" if val_str == "unpriced" else _PERIOD_COST_STYLE)
+        else:
+            item.append_text(magnitude_text(format_tokens(mu.tokens.total)))
+        return item
+
+    items = [format_tier(tier, mu) for tier, mu in tiers]
+    for prefix, sep in (("Speed  ", "  ·  "), ("Speed: ", " · "), ("", " · "), ("", "  ")):
+        line = Text(no_wrap=True)
+        if prefix:
+            line.append(prefix, style="dim")
+        for i, item in enumerate(items):
+            if i:
+                line.append(sep, style="dim")
+            line.append_text(item)
+        if line.cell_len <= width:
+            return [line]
+
+    lines: list[Text] = []
+    current = Text(no_wrap=True)
+    for item in items:
+        if current.plain and current.cell_len + 2 + item.cell_len > width:
+            lines.append(current)
+            current = Text(no_wrap=True)
+        if current.plain:
+            current.append("  ", style="dim")
+        current.append_text(item)
+    if current.plain:
+        lines.append(current)
+    for line in lines:
+        line.truncate(max(1, width), overflow="ellipsis")
+    return lines
+
+
 def build_period_model_table(
     rows: Sequence[PeriodModelRow], measure: str, width: int, *,
     show_header: bool = True, selected: tuple[str, str] | None = None,
@@ -1162,9 +1214,9 @@ def usage_graph_lines(
     def axis_label(start: datetime) -> str:
         if period.window.bucket == "hour":
             return str(start.hour) if start.hour in (0, 6, 12, 18) else ""
-        if period.window.key == "week":
+        if period.window.key in ("week", "7d"):
             return start.strftime("%a")
-        if period.window.key == "lifetime":
+        if period.window.key in ("lifetime", "90d"):
             span_days = len(period.window.bucket_starts)
             if span_days > 60:
                 return start.strftime("%b")

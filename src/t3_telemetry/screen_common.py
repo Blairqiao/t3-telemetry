@@ -72,7 +72,12 @@ def _breadcrumb(nav: NavigationState, width: int) -> str:
     names = [s.title or s.node_id[:8] for s in nav.stack]
     if len(names) <= 1 and not nav.period:
         return "Overview"
-    crumb = (PERIOD_LABELS[nav.period] + " › " if nav.period and names else "") + " › ".join(names)
+    period_label = (
+        nav.current_period_window.label
+        if nav.current_period_window is not None
+        else PERIOD_LABELS.get(nav.period, nav.period)
+    ) if nav.period else ""
+    crumb = (f"{period_label} › " if nav.period and names else "") + " › ".join(names)
     if len(crumb) > width:
         crumb = "… " + crumb[-(width - 2):]
     return crumb

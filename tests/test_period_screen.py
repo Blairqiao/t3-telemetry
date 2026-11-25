@@ -39,11 +39,12 @@ def test_period_boxes_fill_body(period_data, width, height, measure):
     assert all(line.cell_len == width - 4 for line in lines)
     text = "\n".join(line.plain for line in lines)
     assert all(title in text for title in ("Breakdown", "Usage over time", "Providers & models", "Top threads"))
-    # Mix bar comes first, with the one-line summary right under it.
+    # Mix bar comes first, with the one-line summary and speed line right under it.
     bar, summary = lines[1].plain, lines[2].plain
     assert summary.count("■") == 4 and "Hit" in summary and not summary.rstrip(" │").endswith("…")
     assert set(bar.strip("│ ")) == {"█"}
-    assert "Usage over time" in lines[4].plain
+    assert "Standard" in lines[3].plain
+    assert "Usage over time" in lines[5].plain
     if width >= 120:
         labels = ("Cache hit", "Cache write", "Uncached", "Output", "Hit %")
         indices = [summary.index(label) for label in labels]
@@ -221,11 +222,15 @@ def test_period_screen_footer_line():
 
     nav = NavigationState(period="week")
     foot = _footer_line(nav, None, 140).plain
-    assert foot == "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ cost  G split  q quit"
+    assert foot == "V rolling  A/D period  [/] dates  T now  $ cost  Tab models  W/S move  Esc home  E/Enter open  1-4 provider  M/F models  G split  q quit"
 
     nav.measure = "usd"
     foot_usd = _footer_line(nav, None, 140).plain
-    assert "M/F models  E/Enter open  W/S move  Esc home  Tab day/week/month  A/D dates  1-4 provider  T now  $ tokens  G split  q quit" in foot_usd
+    assert "V rolling  A/D period  [/] dates  T now  $ tokens  Tab models  W/S move  Esc home" in foot_usd
+
+    foot_80 = _footer_line(nav, None, 80).plain
+    for hint in ("V roll", "A/D period", "[/] win", "$ tokens"):
+        assert hint in foot_80
 
 
 def test_scope_phrase():
@@ -385,3 +390,92 @@ def test_priced_unpriced_fixture_at_110x61_and_80x32_and_measure_sort_preserves_
                 # At 80 cols, detail columns drop as a group while keeping Mix and Total
                 assert "Cache write" not in text
                 assert "Mix" in text and "Total" in text
+
+
+def test_breakdown_speed_tiers_order_pricing_and_short_viewport(period_data):
+    from t3_telemetry.prices import CostBreakdown
+    from t3_telemetry.ui import period_speed_lines
+
+    report, now = period_data
+    p = report.periods["week"]
+    p.stats = UsageStats()
+    # Add in reverse order to verify fixed Standard / Fast / Ultrafast order.
+    p.stats.add(
+        "claude-opus-5-5", now, 1000, 0, 0, 500, False, family="Claude", speed="ultrafast",
+        cost=CostBreakdown(unpriced_tokens=1500, unpriced_input=1000, unpriced_output=500),
+    )
+    p.stats.add(
+        "claude-opus-5-5", now, 2000, 0, 0, 500, False, family="Claude", speed="fast",
+        cost=CostBreakdown(input=0.40, output=0.60, unpriced_tokens=500),
+    )
+    p.stats.add(
+        "claude-opus-5-5", now, 5000, 0, 0, 1000, False, family="Claude", speed="standard",
+        cost=CostBreakdown(input=0.50, output=0.50),
+    )
+    p.by_provider = p.stats.provider_tokens
+    p.cost_by_provider = p.stats.provider_cost
+
+    # Wide tokens: single row, fixed order
+    tok_wide = period_speed_lines(p.stats, "tokens", 100)
+    assert len(tok_wide) == 1
+    plain_tok = tok_wide[0].plain
+    assert [plain_tok.index(s) for s in ("Standard", "Fast", "Ultrafast")] == sorted(
+        [plain_tok.index(s) for s in ("Standard", "Fast", "Ultrafast")]
+    )
+    assert "6.0k" in plain_tok and "2.5k" in plain_tok and "1.5k" in plain_tok
+
+    # USD mode: known, partial (+), and unpriced
+    usd_wide = period_speed_lines(p.stats, "usd", 100)
+    assert len(usd_wide) == 1
+    plain_usd = usd_wide[0].plain
+    assert "$1.00" in plain_usd and "$1.00+" in plain_usd and "unpriced" in plain_usd
+
+    # Narrow width compacts to short labeled lines without truncation of tiers
+    narrow_lines = period_speed_lines(p.stats, "tokens", 28)
+    assert len(narrow_lines) >= 2
+    assert all(line.cell_len <= 28 for line in narrow_lines)
+    joined = " ".join(l.plain for l in narrow_lines)
+    assert "Standard" in joined and "Fast" in joined and "Ultrafast" in joined
+
+    # Short viewport still shows speed data and keeps Top threads navigable
+    nav = NavigationState(period="week", selected_top_id="t0")
+    body = _period_body(report, nav, 20, 76, now)
+    body_text = "\n".join(l.plain for l in body)
+    assert "Standard" in body_text and "Fast" in body_text and "Ultrafast" in body_text
+    assert "Thread 0" in body_text
+
+
+def test_rolling_period_headers_and_graph_buckets(tmp_path):
+    from datetime import timedelta
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.ui import usage_graph_lines
+
+    now = datetime(2026, 11, 15, 14, 30, tzinfo=timezone.utc)
+    store = TelemetryStore(tmp_path / "rolling.sqlite")
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1", model="claude-sonnet-4-5")])
+    store.replace_t3_graph([{"thread_id": "t1", "title": "Rolling Chat"}], [{"session_key": "claude:s1", "thread_id": "t1"}])
+    store.upsert_steps([
+        StepRecord("claude:s1", "e1", utc_iso(now - timedelta(hours=3)), input_tokens=500, output_tokens=100),
+        StepRecord("claude:s1", "e2", utc_iso(now - timedelta(days=3)), input_tokens=900, output_tokens=100),
+    ])
+    report = build_store_usage_report(store, now)
+    store.close()
+
+    # 24h includes times and Rolling
+    nav_24h = NavigationState(window_mode="rolling", period="24h")
+    hdr_24h, _ = period_frame(report, nav_24h, 40, 120, now=now)
+    assert "Rolling" in hdr_24h.plain
+    assert "14:30" in hdr_24h.plain
+
+    # 7d does not subtract a calendar day from window.end (Nov 8 - Nov 15, not Nov 14)
+    nav_7d = NavigationState(window_mode="rolling", period="7d")
+    hdr_7d, _ = period_frame(report, nav_7d, 40, 120, now=now)
+    assert "Rolling" in hdr_7d.plain
+    assert "15 Nov" in hdr_7d.plain
+
+    # Graph by hour (24h) and day (7d) with provider and scope splits
+    for key in ("24h", "7d"):
+        p = report.period(key, 0, "all")
+        for split in ("provider", "scope"):
+            g = usage_graph_lines(p, 76, 4, now, split=split, measure="tokens")
+            assert len(g) >= 5

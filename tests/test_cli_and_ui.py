@@ -489,7 +489,10 @@ def test_home_footer_keys():
 
     # 1. Usage focused at width 140
     nav_usage = NavigationState(home_focus="usage")
-    assert _footer_line(nav_usage, None, 140).plain == "Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  $ cost  q quit"
+    assert _footer_line(nav_usage, None, 140).plain == "Tab chats  E/Enter open  A/D period  V rolling  $ cost  5 quota  1-4 provider  q quit"
+    foot_usage_80 = _footer_line(nav_usage, None, 80).plain
+    for hint in ("A/D period", "V roll", "$ cost"):
+        assert hint in foot_usage_80
 
     # 2. The inspector toggle is available for side-by-side and stacked layouts.
     nav_t3 = NavigationState(home_focus="threads")
@@ -3508,3 +3511,37 @@ def test_main_live_mode_reads_rates_once_without_reread(
     tui_buf = io.StringIO()
     Console(file=tui_buf, width=120, color_system=None).print(capture.updates[-1])
     assert "$2.00" in tui_buf.getvalue()
+
+
+def test_home_rolling_cards_and_drilldown_preserves_window():
+    from datetime import datetime, timedelta, timezone
+    from t3_telemetry.cli import _home_body
+    from t3_telemetry.screen_common import _breadcrumb
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.tui import NavigationState, ScreenState
+    from t3_telemetry.usage import build_store_usage_report
+
+    now = datetime(2026, 11, 15, 14, 30, tzinfo=timezone.utc)
+    store = TelemetryStore(":memory:")
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1", model="claude-sonnet-4-5")])
+    store.replace_t3_graph([{"thread_id": "t1", "title": "Rolling Chat"}], [{"session_key": "claude:s1", "thread_id": "t1"}])
+    store.upsert_steps([
+        StepRecord("claude:s1", "e1", utc_iso(now - timedelta(hours=2)), input_tokens=400, output_tokens=100),
+    ])
+    report = build_store_usage_report(store, now)
+    store.close()
+
+    nav = NavigationState(home_focus="usage", window_mode="rolling", selected_period="7d")
+    lines = _home_body([], report, nav, None, 30, 132, now)
+    text = "\n".join(l.plain for l in lines)
+    assert "Last 24h" in text and "Last 7d" in text and "Last 30d" in text and "Last 90d" in text
+    assert "14:30–14:30" in text
+    assert "Nov 08–Nov 15" in text
+
+    # Breadcrumb uses nav.current_period_window.label when drilled down
+    p_hist = report.period("7d", -1, "all")
+    nav.period = "7d"
+    nav.period_offset = -1
+    nav.current_period_window = p_hist.window
+    nav.stack = [ScreenState(node_id="t1", title="Rolling Chat")]
+    assert p_hist.window.label in _breadcrumb(nav, 80)

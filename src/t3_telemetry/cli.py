@@ -36,7 +36,7 @@ from t3_telemetry.cache_cost import (
     ttl_profiles_to_dict,
 )
 from datetime import datetime, timezone, timedelta
-from t3_telemetry.usage import filter_period_stats, period_spark, PROVIDER_ORDER, UsageCache, UsageReport, PERIOD_LABELS, PERIODS, node_cost, read_store_usage_report, stats_for_node
+from t3_telemetry.usage import filter_period_stats, period_keys, period_spark, PROVIDER_ORDER, ROLLING_PERIODS, UsageCache, UsageReport, PERIOD_LABELS, node_cost, read_store_usage_report, stats_for_node
 from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
@@ -411,8 +411,8 @@ def run_live_loop(
 
     def sync_period_selection(nav):
         if usage is not None:
-            nav.sync_period_bounds({key: usage.min_offset(key) for key in PERIODS})
-        if usage is None or nav.period is None or nav.reasoning_view:
+            nav.sync_period_bounds({key: usage.min_offset(key) for key in period_keys(nav.window_mode)})
+        if usage is None or nav.period is None or nav.reasoning_view or nav.stack:
             return
         period = usage.period(nav.period, nav.period_offset, nav.home_provider)
         nav.sync_top([thread.thread_id for thread in period.top(nav.measure)])
@@ -470,7 +470,7 @@ def run_live_loop(
             cur_screen.child_scroll if cur_screen else None,
             nav.list_scroll,
             nav.notice,
-            nav.home_focus, nav.home_chat_scope, nav.selected_period, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
+            nav.home_focus, nav.home_chat_scope, nav.selected_period, nav.window_mode, nav.period, nav.period_offset, nav.selected_top_id, nav.top_scroll,
             nav.home_provider,
             nav.measure, nav.graph_split, nav.models_expanded, nav.inspector,
             nav.period_focus, nav.period_model_key, nav.period_model_scroll,
@@ -822,13 +822,16 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         details = "M compact" if nav.reasoning_expanded else "M stats"
         keys = f"W/S scroll  Esc back  U {nav.reasoning_unit}  B baseline  {money}  {details}  R refresh  q quit"
     elif nav.period and not nav.stack:
+        mode = ("V roll" if width < 96 else "V rolling") if nav.window_mode == "calendar" else ("V cal" if width < 96 else "V calendar")
+        dates = "[/] win" if width < 96 else "[/] dates"
+        focus_hint = "Tab threads" if nav.period_focus == "models" else "Tab models"
         models = "M/F fewer models" if nav.period_focus == "models" else "M/F models"
-        cycle = "Tab period" if width < 72 else "Tab day/week/month"
-        action = "E/Enter open"
-        keys = f"{models}  {action}  W/S move  Esc home  {cycle}  A/D dates  1-4 provider  T now  {money}  G split  q quit"
+        prov = "1-4 prov" if width < 96 else "1-4 provider"
+        keys = f"{mode}  A/D period  {dates}  T now  {money}  {focus_hint}  W/S move  Esc home  E/Enter open  {prov}  {models}  G split  q quit"
     else:
         if nav.home_focus == "usage":
-            keys = f"Tab chats  E/Enter open  A/D period  5 quota  1-4 provider  {money}  q quit"
+            mode = ("V roll" if width < 96 else "V rolling") if nav.window_mode == "calendar" else ("V cal" if width < 96 else "V calendar")
+            keys = f"Tab chats  E/Enter open  A/D period  {mode}  {money}  5 quota  1-4 provider  q quit"
         else:
             keys = f"Tab usage  E/Enter open  W/S move  A/D tab  I inspector  5 quota  1-4 provider  {money}  q quit"
     foot = Text()
@@ -1143,9 +1146,15 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]
     focused = nav.home_focus == "usage"
     unit_note = "est. $" if nav.measure == "usd" else "tokens"
+    mode_label = "Rolling" if nav.window_mode == "rolling" else "Calendar"
     periods = []
-    for key in PERIODS:
-        period = usage.periods[key] if (usage is not None and hasattr(usage, "periods") and key in usage.periods) else None
+    for key in period_keys(nav.window_mode):
+        if usage is not None and hasattr(usage, "period"):
+            period = usage.period(key, 0, nav.home_provider)
+        elif usage is not None and hasattr(usage, "periods") and key in usage.periods:
+            period = usage.periods[key]
+        else:
+            period = None
         if key == "lifetime" and period is None and usage is not None and hasattr(usage, "lifetime_stats"):
             stats = filter_period_stats(usage.lifetime_stats, nav.home_provider)
             date_label = "all time"
@@ -1157,6 +1166,10 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
                     date_label = "all time"
                 elif key == "today":
                     date_label = f"{period.window.start:%b %d}"
+                elif key == "24h":
+                    date_label = f"{period.window.start:%H:%M}–{period.window.end:%H:%M}"
+                elif key in ROLLING_PERIODS:
+                    date_label = f"{period.window.start:%b %d}–{period.window.end:%b %d}"
                 else:
                     start = period.window.start
                     last = period.window.end - timedelta(days=1)
@@ -1168,17 +1181,19 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
         usage_lines = hstack([
             usage_card_lines(stats, nav.measure, width, title=PERIOD_LABELS.get(key, "Lifetime"),
                              date_label=date_label, spark=period_spark(period, nav.measure, now, nav.home_provider) if period else [],
-                             focused=focused, selected=key == nav.selected_period)
+                             focused=focused, selected=key == nav.selected_period,
+                             spark_states=period.bucket_pricing_states("provider", nav.home_provider) if (period and hasattr(period, "bucket_pricing_states")) else None)
             for (key, period, stats, date_label), width in zip(periods, widths)
         ], widths, gap=1)
     else:
         use_box = inner_height >= 6 + CHATS_MIN_LINES
         row_width = inner_width - 4 if use_box else inner_width
+        narrow_note = f"{mode_label} · {unit_note}"
         rows = [usage_row_line(PERIOD_LABELS.get(key, "Lifetime"), "" if key == "lifetime" else date_label, stats, nav.measure, row_width,
                                pointed=key == nav.selected_period, focused=focused)
                 for key, _, stats, date_label in periods]
-        usage_lines = (boxed(rows, inner_width, title="Usage", note=unit_note, focused=focused)
-                       if use_box else [section_rule("Usage", inner_width, note=unit_note, focused=focused), *rows])
+        usage_lines = (boxed(rows, inner_width, title="Usage", note=narrow_note, focused=focused)
+                       if use_box else [section_rule("Usage", inner_width, note=narrow_note, focused=focused), *rows])
     top = []
     if limits is not None:
         rows = limit_lines(limits, now, inner_width - 4)
