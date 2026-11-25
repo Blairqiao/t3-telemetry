@@ -3425,10 +3425,11 @@ def test_browser_frame_threads_live_index_through_every_screen_and_alias():
     home.reconcile([node.thread_id])
     for kwargs in ({}, {"quota_effort": None}, {"period_effort": None}, {"effort": None}, {"unknown_metric": 1}):
         text = frame_text(home, **kwargs)
-        assert "Bash" in text and "40 out tok/s" in text and "2 running" in text and "7s" in text
+        assert "40 tok/s" in text  # the list row
+        assert "Bash" in text and "40 output tok/s" in text and "2 running" in text and "7s ago" in text  # Inspector
     # Session precedence: the detail view renders its own screen; Overview live detail stays off it.
     detail = _open_overview(node)
-    assert "out tok/s" not in frame_text(detail)
+    assert "tok/s" not in frame_text(detail)
 
     # Multiple providers: the running count follows the provider tab, external sessions included.
     external = SimpleNamespace(thread_id="session:codex:ext", title="Ext", model="gpt-5-codex", provider="codex",
