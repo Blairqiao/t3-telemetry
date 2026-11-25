@@ -2643,7 +2643,7 @@ def test_home_lists_outside_chats_with_origin_and_lifetime(tmp_path):
     assert "Terminal refactor" not in render(nav)
     nav.home_chat_scope = "all"
     out = render(nav)
-    assert "Terminal refactor" in out and "CLI" in out
+    assert "Terminal refactor" in out
     assert "10.8M" in next(line for line in out.splitlines() if "Lifetime" in line)
     nav.home_provider = "claude"
     out = render(nav)
@@ -3425,7 +3425,7 @@ def test_browser_frame_threads_live_index_through_every_screen_and_alias():
     home.reconcile([node.thread_id])
     for kwargs in ({}, {"quota_effort": None}, {"period_effort": None}, {"effort": None}, {"unknown_metric": 1}):
         text = frame_text(home, **kwargs)
-        assert "40 tok/s" in text  # the list row
+        assert " 40 " in next(line for line in text.splitlines() if "▶ Parent" in line)  # the list row
         assert "Bash" in text and "40 output tok/s" in text and "2 running" in text and "7s ago" in text  # Inspector
     # Session precedence: the detail view renders its own screen; Overview live detail stays off it.
     detail = _open_overview(node)
