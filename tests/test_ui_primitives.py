@@ -510,7 +510,9 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    assert len(lines) == 10
+    # Reasoning shares the model row when it fits.
+    assert len(lines) == 9
+    assert any("Claude" in l.plain and "reasoning: high" in l.plain for l in lines)
     for l in lines:
         assert l.cell_len == 60
         assert l.no_wrap is True
@@ -563,7 +565,7 @@ def test_inspector_lines():
         height=10,
         now=now,
     )
-    assert len(lines_none) == 7
+    assert len(lines_none) == 6
     full_none = "\n".join(l.plain for l in lines_none)
     assert "No usage recorded" in full_none
 
@@ -581,7 +583,7 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    assert len(lines_usd) == 10
+    assert len(lines_usd) == 9
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
     total = next(line for line in lines_usd if "Total cost" in line.plain)
@@ -610,14 +612,15 @@ def test_short_inspector_keeps_all_four_kinds_beside_the_live_line():
     roomy = "\n".join(line.plain for line in inspector_lines(**common, height=20))
     assert "reasoning" in roomy and "created Nov 14" in roomy
 
-    # Nine content rows plus borders need 11; one row short, the reasoning row goes first.
-    lines = inspector_lines(**common, height=10)
+    # Eight content rows plus borders need 10; one row short, the created/steps row goes.
+    # Reasoning rides on the model row, so it stays.
+    lines = inspector_lines(**common, height=9)
     text = "\n".join(line.plain for line in lines)
-    assert len(lines) == 10
+    assert len(lines) == 9
     for kind in ("Cache hit", "Cache write", "Uncached", "Output"):
         assert kind in text
     assert "Bash" in text and "Total tokens" in text
-    assert "reasoning" not in text
+    assert "reasoning" in text and "created Nov 14" not in text
 
 
 def test_inspector_lines_cache_estimate():

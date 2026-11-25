@@ -2575,6 +2575,33 @@ def live_status_line(act: LiveActivity, status: str | None, now: datetime, width
     return fit_parts(parts, width)
 
 
+@dataclass(frozen=True, slots=True)
+class TurnSummary:
+    """The chat's latest provider turn, numbered from the first turn of the chat."""
+
+    number: int
+    status: str
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+def turn_summary_line(turn: TurnSummary, now: datetime) -> Text:
+    """``turn 7 · running 1m24s`` while it runs, ``turn 7 · completed in 1m24s · 5m ago`` after."""
+    line = Text(no_wrap=True)
+    line.append(f"turn {turn.number}", style="bold")
+    status = turn.status or "unknown"
+    line.append(" · ", style="dim")
+    line.append(status, style=get_status_style(status) or "dim")
+    start = turn.started_at
+    if status == "running":
+        if start is not None:
+            line.append(f" {format_duration((now - start).total_seconds())}", style="dim")
+    elif start is not None and turn.completed_at is not None:
+        line.append(f" in {format_duration((turn.completed_at - start).total_seconds())}", style="dim")
+        line.append(f" · {format_ago(turn.completed_at, now)}", style="dim")
+    return line
+
+
 def inspector_lines(
     *,
     title: str,
@@ -2591,6 +2618,7 @@ def inspector_lines(
     last_active: str | None = None,
     cache_estimate: CacheEstimate | None = None,
     live_activity: LiveActivity | None = None,
+    turn: TurnSummary | None = None,
 ) -> list[Text]:
     """Render the Inspector at its content height, up to the available rows."""
     iw = max(0, width - 4)
@@ -2602,12 +2630,17 @@ def inspector_lines(
     line1.truncate(iw, overflow="ellipsis")
     content.append(line1)
 
-    # 2. Model, provider family, and reasoning level.
+    # 2. Model, provider family, and reasoning level, on one row when it fits.
     line2 = model_provider_line(model, family)
     line2.no_wrap = True
+    reasoning_row: Text | None = reasoning_line(model, reasoning)
+    if line2.cell_len + 3 + reasoning_row.cell_len <= iw:
+        line2.append(" · ", style="dim")
+        line2.append_text(reasoning_row)
+        reasoning_row = None
     content.append(line2)
-    reasoning_row = reasoning_line(model, reasoning)
-    content.append(reasoning_row)
+    if reasoning_row is not None:
+        content.append(reasoning_row)
 
     metadata = Text(no_wrap=True)
     if created_at:
@@ -2630,6 +2663,11 @@ def inspector_lines(
         metadata.append(f" · steps {steps:,}", style="dim")
     content.append(metadata)
 
+    if turn is not None:
+        turn_row = turn_summary_line(turn, now)
+        turn_row.truncate(iw, overflow="ellipsis")
+        content.append(turn_row)
+
     if live_activity is not None:
         content.append(live_status_line(live_activity, status, now, iw))
 
@@ -2651,6 +2689,8 @@ def inspector_lines(
     # Short Inspectors give up the reasoning and created/steps rows before any usage
     # category, so all four kinds stay visible when the live line takes a row.
     for optional in (reasoning_row, metadata):
+        if optional is None:
+            continue
         if len(content) + 2 <= height:
             break
         content = [row for row in content if row is not optional]
