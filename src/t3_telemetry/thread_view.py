@@ -10,13 +10,12 @@ import json
 from t3_telemetry.aggregator import (
     build_descendant_index,
     build_subagent_launches,
-    parse_iso_timestamp,
     resolve_thread_id_in_snapshot,
     snapshot_thread_status,
 )
 from t3_telemetry.context_limits import context_limit_for
 from t3_telemetry.db_t3 import T3StateSnapshot, parse_iso_duration
-from t3_telemetry.live_activity import native_explicit_status
+from t3_telemetry.live_activity import native_session_status
 from t3_telemetry.models import (
     ContextSample, ModelStep, RecordedText, RequestUsage, SubagentLaunch, ThreadTelemetryNode,
     TokenMetricsSummary, ToolCallDetail, TurnItem, TurnMetrics,
@@ -152,13 +151,13 @@ def _own_data(keys, ctx, running):
 
 
 def build_thread_node(thread_id: str, snapshot: T3StateSnapshot, store: TelemetryStore,
-                      *, _visited: set[str] | None = None) -> ThreadTelemetryNode:
+                      *, now: datetime | None = None, _visited: set[str] | None = None) -> ThreadTelemetryNode:
     """Build a telemetry tree, sharing store indexes across its descendants."""
     sessions = store.sessions_by_key()
     bindings = store.bindings()
     index = build_descendant_index(snapshot, sessions, bindings)
     ctx = {"store": store, "sessions": sessions, "bindings": index.bindings, "index": index,
-           "syncing": store.get_meta("last_sync_at") is None}
+           "syncing": store.get_meta("last_sync_at") is None, "now": now or datetime.now(timezone.utc)}
     visited: set[tuple[str, str]] = (
         {("thread", v) if isinstance(v, str) else v for v in _visited}
         if _visited is not None else set()
@@ -224,17 +223,25 @@ def _native_launch(session, child: ThreadTelemetryNode) -> SubagentLaunch:
     )
 
 
+def _native_status(store, session_key: str, session, now: datetime) -> str:
+    """Native lifecycle status with the live index's staleness rules (no T3 snapshot state)."""
+    return native_session_status(
+        session,
+        store.live_turns_for([session_key]).get(session_key, ()),
+        (),
+        store.live_items_for([session_key]).get(session_key, ()),
+        now.astimezone(timezone.utc),
+    )
+
+
 def _build_native_child_node(session_key: str, parent_node: ThreadTelemetryNode, snapshot: T3StateSnapshot,
                              ctx: dict, visited: set[tuple[str, str]]) -> ThreadTelemetryNode:
     sessions, index = ctx["sessions"], ctx["index"]
     index.claim("session", session_key, visited)
     session = sessions[session_key]
     store = ctx["store"]
-    explicit = native_explicit_status(
-        store.live_turns_for([session_key]).get(session_key, ()),
-        store.live_items_for([session_key]).get(session_key, ()),
-    )
-    child_status = explicit if explicit in ("running", "failed") else "completed"
+    native = _native_status(store, session_key, session, ctx.get("now") or datetime.now(timezone.utc))
+    child_status = native if native in ("running", "failed") else "completed"
     child_steps, child_fields, child_metrics = _own_data([session_key], ctx, child_status == "running")
     child_model = session.model or next((step.model for step in reversed(child_steps) if step.model), None)
     child = ThreadTelemetryNode(
@@ -359,7 +366,6 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
 
 
 SESSION_PREFIX = "session:"
-RECENT_SECONDS = 120  # a session written to this recently reads as running
 
 
 def build_session_node(row_id: str, store: TelemetryStore, now: datetime | None = None,
@@ -381,6 +387,7 @@ def build_session_node(row_id: str, store: TelemetryStore, now: datetime | None 
     ctx = {"store": store, "sessions": sessions, "bindings": index.bindings, "index": index,
            "snapshot": snap, "syncing": store.get_meta("last_sync_at") is None, "prompts": store.first_prompts()}
     now = now or datetime.now(timezone.utc)
+    ctx["now"] = now
     return _build_session_node(root_key, ctx, set(), now)
 
 
@@ -389,18 +396,9 @@ def _build_session_node(key, ctx, visited, now):
     index.claim("session", key, visited)
     session = ctx["sessions"][key]
     store = ctx["store"]
-    explicit = native_explicit_status(
-        store.live_turns_for([key]).get(key, ()),
-        store.live_items_for([key]).get(key, ()),
-    )
-    last = parse_iso_timestamp(session.last_ts)
-    if explicit == "running":
-        status = "running"
-    elif explicit in ("completed", "failed"):
-        status = explicit
-    else:
-        running = last is not None and now.timestamp() - last < RECENT_SECONDS
-        status = "running" if running else "idle"
+    native = _native_status(store, key, session, now)
+    # "recent" keeps the earlier write-recency heuristic; a stale unfinished turn reads as idle.
+    status = "running" if native in ("running", "recent") else native if native in ("completed", "failed") else "idle"
     steps, fields, metrics = _own_data([key], ctx, status == "running")
     model = session.model or next((step.model for step in reversed(steps) if step.model), None) or "unknown"
     node = ThreadTelemetryNode(

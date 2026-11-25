@@ -450,7 +450,7 @@ def test_running_unbound_native_child_and_explicit_terminal_session_turn(tmp_pat
     store.upsert_turns([
         TurnRecord(child_key, "step:1", kind="model_step", started_at="2026-01-01T00:00:01Z", status="running"),
     ])
-    node = build_thread_node("thread", snapshot, store)
+    node = build_thread_node("thread", snapshot, store, now=datetime(2026, 1, 1, 0, 0, 10, tzinfo=timezone.utc))
     assert len(node.subagents) == 1
     assert node.subagents[0].status == "running"
     assert node.rollup_metrics.active_subagents == 1

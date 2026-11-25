@@ -88,7 +88,7 @@ def test_quiet_running_parent_with_two_running_nested_and_one_completed_matches_
     ])
 
     live = build_live_index(store, snapshot, NOW)
-    tree = build_thread_node("parent", snapshot, store)
+    tree = build_thread_node("parent", snapshot, store, now=NOW)
 
     parent_live = live["parent"]
     assert isinstance(parent_live, LiveActivity)
@@ -379,6 +379,28 @@ def test_stale_disconnected_history_suppressed_to_unknown(tmp_path):
     assert live.current_tool is None
     assert live.output_tps is None
     assert live.rate_basis is None
+    store.close()
+
+
+def test_stale_unfinished_turn_is_not_running_in_detail_tree(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    stale_ts = utc_iso(NOW - timedelta(hours=3))
+    store.upsert_sessions([
+        SessionRecord("codex:root", "codex", "root", origin_hint="cli", model="gpt-5.4", last_ts=stale_ts),
+        SessionRecord("codex:kid", "codex", "kid", origin_hint="cli", model="gpt-5.4", last_ts=stale_ts,
+                      parent_session_key="codex:root"),
+    ])
+    for key in ("codex:root", "codex:kid"):
+        store.upsert_turns([TurnRecord(key, "t1", started_at=stale_ts, status="running")])
+        store.upsert_steps([StepRecord(key, "r1", stale_ts, model="gpt-5.4", output_tokens=40, turn_id="t1")])
+
+    live = build_live_index(store, T3StateSnapshot(), NOW)["session:codex:root"]
+    node = build_session_node("session:codex:root", store, NOW)
+
+    assert live.running_descendants == 0
+    assert node.status == "idle"
+    assert node.subagents[0].status == "completed"
+    assert node.rollup_metrics.active_subagents == live.running_descendants
     store.close()
 
 
