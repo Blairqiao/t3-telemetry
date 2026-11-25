@@ -20,13 +20,40 @@ from .cache_cost import (
     build_ttl_profiles,
     detect_cold_rewrite,
 )
-from .models import ModelStep, ThreadTelemetryNode
+from .models import ModelStep, ThreadTelemetryNode, normalize_speed
 from .prices import CostBreakdown, model_key, step_cost
 from .providers import FAMILY_LABELS, family_label, provider_key
 from .store import TelemetryStore, attribute_session, utc_iso
 
 PERIODS = ("today", "week", "month", "lifetime")
-PERIOD_LABELS = {"today": "Today", "week": "This week", "month": "This month", "lifetime": "Lifetime"}
+ROLLING_PERIODS = ("24h", "7d", "30d", "90d")
+PERIOD_LABELS = {
+    "today": "Today",
+    "week": "This week",
+    "month": "This month",
+    "lifetime": "Lifetime",
+    "24h": "Last 24h",
+    "7d": "Last 7d",
+    "30d": "Last 30d",
+    "90d": "Last 90d",
+}
+_ROLLING_DURATIONS: dict[str, timedelta] = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+    "90d": timedelta(days=90),
+}
+
+
+def period_keys(mode: str) -> tuple[str, ...]:
+    """Return the four ordered period keys for ``calendar`` or ``rolling`` mode."""
+    if mode == "calendar":
+        return PERIODS
+    if mode == "rolling":
+        return ROLLING_PERIODS
+    raise ValueError(f"unknown period mode: {mode}")
+
+
 PROVIDER_ORDER = ("Claude", "Codex", "Antigravity", "Other")
 LARGE_CONTEXT_TOKENS = 200_000
 SCOPE_ORDER: tuple[str, ...] = ("Main", "Subagents")
@@ -69,6 +96,32 @@ def cache_hit_pct(tokens: TokenBreakdown) -> float | None:
     return tokens.cache_read_tokens / total * 100 if total else None
 
 
+def _speed_key(speed: str | None) -> str:
+    return normalize_speed(speed) or "standard"
+
+
+def pricing_state(total_tokens: int, unpriced_tokens: int) -> str:
+    """Classify cost coverage for a token total: 'all_unpriced', 'partial', or 'known'."""
+    if total_tokens > 0 and unpriced_tokens == total_tokens:
+        return "all_unpriced"
+    if 0 < unpriced_tokens < total_tokens:
+        return "partial"
+    return "known"
+
+
+@dataclass(frozen=True, slots=True)
+class BucketValue:
+    """One chart/hour bucket value paired with token and unpriced-token coverage."""
+
+    value: float
+    tokens: int = 0
+    unpriced_tokens: int = 0
+
+    @property
+    def pricing_state(self) -> str:
+        return pricing_state(self.tokens, self.unpriced_tokens)
+
+
 @dataclass(slots=True)
 class UsageStats:
     tokens: TokenBreakdown = field(default_factory=TokenBreakdown)
@@ -85,12 +138,24 @@ class UsageStats:
     provider_thinking: dict[str, int] = field(default_factory=dict)
     # family label ("Claude", "Codex", "Antigravity", "Other") -> model name -> usage
     provider_models: dict[str, dict[str, ModelUsage]] = field(default_factory=dict)
+    # speed tier ("standard", "fast", "ultrafast") -> usage
+    by_speed: dict[str, ModelUsage] = field(default_factory=dict)
+    # family label -> speed tier -> usage
+    provider_speeds: dict[str, dict[str, ModelUsage]] = field(default_factory=dict)
 
     def add(self, model: str | None, when: datetime | None, input: int, cache_read: int,
             cache_write: int, output: int, subagent: bool, *, family: str = "Other", thinking: int = 0,
-            cost: CostBreakdown | None = None) -> None:
+            cost: CostBreakdown | None = None, speed: str | None = None, cache_write_1h: int = 0) -> None:
+        tier = _speed_key(speed)
         self.tokens.add_counts(input, cache_read, cache_write, output)
-        c = cost if cost is not None else step_cost(model, when, input, cache_read, cache_write, output)
+        c = (
+            cost
+            if cost is not None
+            else step_cost(
+                model, when, input, cache_read, cache_write, output,
+                speed=tier, cache_write_1h=cache_write_1h,
+            )
+        )
         self.cost.add(c)
         self.provider_tokens.setdefault(family, TokenBreakdown()).add_counts(input, cache_read, cache_write, output)
         self.provider_cost.setdefault(family, CostBreakdown()).add(c)
@@ -107,6 +172,12 @@ class UsageStats:
         mu.cost.add(c)
         mu.steps += 1
         mu.thinking_tokens += thinking
+        for speed_map in (self.by_speed, self.provider_speeds.setdefault(family, {})):
+            su = speed_map.setdefault(tier, ModelUsage())
+            su.tokens.add_counts(input, cache_read, cache_write, output)
+            su.cost.add(c)
+            su.steps += 1
+            su.thinking_tokens += thinking
         self.steps += 1
         if input + cache_read + cache_write > LARGE_CONTEXT_TOKENS:
             self.large_context_steps += 1
@@ -118,8 +189,9 @@ def filter_period_stats(stats: UsageStats, provider: str) -> UsageStats:
 
     if provider == "all":
         return deepcopy(stats)
-    family = provider.capitalize()
+    family = FAMILY_LABELS.get(provider, provider.capitalize())
     models = deepcopy(stats.provider_models.get(family, {}))
+    speeds = deepcopy(stats.provider_speeds.get(family, {}))
     tokens = deepcopy(stats.provider_tokens.get(family, TokenBreakdown()))
     cost = deepcopy(stats.provider_cost.get(family, CostBreakdown()))
     thinking = stats.provider_thinking.get(family, 0)
@@ -127,10 +199,24 @@ def filter_period_stats(stats: UsageStats, provider: str) -> UsageStats:
         tokens=tokens, cost=cost, thinking_tokens=thinking,
         provider_tokens={family: deepcopy(tokens)}, provider_cost={family: deepcopy(cost)},
         provider_thinking={family: thinking}, provider_models={family: models},
+        by_speed=speeds, provider_speeds={family: deepcopy(speeds)},
         model_tokens={name: row.tokens.total for name, row in models.items()},
         model_cost={name: row.cost.total for name, row in models.items()},
         steps=sum(row.steps for row in models.values()),
     )
+
+
+def _parse_iso(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _step_time(step: ModelStep) -> datetime | None:
+    return _parse_iso(step.started_at)
 
 
 def stats_for_node(node: ThreadTelemetryNode) -> UsageStats:
@@ -145,14 +231,39 @@ def stats_for_node(node: ThreadTelemetryNode) -> UsageStats:
             if identity in seen:
                 continue
             seen.add(identity)
-            try:
-                started_at = datetime.fromisoformat(step.started_at)
-            except (TypeError, ValueError):
-                started_at = None
-            stats.add(step.model or n.model, started_at, step.input_tokens, step.cache_read_tokens,
-                      step.cache_creation_tokens, step.output_tokens, subagent=n is not node,
-                      family=family_label(step.provider or n.provider or provider_key(n.driver, n.provider_instance_id)),
-                      thinking=step.thinking_tokens)
+            started_at = _step_time(step)
+            family = family_label(step.provider or n.provider or provider_key(n.driver, n.provider_instance_id))
+            is_subagent = n is not node
+            if step.usage_parts is None:
+                stats.add(
+                    step.model or n.model,
+                    started_at,
+                    step.input_tokens,
+                    step.cache_read_tokens,
+                    step.cache_creation_tokens,
+                    step.output_tokens,
+                    subagent=is_subagent,
+                    family=family,
+                    thinking=step.thinking_tokens,
+                )
+            else:
+                thinking_idx = next((i for i, p in enumerate(step.usage_parts) if p.output > 0), 0)
+                for idx, part in enumerate(step.usage_parts):
+                    part_model = part.model or step.model or n.model
+                    part_time = _parse_iso(part.timestamp) or started_at
+                    stats.add(
+                        part_model,
+                        part_time,
+                        part.input,
+                        part.cache_read,
+                        part.cache_write,
+                        part.output,
+                        subagent=is_subagent,
+                        family=family,
+                        thinking=step.thinking_tokens if idx == thinking_idx else 0,
+                        speed=part.speed,
+                        cache_write_1h=part.cache_write_1h,
+                    )
     return stats
 
 
@@ -167,17 +278,35 @@ def provider_breakdown(node: ThreadTelemetryNode) -> dict[str, dict[str, int]]:
     return result
 
 
-def _step_time(step: ModelStep) -> datetime | None:
-    try:
-        return datetime.fromisoformat(step.started_at) if step.started_at else None
-    except (TypeError, ValueError):
-        return None
-
-
 def step_usd(model: str | None, step: ModelStep) -> CostBreakdown:
     """Estimated list-price cost of one recorded step."""
-    return step_cost(model, _step_time(step), step.input_tokens, step.cache_read_tokens,
-                     step.cache_creation_tokens, step.output_tokens)
+    started_at = _step_time(step)
+    if step.usage_parts is None:
+        return step_cost(
+            step.model or model,
+            started_at,
+            step.input_tokens,
+            step.cache_read_tokens,
+            step.cache_creation_tokens,
+            step.output_tokens,
+        )
+    total = CostBreakdown()
+    for part in step.usage_parts:
+        part_model = part.model or step.model or model
+        part_time = _parse_iso(part.timestamp) or started_at
+        total.add(
+            step_cost(
+                part_model,
+                part_time,
+                part.input,
+                part.cache_read,
+                part.cache_write,
+                part.output,
+                speed=_speed_key(part.speed),
+                cache_write_1h=part.cache_write_1h,
+            )
+        )
+    return total
 
 
 def node_cost(node: ThreadTelemetryNode, rollup: bool = True) -> CostBreakdown:
@@ -185,7 +314,12 @@ def node_cost(node: ThreadTelemetryNode, rollup: bool = True) -> CostBreakdown:
     if rollup:
         return stats_for_node(node).cost
     total = CostBreakdown()
+    seen = set()
     for step in node.steps:
+        identity = step.turn_key or (node.thread_id, step.source, step.provider_turn_id, step.step_index)
+        if identity in seen:
+            continue
+        seen.add(identity)
         total.add(step_usd(node.model, step))
     return total
 
@@ -199,7 +333,12 @@ def turn_cost(node: ThreadTelemetryNode) -> CostBreakdown | None:
     if not steps:
         return None
     total = CostBreakdown()
+    seen = set()
     for step in steps:
+        identity = step.turn_key or (node.thread_id, step.source, step.provider_turn_id, step.step_index)
+        if identity in seen:
+            continue
+        seen.add(identity)
         total.add(step_usd(node.model, step))
     return total
 
@@ -244,6 +383,8 @@ class PeriodUsage:
     cost_by_provider: dict[str, CostBreakdown] = field(default_factory=dict)
     cost_buckets: list[dict[str, float]] = field(default_factory=list)
     scope_cost_buckets: list[dict[str, float]] = field(default_factory=list)
+    unpriced_buckets: list[dict[str, int]] = field(default_factory=list)
+    scope_unpriced_buckets: list[dict[str, int]] = field(default_factory=list)
 
     def total_value(self, measure: str) -> float:
         return self.stats.cost.total if measure == "usd" else (self.stats.tokens.total or self.total.total)
@@ -259,6 +400,32 @@ class PeriodUsage:
             return self.scope_cost_buckets if measure == "usd" else self.scope_buckets
         return self.cost_buckets if measure == "usd" else self.buckets
 
+    def unpriced_series(self, split: str = "provider") -> list[dict[str, int]]:
+        if split == "scope":
+            return self.scope_unpriced_buckets
+        return self.unpriced_buckets
+
+    def bucket_pricing_states(self, split: str = "provider", provider: str = "all") -> list[str]:
+        tok_buckets = self.scope_buckets if split == "scope" else self.buckets
+        unp_buckets = self.scope_unpriced_buckets if split == "scope" else self.unpriced_buckets
+        target_family = (
+            FAMILY_LABELS.get(provider, provider)
+            if split != "scope" and provider != "all"
+            else None
+        )
+        states: list[str] = []
+        for i in range(len(self.window.bucket_starts)):
+            tb = tok_buckets[i] if i < len(tok_buckets) else {}
+            ub = unp_buckets[i] if i < len(unp_buckets) else {}
+            if target_family is not None:
+                tok = tb.get(target_family, 0)
+                unp = ub.get(target_family, 0)
+            else:
+                tok = sum(tb.values())
+                unp = sum(ub.values())
+            states.append(pricing_state(tok, unp))
+        return states
+
 
 def period_spark(period: PeriodUsage, measure: str, now: datetime, provider: str = "all") -> list[float | None]:
     """One value per window bucket; None for buckets starting after `now`."""
@@ -267,7 +434,7 @@ def period_spark(period: PeriodUsage, measure: str, now: datetime, provider: str
     result: list[float | None] = []
     target_family = FAMILY_LABELS.get(provider, provider) if provider != "all" else None
     for i, start in enumerate(starts):
-        if start > now:
+        if start.timestamp() > now.timestamp():
             result.append(None)
             continue
         if i < len(buckets):
@@ -278,6 +445,27 @@ def period_spark(period: PeriodUsage, measure: str, now: datetime, provider: str
                 result.append(sum(b.values()) if b else (0.0 if measure == "usd" else 0))
         else:
             result.append(0.0 if measure == "usd" else 0)
+    return result
+
+
+def period_spark_unpriced(period: PeriodUsage, now: datetime, provider: str = "all") -> list[int | None]:
+    """Unpriced token count per window bucket; None for buckets starting after `now`."""
+    buckets = period.unpriced_buckets
+    starts = period.window.bucket_starts
+    result: list[int | None] = []
+    target_family = FAMILY_LABELS.get(provider, provider) if provider != "all" else None
+    for i, start in enumerate(starts):
+        if start.timestamp() > now.timestamp():
+            result.append(None)
+            continue
+        if i < len(buckets):
+            b = buckets[i]
+            if target_family is not None:
+                result.append(b.get(target_family, 0))
+            else:
+                result.append(sum(b.values()) if b else 0)
+        else:
+            result.append(0)
     return result
 
 
@@ -345,6 +533,8 @@ class UsageStep:
     counts: tuple[int, int, int, int]   # input, cache_read, cache_creation, output
     cost: CostBreakdown
     thinking: int
+    speed: str | None = None
+    cache_write_1h: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -402,7 +592,7 @@ class UsageReport:
             return 0.0
         if not (today.window.start <= now < today.window.end):
             return 0.0
-        i = bisect_right(today.window.bucket_starts, now) - 1
+        i = bisect_right(today.window.bucket_starts, now.timestamp(), key=datetime.timestamp) - 1
         if i < 0:
             return 0.0
         spark = period_spark(today, measure, now, provider=provider)
@@ -411,12 +601,36 @@ class UsageReport:
         val = spark[i]
         return float(val) if val is not None else 0.0
 
+    def hour_summary(self, now: datetime, measure: str = "tokens", provider: str = "all") -> BucketValue:
+        today = self.periods.get("today")
+        if today is None or not (today.window.start <= now < today.window.end):
+            return BucketValue(0.0, 0, 0)
+        i = bisect_right(today.window.bucket_starts, now.timestamp(), key=datetime.timestamp) - 1
+        if i < 0:
+            return BucketValue(0.0, 0, 0)
+        val = self.hour_value(now, measure=measure, provider=provider)
+        target_family = FAMILY_LABELS.get(provider, provider) if provider != "all" else None
+        tok = 0
+        if i < len(today.buckets):
+            b = today.buckets[i]
+            tok = b.get(target_family, 0) if target_family is not None else sum(b.values())
+        unp = 0
+        if i < len(today.unpriced_buckets):
+            ub = today.unpriced_buckets[i]
+            unp = ub.get(target_family, 0) if target_family is not None else sum(ub.values())
+        return BucketValue(val, tok, unp)
+
 
 def _new_period(w: PeriodWindow) -> PeriodUsage:
     n = len(w.bucket_starts)
-    return PeriodUsage(w, TokenBreakdown(), {}, [{} for _ in range(n)], [],
-                       scope_buckets=[{} for _ in range(n)], cost_buckets=[{} for _ in range(n)],
-                       scope_cost_buckets=[{} for _ in range(n)])
+    return PeriodUsage(
+        w, TokenBreakdown(), {}, [{} for _ in range(n)], [],
+        scope_buckets=[{} for _ in range(n)],
+        cost_buckets=[{} for _ in range(n)],
+        scope_cost_buckets=[{} for _ in range(n)],
+        unpriced_buckets=[{} for _ in range(n)],
+        scope_unpriced_buckets=[{} for _ in range(n)],
+    )
 
 
 def _finish_period(usage: PeriodUsage) -> None:
@@ -427,6 +641,8 @@ def _finish_period(usage: PeriodUsage) -> None:
     usage.cost_buckets = [{f: b[f] for f in PROVIDER_ORDER if b.get(f, 0) != 0} for b in usage.cost_buckets]
     usage.scope_buckets = [{s: b[s] for s in SCOPE_ORDER if b.get(s, 0)} for b in usage.scope_buckets]
     usage.scope_cost_buckets = [{s: b[s] for s in SCOPE_ORDER if b.get(s, 0)} for b in usage.scope_cost_buckets]
+    usage.unpriced_buckets = [{f: b[f] for f in PROVIDER_ORDER if b.get(f, 0) != 0} for b in usage.unpriced_buckets]
+    usage.scope_unpriced_buckets = [{s: b[s] for s in SCOPE_ORDER if b.get(s, 0)} for b in usage.scope_unpriced_buckets]
     usage.threads.sort(key=lambda row: (-row.tokens.total, row.title))
 
 
@@ -444,6 +660,11 @@ def _add_to_period(usage: PeriodUsage, idx: int, family: str, scope: str,
     sbucket[scope] = sbucket.get(scope, 0) + tokens
     scbucket = usage.scope_cost_buckets[idx]
     scbucket[scope] = scbucket.get(scope, 0.0) + cost.total
+    if cost.unpriced_tokens:
+        ubucket = usage.unpriced_buckets[idx]
+        ubucket[family] = ubucket.get(family, 0) + cost.unpriced_tokens
+        subucket = usage.scope_unpriced_buckets[idx]
+        subucket[scope] = subucket.get(scope, 0) + cost.unpriced_tokens
 
 
 def provider_family(driver: str | None, provider_instance_id: str | None = None) -> str:
@@ -473,6 +694,10 @@ def period_label(key: str, offset: int, first: date, now: datetime) -> str:
         return f"{first:%B %Y}"
     if key == "lifetime":
         return "Lifetime"
+    if key in _ROLLING_DURATIONS:
+        if offset == 0:
+            return PERIOD_LABELS[key]
+        return f"{key} from {first:%a} {first.day} {first:%b}{year_suffix}"
     raise ValueError(f"unknown period: {key}")
 
 
@@ -498,6 +723,23 @@ def period_window(key: str, now: datetime, offset: int = 0, first_date: date | N
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     zone = now.tzinfo
+    if key in _ROLLING_DURATIONS:
+        duration = _ROLLING_DURATIONS[key]
+        now_utc = now.astimezone(timezone.utc)
+        end_utc = now_utc + duration * offset
+        start_utc = end_utc - duration
+        step = timedelta(hours=1) if key == "24h" else timedelta(days=1)
+        count = 24 if key == "24h" else duration.days
+        starts = [_to_local(start_utc + step * i, zone) for i in range(count)]
+        first = _to_local(start_utc, zone).date()
+        return PeriodWindow(
+            key,
+            period_label(key, offset, first, now),
+            _to_local(start_utc, zone),
+            _to_local(end_utc, zone),
+            "hour" if key == "24h" else "day",
+            starts,
+        )
     day = _to_local(now, zone).date()
     if key == "today":
         first = day + timedelta(days=offset)
@@ -537,6 +779,11 @@ def period_window(key: str, now: datetime, offset: int = 0, first_date: date | N
 def offset_for(key: str, moment: datetime, now: datetime) -> int:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
+    if key in _ROLLING_DURATIONS:
+        duration = _ROLLING_DURATIONS[key]
+        now_utc = now.astimezone(timezone.utc)
+        moment_utc = moment.astimezone(timezone.utc)
+        return ((moment_utc - now_utc) // duration) + 1
     zone = now.tzinfo
     d1 = _to_local(moment, zone).date()
     d0 = _to_local(now, zone).date()
@@ -559,14 +806,15 @@ def build_period(window: PeriodWindow, steps: Sequence[UsageStep], provider: str
     end_utc = window.end.astimezone(timezone.utc)
     lo = bisect_left(steps, start_utc, key=lambda s: s.t)
     hi = bisect_left(steps, end_utc, lo=lo, key=lambda s: s.t)
-    target_family = None if provider == "all" else FAMILY_LABELS[provider]
+    target_family = None if provider == "all" else FAMILY_LABELS.get(provider, provider)
     utc_starts = [d.astimezone(timezone.utc) for d in window.bucket_starts]
     rows: dict[str, tuple[ThreadUsage, set[str]]] = {}
     for step in steps[lo:hi]:
         if target_family is not None and step.family != target_family:
             continue
         usage.stats.add(step.model, step.t, *step.counts, subagent=step.subagent,
-                        family=step.family, thinking=step.thinking, cost=step.cost)
+                        family=step.family, thinking=step.thinking, cost=step.cost,
+                        speed=step.speed, cache_write_1h=step.cache_write_1h)
         _add_to_period(usage, bisect_right(utc_starts, step.t) - 1, step.family,
                        "Subagents" if step.subagent else "Main", step.counts, step.cost)
         if step.row_id not in rows:
@@ -622,7 +870,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     prev_by_session: dict[str, tuple[datetime, int, int]] = {}
     cold_counts: dict[str, int] = {}
     cold_penalties: dict[str, float] = {}
-    latest_own: dict[str, tuple[datetime, str, str | None, int]] = {}
+    latest_own: dict[str, tuple[datetime, str, str | None, int, str | None]] = {}
     ttl_observations: list[tuple[str, float, bool, datetime]] = []
     start = min(w.start.astimezone(timezone.utc) for w in windows.values())
     end = max(w.end.astimezone(timezone.utc) for w in windows.values())
@@ -646,15 +894,22 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             status = statuses.get(row_id, "idle")
         counts = tuple(step[name] for name in ("input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"))
         model = step["model"] or sessions[step["session_key"]].model if step["session_key"] in sessions else step["model"]
-        cost = step_cost(model, t, *counts)
-        thinking = step["thinking_tokens"] if "thinking_tokens" in step.keys() else 0
+        step_keys = step.keys()
+        raw_speed = step["speed"] if "speed" in step_keys else None
+        speed = normalize_speed(raw_speed)
+        cache_write_1h = int(step["cache_write_1h"] or 0) if "cache_write_1h" in step_keys else 0
+        cost = step_cost(model, t, *counts, speed=_speed_key(speed), cache_write_1h=cache_write_1h)
+        thinking = step["thinking_tokens"] if "thinking_tokens" in step_keys else 0
 
         session_key = step["session_key"]
         ctx = sum(counts)
         prompt = counts[0] + counts[1] + counts[2]
         if session_key in prev_by_session:
             prev_ts, prev_ctx, prev_prompt = prev_by_session[session_key]
-            penalty = detect_cold_rewrite(prev_ts, prev_ctx, t, family, model, counts, cost)
+            penalty = detect_cold_rewrite(
+                prev_ts, prev_ctx, t, family, model, counts, cost,
+                speed=speed, cache_write_1h=cache_write_1h,
+            )
             if penalty > 0.0:
                 cold_counts[row_id] = cold_counts.get(row_id, 0) + 1
                 cold_penalties[row_id] = cold_penalties.get(row_id, 0.0) + penalty
@@ -665,7 +920,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         prev_by_session[session_key] = (t, ctx, prompt)
         if not is_subagent and ctx > 0:
             if row_id not in latest_own or t >= latest_own[row_id][0]:
-                latest_own[row_id] = (t, family, model, ctx)
+                latest_own[row_id] = (t, family, model, ctx, speed)
         if row_id not in all_time:
             all_time[row_id] = (ThreadUsage(row_id, title, status, [], TokenBreakdown(), recent_days=[0] * RECENT_DAYS), set())
         life, life_families = all_time[row_id]
@@ -683,10 +938,11 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         if sum(counts):
             life_families.add(family)
         lifetime_stats.add(model, t, *counts, subagent=is_subagent, family=family,
-                           thinking=thinking, cost=cost)
+                           thinking=thinking, cost=cost, speed=speed, cache_write_1h=cache_write_1h)
         steps.append(UsageStep(
             t=t, family=family, row_id=row_id, title=title, status=status,
             subagent=is_subagent, model=model, counts=counts, cost=cost, thinking=thinking,
+            speed=speed, cache_write_1h=cache_write_1h,
         ))
     steps.sort(key=lambda s: s.t)
     if "lifetime" in windows and steps:
@@ -707,8 +963,9 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             last_step_ts=ts,
             cold_events=cold_counts.get(row_id, 0),
             cold_penalty_usd=cold_penalties.get(row_id, 0.0),
+            speed=spd,
         )
-        for row_id, (ts, fam, mod, ctx) in latest_own.items()
+        for row_id, (ts, fam, mod, ctx, spd) in latest_own.items()
     }
     ttl_profiles = build_ttl_profiles(ttl_observations, now=now)
     return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external,

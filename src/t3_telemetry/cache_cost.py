@@ -11,7 +11,7 @@ from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from .models import ThreadTelemetryNode
+from .models import ThreadTelemetryNode, normalize_speed
 from .prices import CostBreakdown, rate_for, step_cost
 from .providers import family_label, provider_key
 
@@ -93,6 +93,7 @@ class ChatCacheSnapshot:
     last_step_ts: datetime  # UTC-aware timestamp of that latest own-session step
     cold_events: int = 0
     cold_penalty_usd: float = 0.0
+    speed: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +157,9 @@ def detect_cold_rewrite(
     model: str | None,
     counts: tuple[int, int, int, int],
     cost: CostBreakdown,
+    *,
+    speed: str | None = None,
+    cache_write_1h: int = 0,
 ) -> float:
     """Detect whether a step suffered a cold cache rewrite penalty.
 
@@ -169,10 +173,11 @@ def detect_cold_rewrite(
     if gap_minutes < COLD_EVENT_MIN_GAP_MINUTES or prompt <= 0:
         return 0.0
 
+    tier = normalize_speed(speed) or "standard"
     if family == "Claude":
         if cw < COLD_EVENT_MIN_TOKENS or (cw / prompt) < COLD_EVENT_MIN_SHARE:
             return 0.0
-        warm_cost = step_cost(model, ts, inp, cr + cw, 0, out)
+        warm_cost = step_cost(model, ts, inp, cr + cw, 0, out, speed=tier)
         return max(0.0, cost.total - warm_cost.total)
 
     if (
@@ -181,7 +186,16 @@ def detect_cold_rewrite(
         or (inp / prompt) < COLD_EVENT_MIN_SHARE
     ):
         return 0.0
-    warm_cost = step_cost(model, ts, 0, cr + inp, cw, out)
+    warm_cost = step_cost(
+        model,
+        ts,
+        0,
+        cr + inp,
+        cw,
+        out,
+        speed=tier,
+        cache_write_1h=cache_write_1h,
+    )
     return max(0.0, cost.total - warm_cost.total)
 
 
@@ -508,7 +522,8 @@ def estimate_cache(
         ttl_source = "documented" if snapshot.family == "Claude" else "default"
         ttl_estimated = snapshot.family != "Claude"
 
-    rate = rate_for(snapshot.model, now_utc, snapshot.context_tokens) if snapshot.context_tokens > 0 else None
+    tier = normalize_speed(snapshot.speed) or "standard"
+    rate = rate_for(snapshot.model, now_utc, snapshot.context_tokens, speed=tier) if snapshot.context_tokens > 0 else None
 
     if rate is None or snapshot.context_tokens <= 0 or ttl is None:
         return CacheEstimate(
@@ -602,7 +617,16 @@ def node_cache_snapshot(
 
     fam_key = last_step.provider or node.provider or provider_key(node.driver, node.provider_instance_id)
     family = family_label(fam_key)
-    model = last_step.model or node.model
+    part_speed = (
+        normalize_speed(last_step.usage_parts[-1].speed)
+        if last_step.usage_parts
+        else None
+    )
+    model = (
+        (last_step.usage_parts[-1].model if last_step.usage_parts else None)
+        or last_step.model
+        or node.model
+    )
 
     return ChatCacheSnapshot(
         family=family,
@@ -611,6 +635,7 @@ def node_cache_snapshot(
         last_step_ts=last_ts,
         cold_events=history.cold_events if history is not None else 0,
         cold_penalty_usd=history.cold_penalty_usd if history is not None else 0.0,
+        speed=part_speed if last_step.usage_parts else (history.speed if history is not None else None),
     )
 
 
