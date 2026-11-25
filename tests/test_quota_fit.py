@@ -4,7 +4,7 @@ from random import Random
 
 import pytest
 
-from t3_telemetry.prices import rate_for, step_cost
+from t3_telemetry.prices import RateCatalog, rate_for, step_cost, use_catalog
 from t3_telemetry.quota_fit import Estimate, ModelFit, fit_pool, headroom, nnls, rows_for_fit
 from t3_telemetry.quota_intervals import Interval
 
@@ -258,3 +258,114 @@ def test_recency_weighting_follows_a_limit_change():
     faded, = fit_pool(intervals, half_life_days=7, **kwargs).models
     assert flat.per_dollar.value == pytest.approx(0.002, rel=0.05)
     assert faded.per_dollar.value > flat.per_dollar.value * 1.15
+
+
+def test_absent_and_free_models_contribute_tokens_without_anchoring_usd_ratios():
+    catalog = RateCatalog.from_document({
+        "paid-model": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+        },
+        "free-model": {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "cache_read_input_token_cost": 0.0,
+            "cache_creation_input_token_cost": 0.0,
+        },
+    })
+    rng = Random(99)
+    intervals = []
+    for i in range(30):
+        start = NOW + timedelta(minutes=30 * i)
+        end = start + timedelta(minutes=15)
+        model = ("paid-model", "free-model", "absent-model")[i % 3]
+        output = rng.randrange(50_000, 150_000)
+        tokens = {(model, "output"): output}
+        costs = {}
+        unpriced = frozenset()
+        if model == "paid-model":
+            cost = output * 10.0 / 1e6
+            costs[model] = cost
+            delta = cost * 0.01
+        elif model == "free-model":
+            delta = output * 0.00001 / 1e6
+        else:
+            delta = output * 0.00002 / 1e6
+            unpriced = frozenset({model})
+        intervals.append(Interval("agy", "gemini", "5h", start, end, delta, tokens, costs, unpriced, True))
+
+    with use_catalog(catalog):
+        fit = fit_pool(intervals, instance_id="agy", pool="gemini", win="5h", lag_seconds=0, now=NOW)
+    assert fit is not None
+    by_model = {m.model: m for m in fit.models}
+    assert by_model["paid-model"].unpriced is False
+    assert by_model["paid-model"].per_dollar.value == pytest.approx(0.01, rel=0.05)
+    assert fit.reference_per_dollar == pytest.approx(by_model["paid-model"].per_dollar.value)
+    assert by_model["free-model"].unpriced is False
+    assert by_model["free-model"].per_dollar is None
+    assert by_model["free-model"].tokens > 0
+    assert by_model["absent-model"].unpriced is True
+    assert by_model["absent-model"].per_dollar is None
+    assert by_model["absent-model"].tokens > 0
+
+
+def test_mixed_evidence_model_cannot_anchor_usd_reference_or_proportionality():
+    from t3_telemetry.quota_report import format_quota_cost
+
+    catalog = RateCatalog.from_document({
+        "paid-model": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+        },
+        "mixed-model": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+        },
+    })
+    rng = Random(123)
+    intervals = []
+    for i in range(10):
+        start = NOW + timedelta(minutes=30 * i)
+        end = start + timedelta(minutes=15)
+        output = rng.randrange(50_000, 150_000)
+        cost = output * 10.0 / 1e6
+        intervals.append(Interval(
+            "agy", "gemini", "5h", start, end, cost * 0.01,
+            {("paid-model", "output"): output}, {"paid-model": cost}, frozenset(), True,
+        ))
+    for i in range(10, 20):
+        start = NOW + timedelta(minutes=30 * i)
+        end = start + timedelta(minutes=15)
+        output = rng.randrange(50_000, 150_000)
+        cost = output * 10.0 / 1e6
+        intervals.append(Interval(
+            "agy", "gemini", "5h", start, end, cost * 0.05,
+            {("mixed-model", "output"): output}, {"mixed-model": cost}, frozenset(), True,
+        ))
+    for i in range(20, 23):
+        start = NOW + timedelta(minutes=30 * i)
+        end = start + timedelta(minutes=15)
+        output = rng.randrange(50_000, 150_000)
+        intervals.append(Interval(
+            "agy", "gemini", "5h", start, end, output * 0.0005 / 1e6,
+            {("mixed-model", "output"): output}, {}, frozenset({"mixed-model"}), True,
+        ))
+
+    with use_catalog(catalog):
+        fit = fit_pool(intervals, instance_id="agy", pool="gemini", win="5h", lag_seconds=0, now=NOW)
+    assert fit is not None
+    by_model = {m.model: m for m in fit.models}
+    assert by_model["paid-model"].unpriced is False
+    assert by_model["paid-model"].per_dollar.value == pytest.approx(0.01, rel=0.05)
+    assert by_model["mixed-model"].unpriced is True
+    assert by_model["mixed-model"].tokens > 0
+    assert by_model["mixed-model"].per_mtok_mix is not None
+    assert fit.reference_per_dollar == pytest.approx(by_model["paid-model"].per_dollar.value)
+    assert fit.proportional is None
+    assert format_quota_cost(fit, by_model["mixed-model"], 1.0) == "unpriced"

@@ -156,6 +156,8 @@ def format_quota_tokens(fit: PoolFit, model: ModelFit, fraction: float) -> str:
 
 
 def format_quota_cost(fit: PoolFit, model: ModelFit, fraction: float = 1.0) -> str:
+    if model.unpriced:
+        return "unpriced"
     if fit.r2 <= 0 or model.per_dollar is None or model.per_dollar.value <= 0:
         return "—"
     if model.per_dollar.low is not None and model.per_dollar.low <= 0:

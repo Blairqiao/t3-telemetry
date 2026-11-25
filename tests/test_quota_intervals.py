@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from t3_telemetry.prices import RateCatalog, step_cost, use_catalog
 from t3_telemetry.quota_intervals import base_model, build_intervals, pool_for, session_accounts
 from t3_telemetry.store import SessionRecord, TelemetryStore
 
@@ -171,3 +172,60 @@ def test_argon_steps_join_the_gemini_pool_only_after_the_split_ends():
     split, = build_intervals(readings, steps, accounts,
                              argon_split_until={"agy": START + timedelta(seconds=30)})
     assert split.tokens["gemini-4-argon", "output"] == 400
+
+
+def test_build_intervals_prices_speed_1h_writes_free_and_absent_models():
+    catalog = RateCatalog.from_document({
+        "hand-priced": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+            "cache_creation_input_token_cost_above_1hr": 5e-6,
+            "provider_specific_entry": {"fast": 2.0},
+        },
+        "free-model": {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "cache_read_input_token_cost": 0.0,
+            "cache_creation_input_token_cost": 0.0,
+        },
+    })
+    readings = [quota_row(0, 0.10), quota_row(1, 0.20)]
+    steps = [
+        {
+            **step_row(10, model="hand-priced"),
+            "input_tokens": 1000,
+            "cache_read_tokens": 2000,
+            "cache_creation_tokens": 3000,
+            "output_tokens": 500,
+            "speed": "fast",
+            "cache_write_1h": 1000,
+        },
+        {
+            **step_row(20, model="free-model"),
+            "input_tokens": 400,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "output_tokens": 100,
+        },
+        {
+            **step_row(30, model="absent-model"),
+            "input_tokens": 200,
+            "cache_read_tokens": 0,
+            "cache_creation_tokens": 0,
+            "output_tokens": 50,
+        },
+    ]
+    # Fast multiplier 2x: input=4/M, cache_read=0.4/M, cache_write_5m=5/M (2000 tok),
+    # cache_write_1h=10/M (1000 tok), output=20/M.
+    expected_usd = (1000 * 4.0 + 2000 * 0.4 + 2000 * 5.0 + 1000 * 10.0 + 500 * 20.0) / 1e6
+    with use_catalog(catalog):
+        assert step_cost("hand-priced", START, 1000, 2000, 3000, 500, speed="fast", cache_write_1h=1000).total == pytest.approx(expected_usd)
+        interval, = build_intervals(readings, steps, {"ours": "agy"})
+
+    assert interval.cost == {"hand-priced": pytest.approx(expected_usd)}
+    assert interval.unpriced == frozenset({"absent-model"})
+    assert interval.tokens["hand-priced", "output"] == 500
+    assert interval.tokens["free-model", "output"] == 100
+    assert interval.tokens["absent-model", "output"] == 50
