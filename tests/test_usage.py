@@ -874,3 +874,203 @@ def test_usage_report_cache_snapshots(tmp_path):
     assert snapshot2.cold_penalty_usd == pytest.approx(expected_penalty)
 
     store.close()
+
+
+def test_rolling_periods_constants_and_keys():
+    from t3_telemetry.usage import PERIODS, PERIOD_LABELS, ROLLING_PERIODS, period_keys
+
+    assert PERIODS == ("today", "week", "month", "lifetime")
+    assert ROLLING_PERIODS == ("24h", "7d", "30d", "90d")
+    assert period_keys("calendar") == PERIODS
+    assert period_keys("rolling") == ROLLING_PERIODS
+    for key in (*PERIODS, *ROLLING_PERIODS):
+        assert key in PERIOD_LABELS
+    with pytest.raises(ValueError, match="unknown period mode"):
+        period_keys("weekly")
+
+
+def test_rolling_windows_dst_exact_elapsed_time(monkeypatch):
+    import time as time_module
+    from datetime import timedelta, timezone
+    from t3_telemetry.usage import ROLLING_PERIODS
+
+    ny = ZoneInfo("America/New_York")
+    spring_now = datetime(2026, 3, 8, 12, 0, tzinfo=ny)   # spring-forward day (23h local day)
+    fall_now = datetime(2026, 11, 1, 12, 0, tzinfo=ny)    # fall-back day (25h local day)
+
+    expected = {
+        "24h": (24, timedelta(hours=1), timedelta(hours=24), "hour"),
+        "7d": (7, timedelta(days=1), timedelta(days=7), "day"),
+        "30d": (30, timedelta(days=1), timedelta(days=30), "day"),
+        "90d": (90, timedelta(days=1), timedelta(days=90), "day"),
+    }
+
+    for now in (spring_now, fall_now):
+        for key in ROLLING_PERIODS:
+            count, step, duration, bucket_kind = expected[key]
+            for offset in (0, -1, -2):
+                win = period_window(key, now, offset)
+                assert win.bucket == bucket_kind
+                assert len(win.bucket_starts) == count
+                start_utc = win.start.astimezone(timezone.utc)
+                end_utc = win.end.astimezone(timezone.utc)
+                assert end_utc - start_utc == duration
+                assert end_utc == now.astimezone(timezone.utc) + duration * offset
+                utc_starts = [b.astimezone(timezone.utc) for b in win.bucket_starts]
+                assert utc_starts[0] == start_utc
+                for i in range(count - 1):
+                    assert utc_starts[i + 1] - utc_starts[i] == step
+                assert end_utc - utc_starts[-1] == step
+
+    # Also verify system fixed-offset zone across DST boundary
+    monkeypatch.setenv("TZ", "America/New_York")
+    time_module.tzset()
+    try:
+        fixed_now = datetime(2026, 11, 2, 12, 0, tzinfo=ny).astimezone()
+        w24 = period_window("24h", fixed_now, -1)
+        assert w24.end.astimezone(timezone.utc) - w24.start.astimezone(timezone.utc) == timedelta(hours=24)
+        assert len(w24.bucket_starts) == 24
+        w7 = period_window("7d", fixed_now, 0)
+        assert w7.end.astimezone(timezone.utc) - w7.start.astimezone(timezone.utc) == timedelta(days=7)
+        assert len(w7.bucket_starts) == 7
+    finally:
+        monkeypatch.undo()
+        time_module.tzset()
+
+
+def test_rolling_offset_for_boundaries():
+    from datetime import timedelta, timezone
+    from t3_telemetry.usage import ROLLING_PERIODS, offset_for
+
+    ny = ZoneInfo("America/New_York")
+    refs = (
+        datetime(2026, 3, 8, 12, 0, tzinfo=ny),
+        datetime(2026, 11, 1, 12, 0, tzinfo=ny),
+        datetime(2027, 1, 1, 0, 15, tzinfo=ZONE),
+    )
+    for ref in refs:
+        for key in ROLLING_PERIODS:
+            for offset in range(0, -6, -1):
+                win = period_window(key, ref, offset)
+                assert offset_for(key, win.start, ref) == offset
+                assert offset_for(key, win.end - timedelta(microseconds=1), ref) == offset
+                assert offset_for(key, win.end, ref) == offset + 1
+
+
+def test_rolling_report_boundaries_providers_cache_and_controls(tmp_path):
+    from datetime import timedelta, timezone
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import PERIODS, ROLLING_PERIODS, build_store_usage_report, period_spark
+
+    store = TelemetryStore(tmp_path / "rolling.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:main", "claude", "c-main", model="claude-opus-5-5"),
+        SessionRecord("codex:main", "codex", "x-main", model="gpt-6.1-sol"),
+    ])
+    store.replace_t3_graph(
+        [{"thread_id": "t1", "title": "T1"}, {"thread_id": "t2", "title": "T2"}],
+        [
+            {"session_key": "claude:main", "thread_id": "t1"},
+            {"session_key": "codex:main", "thread_id": "t2"},
+        ],
+    )
+
+    # Anchor: 2026-11-01T17:00:00Z (2026-11-01 12:00 EST, fall-back DST day in NY, straddling month end)
+    ny = ZoneInfo("America/New_York")
+    anchor = datetime(2026, 11, 1, 12, 0, tzinfo=ny)
+    anchor_utc = anchor.astimezone(timezone.utc)
+
+    # Exact shared boundaries and straddling midnight / month end / DST fold
+    fixtures = [
+        # Exactly at anchor (excluded from offset 0 since [start, end) is half-open)
+        ("claude:main", "at-end", anchor_utc, 999),
+        # 1 microsecond before anchor -> offset 0 of 24h (bucket 23)
+        ("claude:main", "in-24h-0", anchor_utc - timedelta(microseconds=1), 100),
+        # Exact lower boundary of 24h offset 0 -> belongs to offset 0, NOT offset -1
+        ("codex:main", "bound-24h-0", anchor_utc - timedelta(hours=24), 200),
+        # 1 microsecond before 24h offset 0 -> belongs to 24h offset -1 (and 7d offset 0)
+        ("claude:main", "in-24h-neg1", anchor_utc - timedelta(hours=24, microseconds=1), 300),
+        # Across Oct/Nov midnight UTC (2026-10-31T23:59:59Z) -> 24h offset 0
+        ("codex:main", "oct-utc", datetime(2026, 10, 31, 23, 59, 59, tzinfo=timezone.utc), 50),
+        # Exact lower boundary of 7d offset -1 (14 days before anchor)
+        ("claude:main", "bound-7d-neg1", anchor_utc - timedelta(days=14), 400),
+    ]
+    store.upsert_steps([
+        StepRecord(sess, eid, utc_iso(ts), input_tokens=tok)
+        for sess, eid, ts, tok in fixtures
+    ])
+
+    report = build_store_usage_report(store, anchor)
+
+    # 24h offset 0: in-24h-0 (100) + bound-24h-0 (200) + oct-utc (50) = 350
+    p24_0 = report.period("24h", 0, "all")
+    assert p24_0.total.total == 350
+    assert p24_0.stats.tokens.total == 350
+    assert len(p24_0.buckets) == 24
+    assert sum(sum(b.values()) for b in p24_0.buckets) == 350
+    spark_24 = period_spark(p24_0, "tokens", anchor, "all")
+    assert len(spark_24) == 24
+    assert sum(v for v in spark_24 if v is not None) == 350
+    assert sum(sum(b.values()) for b in p24_0.cost_buckets) == pytest.approx(p24_0.stats.cost.total)
+
+    # 24h offset -1: only in-24h-neg1 (300); bound-24h-0 must NOT appear here
+    p24_neg1 = report.period("24h", -1, "all")
+    assert p24_neg1.total.total == 300
+    assert sum(sum(b.values()) for b in p24_neg1.buckets) == 300
+
+    # Provider scopes
+    p24_0_claude = report.period("24h", 0, "claude")
+    assert p24_0_claude.total.total == 100
+    assert sum(sum(b.values()) for b in p24_0_claude.buckets) == 100
+    p24_0_codex = report.period("24h", 0, "codex")
+    assert p24_0_codex.total.total == 250
+    assert sum(sum(b.values()) for b in p24_0_codex.buckets) == 250
+
+    # 7d offset 0: 100 + 200 + 300 + 50 = 650 (bound-7d-neg1 is at -14d, so in 7d offset -1)
+    p7_0 = report.period("7d", 0, "all")
+    assert p7_0.total.total == 650
+    assert len(p7_0.buckets) == 7
+    assert sum(sum(b.values()) for b in p7_0.buckets) == 650
+
+    p7_neg1 = report.period("7d", -1, "all")
+    assert p7_neg1.total.total == 400
+    assert len(p7_neg1.buckets) == 7
+    assert sum(sum(b.values()) for b in p7_neg1.buckets) == 400
+
+    # Oldest offset
+    assert report.min_offset("24h") == -13
+    assert report.min_offset("7d") == -1
+    assert report.min_offset("30d") == 0
+    assert report.min_offset("90d") == 0
+    assert report.min_offset("lifetime") == 0
+
+    # Period cache identity
+    assert report.period("24h", 0, "all") is p24_0
+    assert report.period("24h", 0, "claude") is p24_0_claude
+    assert report.period("24h", -1, "all") is p24_neg1
+    assert report.period("today", 0, "all") is report.periods["today"]
+
+    # Day / week / lifetime controls remain intact
+    # today = [2026-11-01T04:00:00Z, 2026-11-02T05:00:00Z) -> at-end (999) + in-24h-0 (100) = 1099
+    assert report.periods["today"].total.total == 1099
+    # week = [2026-10-26T04:00:00Z, 2026-11-02T05:00:00Z) -> 999 + 100 + 200 + 300 + 50 = 1649
+    assert report.periods["week"].total.total == 1649
+    assert report.lifetime("t1") + report.lifetime("t2") == 2049
+
+    # Empty windows have correctly sized zero buckets
+    empty_store = TelemetryStore(":memory:")
+    empty_report = build_store_usage_report(empty_store, anchor)
+    expected_lens = {"24h": 24, "7d": 7, "30d": 30, "90d": 90}
+    for key in ROLLING_PERIODS:
+        ep = empty_report.period(key, 0, "all")
+        assert ep.total.total == 0
+        assert len(ep.buckets) == expected_lens[key]
+        assert all(b == {} for b in ep.buckets)
+        sp = period_spark(ep, "tokens", anchor, "all")
+        assert sp == [0] * expected_lens[key]
+        assert empty_report.min_offset(key) == 0
+    for key in PERIODS:
+        assert empty_report.min_offset(key) == 0
+
+    store.close()
+    empty_store.close()
