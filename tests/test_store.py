@@ -472,3 +472,66 @@ def test_speed_and_cache_write_1h_merge_and_backfill_precedence(tmp_path):
     assert by_id["unlabeled"]["speed"] == "standard"
     assert (by_id["m1"]["speed"], by_id["m1"]["cache_write_1h"]) == ("fast", 300)
     store.close()
+
+
+def test_monotonic_item_and_turn_lifecycle_never_reopens_terminal(tmp_path):
+    from t3_telemetry.store import ItemRecord, TurnRecord
+
+    store = TelemetryStore(tmp_path / "mono.db")
+    store.upsert_turns([
+        TurnRecord("s", "t1", started_at="01", status="running"),
+        TurnRecord("s", "t2", started_at="02", completed_at="02"),
+    ])
+    store.upsert_turns([
+        TurnRecord("s", "t1", completed_at="05", status="completed"),
+        TurnRecord("s", "t2", started_at="02", status="failed"),
+    ])
+    # Replaying older running or timestamp-only TurnRecord never reopens terminal turns.
+    store.upsert_turns([
+        TurnRecord("s", "t1", started_at="01", status="running"),
+        TurnRecord("s", "t1", started_at="01", status=None),
+        TurnRecord("s", "t2", started_at="02", status="completed"),
+    ])
+    turns = {r["turn_id"]: r for r in store.turns_for(["s"])}
+    assert turns["t1"]["status"] == "completed"
+    assert turns["t2"]["status"] == "failed"
+
+    # Item finish-first then start converges and never reopens completed/failed items.
+    store.upsert_items([ItemRecord("s", "i1", "t1", 1, "tool", status="completed", completed_at="04")])
+    store.upsert_items([ItemRecord("s", "i1", "t1", 1, "run", text="pytest", status="running", started_at="03", tool_name="Bash")])
+    # Terminal details (text, kind, fields, tool_name) are preserved when a differing start replays.
+    store.upsert_items([ItemRecord("s", "i2", "t1", 2, "run", text="final cmd", status="completed",
+                                   completed_at="06", tool_name="RealTool", fields={"command": "final cmd"})])
+    store.upsert_items([ItemRecord("s", "i2", "t1", 2, "tool", text="initial cmd", status="running",
+                                   started_at="05", tool_name="OldTool", fields={"command": "initial cmd"})])
+    rows = {r["item_id"]: r for r in store.items_for(["s"])}
+    assert (rows["i1"]["kind"], rows["i1"]["text"], rows["i1"]["tool_name"], rows["i1"]["status"],
+            rows["i1"]["started_at"], rows["i1"]["completed_at"]) == (
+        "run", "pytest", "Bash", "completed", "03", "04",
+    )
+    assert (rows["i2"]["kind"], rows["i2"]["text"], rows["i2"]["tool_name"], rows["i2"]["status"],
+            rows["i2"]["started_at"], rows["i2"]["completed_at"], json.loads(rows["i2"]["fields_json"])) == (
+        "run", "final cmd", "RealTool", "completed", "05", "06", {"command": "final cmd"},
+    )
+    store.close()
+
+
+def test_interim_v8_store_adds_turns_status_column_and_invalidates_files(tmp_path):
+    path = tmp_path / "interim_v8.sqlite"
+    source = tmp_path / "rollout.jsonl"
+    store = TelemetryStore(path)
+    store.set_file(source, "codex", 10, 20, 10, "codex:1")
+    with store.conn:
+        store.conn.execute("ALTER TABLE turns DROP COLUMN status")
+        store.conn.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
+    store.close()
+
+    store = TelemetryStore(path)
+    assert "status" in {row[1] for row in store.conn.execute("PRAGMA table_info(turns)")}
+    assert store.get_file(source) is None
+    store.set_file(source, "codex", 10, 20, 10, "codex:1")
+    store.close()
+
+    store = TelemetryStore(path)
+    assert store.get_file(source) == (10, 20, 10)
+    store.close()
