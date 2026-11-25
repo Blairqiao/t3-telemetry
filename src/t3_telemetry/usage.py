@@ -26,7 +26,34 @@ from .providers import FAMILY_LABELS, family_label, provider_key
 from .store import TelemetryStore, attribute_session, utc_iso
 
 PERIODS = ("today", "week", "month", "lifetime")
-PERIOD_LABELS = {"today": "Today", "week": "This week", "month": "This month", "lifetime": "Lifetime"}
+ROLLING_PERIODS = ("24h", "7d", "30d", "90d")
+PERIOD_LABELS = {
+    "today": "Today",
+    "week": "This week",
+    "month": "This month",
+    "lifetime": "Lifetime",
+    "24h": "Last 24h",
+    "7d": "Last 7d",
+    "30d": "Last 30d",
+    "90d": "Last 90d",
+}
+_ROLLING_DURATIONS: dict[str, timedelta] = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+    "90d": timedelta(days=90),
+}
+
+
+def period_keys(mode: str) -> tuple[str, ...]:
+    """Return the four ordered period keys for ``calendar`` or ``rolling`` mode."""
+    if mode == "calendar":
+        return PERIODS
+    if mode == "rolling":
+        return ROLLING_PERIODS
+    raise ValueError(f"unknown period mode: {mode}")
+
+
 PROVIDER_ORDER = ("Claude", "Codex", "Antigravity", "Other")
 LARGE_CONTEXT_TOKENS = 200_000
 SCOPE_ORDER: tuple[str, ...] = ("Main", "Subagents")
@@ -267,7 +294,7 @@ def period_spark(period: PeriodUsage, measure: str, now: datetime, provider: str
     result: list[float | None] = []
     target_family = FAMILY_LABELS.get(provider, provider) if provider != "all" else None
     for i, start in enumerate(starts):
-        if start > now:
+        if start.timestamp() > now.timestamp():
             result.append(None)
             continue
         if i < len(buckets):
@@ -473,6 +500,10 @@ def period_label(key: str, offset: int, first: date, now: datetime) -> str:
         return f"{first:%B %Y}"
     if key == "lifetime":
         return "Lifetime"
+    if key in _ROLLING_DURATIONS:
+        if offset == 0:
+            return PERIOD_LABELS[key]
+        return f"{key} from {first:%a} {first.day} {first:%b}{year_suffix}"
     raise ValueError(f"unknown period: {key}")
 
 
@@ -498,6 +529,23 @@ def period_window(key: str, now: datetime, offset: int = 0, first_date: date | N
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     zone = now.tzinfo
+    if key in _ROLLING_DURATIONS:
+        duration = _ROLLING_DURATIONS[key]
+        now_utc = now.astimezone(timezone.utc)
+        end_utc = now_utc + duration * offset
+        start_utc = end_utc - duration
+        step = timedelta(hours=1) if key == "24h" else timedelta(days=1)
+        count = 24 if key == "24h" else duration.days
+        starts = [_to_local(start_utc + step * i, zone) for i in range(count)]
+        first = _to_local(start_utc, zone).date()
+        return PeriodWindow(
+            key,
+            period_label(key, offset, first, now),
+            _to_local(start_utc, zone),
+            _to_local(end_utc, zone),
+            "hour" if key == "24h" else "day",
+            starts,
+        )
     day = _to_local(now, zone).date()
     if key == "today":
         first = day + timedelta(days=offset)
@@ -537,6 +585,11 @@ def period_window(key: str, now: datetime, offset: int = 0, first_date: date | N
 def offset_for(key: str, moment: datetime, now: datetime) -> int:
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
+    if key in _ROLLING_DURATIONS:
+        duration = _ROLLING_DURATIONS[key]
+        now_utc = now.astimezone(timezone.utc)
+        moment_utc = moment.astimezone(timezone.utc)
+        return ((moment_utc - now_utc) // duration) + 1
     zone = now.tzinfo
     d1 = _to_local(moment, zone).date()
     d0 = _to_local(now, zone).date()
@@ -559,7 +612,7 @@ def build_period(window: PeriodWindow, steps: Sequence[UsageStep], provider: str
     end_utc = window.end.astimezone(timezone.utc)
     lo = bisect_left(steps, start_utc, key=lambda s: s.t)
     hi = bisect_left(steps, end_utc, lo=lo, key=lambda s: s.t)
-    target_family = None if provider == "all" else FAMILY_LABELS[provider]
+    target_family = None if provider == "all" else FAMILY_LABELS.get(provider, provider)
     utc_starts = [d.astimezone(timezone.utc) for d in window.bucket_starts]
     rows: dict[str, tuple[ThreadUsage, set[str]]] = {}
     for step in steps[lo:hi]:
