@@ -330,7 +330,7 @@ class NavigationState:
         else:
             self.selected_top_id = None
 
-    def sync_period_models(self, keys: list[tuple[str, str]], window: PeriodWindow) -> None:
+    def sync_period_models(self, keys: list[tuple[str, str]], window: PeriodWindow | None) -> None:
         self.current_period_window = window
         self.period_model_keys = keys
         if self.period_model_key not in keys:

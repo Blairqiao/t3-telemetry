@@ -3756,6 +3756,94 @@ def test_live_loop_builds_live_index_once_per_poll_and_reuses_it_on_key_and_resi
     assert "Bash" in first and "● 1 running of 2 subs" in first
 
 
+def test_navigation_redraws_while_snapshot_and_usage_period_are_loading(
+    synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import threading
+    from datetime import datetime
+
+    import t3_telemetry.cli as cli
+    import t3_telemetry.terminal as terminal
+    from t3_telemetry.usage import PERIODS, UsageCache, UsageReport
+
+    snapshot = cli.read_t3_state(synthetic_t3_dir)
+    snapshot_started = threading.Event()
+    snapshot_release = threading.Event()
+    period_started = threading.Event()
+    period_release = threading.Event()
+    period_built = threading.Event()
+    capture = CaptureLive()
+    report = UsageReport(datetime.now().astimezone(), {})
+    original_period = UsageReport.period
+    report.periods.update({key: report.period(key) for key in PERIODS})
+    first_read = True
+    now = 0.0
+
+    def read_snapshot(_):
+        nonlocal first_read
+        if first_read:
+            first_read = False
+        else:
+            snapshot_started.set()
+            assert snapshot_release.wait(2)
+            # Preserve the fixture's published snapshot during the test.
+            raise OSError("test refresh")
+        return snapshot
+
+    def read_period(self, key, offset=0, provider="all"):
+        if provider != "all" and self.cached_period(key, offset, provider) is None:
+            period_started.set()
+            assert period_release.wait(2)
+            period = original_period(self, key, offset, provider)
+            period_built.set()
+            return period
+        return original_period(self, key, offset, provider)
+
+    class Adapter(ScriptedAdapter):
+        waiting_for_frame = 0
+
+        def read_key(self, timeout):
+            nonlocal now
+            if len(self.actions) == 5:
+                now = 2.0  # Start a refresh immediately after selecting the provider.
+            elif len(self.actions) == 4:
+                assert snapshot_started.wait(2)
+                assert len(capture.updates) == 2
+                assert not period_started.is_set()  # Overview uses prebuilt totals.
+            elif len(self.actions) == 1:
+                assert period_started.wait(2)
+                assert "Loading usage" in _frame_text(capture.updates[-1])
+                period_release.set()
+                assert period_built.wait(2)
+                self.waiting_for_frame += 1
+                assert self.waiting_for_frame <= 20
+                threading.Event().wait(0.01)
+                return None
+            return super().read_key(timeout)
+
+        def end(self):
+            snapshot_release.set()
+            period_release.set()
+            super().end()
+
+    adapter = Adapter(["2", "TAB", "ENTER", "DOWN", "q"], initial_size=(61, 110))
+
+    # Quit after observing the completed Usage frame, while the snapshot read is blocked.
+    def update(frame, refresh=False):
+        capture.updates.append(frame)
+        if period_built.is_set() and "Loading usage" not in _frame_text(frame):
+            adapter.actions.clear()
+
+    capture.update = update
+    monkeypatch.setattr(terminal, "PosixTerminalAdapter", lambda: adapter)
+    monkeypatch.setattr(cli, "read_t3_state", read_snapshot)
+    monkeypatch.setattr(UsageReport, "period", read_period)
+    run_live_loop(_live_loop_args(synthetic_t3_dir), _max_iterations=2, _clock=lambda: now,
+                  _live_cls=lambda **kw: capture, _usage_cache=UsageCache(reader=lambda *_: report))
+    assert period_built.is_set()
+    assert "Loading usage" not in _frame_text(capture.updates[-1])
+
+
 def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
     synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):

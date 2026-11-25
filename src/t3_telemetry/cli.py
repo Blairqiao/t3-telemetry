@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
+from concurrent.futures import Future
+from contextlib import closing, nullcontext
 import json
 import math
 from pathlib import Path
@@ -12,7 +14,7 @@ import sys
 import threading
 import time
 from types import MappingProxyType
-from typing import Any, Callable
+from typing import Any, Callable, TypeVar
 
 from rich import box
 from rich.console import Console, Group
@@ -274,6 +276,22 @@ def _synced_store(args: argparse.Namespace, t3_dir: Path) -> tuple[TelemetryStor
         raise
 
 
+_ReadResult = TypeVar("_ReadResult")
+
+
+def _read_in_background(name: str, read: Callable[[], _ReadResult]) -> Future[_ReadResult]:
+    result: Future[_ReadResult] = Future()
+
+    def run() -> None:
+        try:
+            result.set_result(read())
+        except Exception as exc:
+            result.set_exception(exc)
+
+    threading.Thread(target=run, name=name, daemon=True).start()
+    return result
+
+
 def run_live_loop(
     args: argparse.Namespace,
     console: Console | None = None,
@@ -325,7 +343,8 @@ def run_live_loop(
         browser.navigation.notice = f"No T3 state at {paths.t3_state_db(t3_dir)}; usage only (see --t3-dir)"
     live_factory = _live_cls or Live
 
-    store = TelemetryStore(paths.store_path(args.store))
+    store_path = paths.store_path(args.store)
+    store = TelemetryStore(store_path)
     collector = None if args.no_store else (_collector or Collector(store, default_roots(t3_dir)))
     if _adapter is None and collector is not None and store.get_meta("last_sync_at") is None:
         # First run: backfill before the full-screen view opens, with visible progress,
@@ -333,12 +352,28 @@ def run_live_loop(
         _sync_with_progress(collector, _read_t3_or_empty(t3_dir))
     sync_worker: threading.Thread | None = None
 
+    def live_reader():
+        # A report scanning step history should not hold the store lock needed
+        # to build a selected chat on the input thread.
+        if _adapter is None:
+            return closing(TelemetryStore(store_path, read_only=True))
+        return nullcontext(store)
+
     def read_live_usage(_t3_dir: Path, snapshot: T3StateSnapshot) -> UsageReport:
         # Let the current collection pass finish before reading its rows.
         worker = sync_worker
         if worker is not None:
             worker.join()
-        return read_store_usage_report(store, snapshot)
+        with live_reader() as reader:
+            return read_store_usage_report(reader, snapshot)
+
+    def read_live_quota(directory: Path) -> QuotaReport:
+        with live_reader() as reader:
+            return build_quota_report(reader, directory, datetime.now(timezone.utc))
+
+    def read_live_reasoning(scope: ReasoningScope, baseline: str) -> ReasoningReport:
+        with live_reader() as reader:
+            return build_period_reasoning_report(reader, datetime.now(timezone.utc), scope, baseline=baseline)
 
     usage_cache = _usage_cache if _usage_cache is not None else UsageCache(
         background=True, reader=read_live_usage,
@@ -346,14 +381,12 @@ def run_live_loop(
     quota_cache = _quota_cache if _quota_cache is not None else QuotaCache(
         max_age=15.0,
         background=True,
-        reader=lambda d: build_quota_report(store, d, datetime.now(timezone.utc)),
+        reader=read_live_quota,
     )
     reasoning_cache = _reasoning_cache if _reasoning_cache is not None else ReasoningCache(
         max_age=15.0,
         background=True,
-        reader=lambda scope, base: build_period_reasoning_report(
-            store, datetime.now(timezone.utc), scope, baseline=base,
-        ),
+        reader=read_live_reasoning,
     )
     # Effort multipliers for every model in the open period, built like the per-model report.
     effort_cache = ReasoningCache(max_age=15.0, background=_reasoning_cache is None, reader=reasoning_cache.reader)
@@ -395,7 +428,11 @@ def run_live_loop(
     last_frame_now: datetime = datetime.now().astimezone()
     tree_node_cache: dict[str, ThreadTelemetryNode] = {}
     cached_node: ThreadTelemetryNode | None = None
-    cached_frame = None
+    syncing = True
+    pending_refresh = None
+    pending_period = None
+    period_usage = None
+    displayed_period_key = None
 
     query_resolved = False
     polls = 0
@@ -418,15 +455,54 @@ def run_live_loop(
         for c in n.subagents:
             index_telemetry_tree(c)
 
+    def read_live_data(refresh_limits: bool, initial: bool = False):
+        frame_now = datetime.now().astimezone()
+        snapshot = read_t3_state(t3_dir)
+        if initial and collector is not None:
+            collector.sync(snapshot)
+        with live_reader() as reader:
+            try:
+                live_index = build_live_index(reader, snapshot, now=frame_now)
+            except Exception:
+                live_index = None  # Keep the last complete index on screen.
+            is_syncing = reader.get_meta("last_sync_at") is None
+        limit_rows = limits_reader.read() if refresh_limits else None
+        return frame_now, snapshot, live_index, limit_rows, is_syncing
+
     def sync_period_selection(nav):
+        nonlocal pending_period, period_usage, displayed_period_key
         if usage is not None:
             nav.sync_period_bounds({key: usage.min_offset(key) for key in period_keys(nav.window_mode)})
-        if usage is None or nav.period is None or nav.reasoning_view or nav.stack:
+        if usage is None or nav.period is None or nav.quota_view or nav.reasoning_view or nav.stack:
             return
-        period = usage.period(nav.period, nav.period_offset, nav.home_provider)
+        key = (nav.period, nav.period_offset, nav.home_provider)
+        report = usage
+        if _adapter is None and isinstance(report, UsageReport):
+            period = report.cached_period(*key)
+            if period is None:
+                if pending_period is None:
+                    pending_period = _read_in_background(
+                        "period-refresh", lambda usage_report=report: usage_report.period(*key)
+                    )
+                if key != displayed_period_key:
+                    period_usage = None
+                    displayed_period_key = None
+                    nav.sync_top([])
+                    nav.sync_period_models([], None)
+                    return
+                report = period_usage
+                period = report.cached_period(*key)
+        else:
+            period = report.period(*key)
+        period_usage, displayed_period_key = report, key
         nav.sync_top([thread.thread_id for thread in period.top(nav.measure)])
         nav.sync_period_models([row.key for row in period_model_rows(period.stats, expanded=True, measure=nav.measure)
                                 if row.key is not None], period.window)
+
+    def frame_usage(nav):
+        if nav.period and not (nav.stack or nav.quota_view or nav.reasoning_view):
+            return period_usage
+        return usage
 
     def refresh_reasoning(nav):
         if nav.reasoning_view and nav.reasoning_scope:
@@ -505,6 +581,8 @@ def run_live_loop(
             live_ages,
             usage.generated_at if usage else None,
             len(usage.external) if usage is not None else None,
+            period_usage.generated_at if period_usage is not None else None,
+            syncing,
             quota.generated_at if quota else None,
             quota_cache.refreshing,
             reasoning.generated_at if reasoning else None,
@@ -530,27 +608,41 @@ def run_live_loop(
                     break
 
                 now = _clock()
+                period_ready = pending_period is not None and pending_period.done()
+                if period_ready:
+                    pending_period.result()
+                    pending_period = None
+                    sync_period_selection(browser.navigation)
+
                 if now >= deadline:
+                    poller_version = poller.version if poller is not None else -1
+                    refresh_limits = (last_limits_read is None or now - last_limits_read >= LIMITS_REFRESH_SECONDS
+                                      or poller_version != limits_version)
+                    # Keep the first frame synchronous, then serve input from the
+                    # published snapshot while the next refresh reads from disk.
+                    if polls and _adapter is None and pending_refresh is None:
+                        pending_refresh = _read_in_background(
+                            "live-refresh",
+                            lambda version=poller_version, refresh=refresh_limits: (version, read_live_data(refresh)),
+                        )
+
+                if now >= deadline and (pending_refresh is None or pending_refresh.done()):
                     polls += 1
                     try:
-                        frame_now = datetime.now().astimezone()
+                        if pending_refresh is None:
+                            initial_sync = polls == 1 and collector is not None and store.get_meta("last_sync_at") is None
+                            frame_now, snapshot, new_live, new_limits, syncing = read_live_data(refresh_limits, initial_sync)
+                            if initial_sync:
+                                last_sync = now
+                        else:
+                            completed, pending_refresh = pending_refresh, None
+                            poller_version, (frame_now, snapshot, new_live, new_limits, syncing) = completed.result()
                         last_frame_now = frame_now
-                        snapshot = read_t3_state(t3_dir)
-                        if polls == 1 and collector is not None and store.get_meta("last_sync_at") is None:
-                            collector.sync(snapshot)
-                            last_sync = now
                         start_sync(snapshot, now)
                         usage = usage_cache.get(t3_dir, snapshot)
-                        # One live index per status refresh, published as a read-only mapping.
-                        # A failed build keeps the last complete index on screen.
-                        if snapshot is not None and store is not None:
-                            try:
-                                new_live = build_live_index(store, snapshot, now=frame_now)
-                            except Exception:
-                                new_live = None
-                            if new_live is not None and new_live != dict(cached_live_index):
-                                cached_live_index = MappingProxyType(dict(new_live))
-                                live_version += 1
+                        if new_live is not None and new_live != cached_live_index:
+                            cached_live_index = MappingProxyType(new_live)
+                            live_version += 1
                         if browser.navigation.quota_view and not browser.navigation.stack:
                             force_q = browser.navigation.quota_refresh_requested
                             browser.navigation.quota_refresh_requested = False
@@ -559,10 +651,9 @@ def run_live_loop(
                         sync_period_selection(browser.navigation)
                         quota_effort = refresh_quota_effort(browser.navigation)
                         cached_snapshot = snapshot
-                        if (last_limits_read is None or now - last_limits_read >= LIMITS_REFRESH_SECONDS
-                                or (poller is not None and poller.version != limits_version)):
-                            limits_version = poller.version if poller is not None else -1
-                            limits = limits_reader.read()
+                        if new_limits is not None:
+                            limits_version = poller_version
+                            limits = new_limits
                             last_limits_read = now
                         tree_node_cache.clear()
 
@@ -656,21 +747,20 @@ def run_live_loop(
                                 width,
                                 args.max_steps,
                                 snapshot,
-                                usage=usage, now=frame_now, syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                                usage=frame_usage(browser.navigation), now=frame_now, syncing=syncing, limits=limits,
                                 quota=quota, quota_refreshing=quota_cache.refreshing,
                                 reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
                                 quota_effort=quota_effort,
                                 live_index=cached_live_index,
                             )
-                            cached_frame = frame
                             live.update(frame, refresh=True)
+                            period_ready = False
                             # The frame may settle list offsets; record the settled state.
                             last_signature = compute_signature(roots, node, browser.navigation, last_size, frame_now=frame_now)
                     except (sqlite3.Error, OSError) as e:
                         frame = Panel(f"[yellow]Database unavailable: {e}[/]", title="T3 Telemetry")
                         if str(e) != last_signature:
                             last_signature = str(e)
-                            cached_frame = frame
                             live.update(frame, refresh=True)
 
                     deadline = _clock() + args.interval
@@ -680,7 +770,7 @@ def run_live_loop(
 
                 try:
                     time_to_deadline = max(0.0, deadline - _clock())
-                    wait_time = min(0.05, time_to_deadline)
+                    wait_time = 0.05 if pending_refresh is not None else min(0.05, time_to_deadline)
                     key = adapter.read_key(wait_time)
                 except KeyboardInterrupt:
                     break
@@ -693,6 +783,8 @@ def run_live_loop(
                 if key is not None:
                     nav = browser.navigation
                     prior_reasoning_key = (nav.reasoning_scope, nav.reasoning_baseline)
+                    prior_screen = nav.current_screen
+                    prior_node = cached_node
                     if not browser.handle_key(key):
                         break
 
@@ -715,15 +807,14 @@ def run_live_loop(
                     else:
                         cached_node = tree_node_cache.get(active_id) if active_id else None
 
-                    if browser.navigation.stack and cached_node:
-                        cur_screen = browser.navigation.current_screen
-                        if cur_screen:
-                            cur_screen.title = cached_node.title
-                            browser.navigation.sync_children([c.thread_id for c in cached_node.subagents])
-                            feed = build_activity_entries(cached_node, args.max_steps)
-                            browser.navigation.sync_activities([e.entry_id for e in feed], launch_targets(feed))
+                    cur_screen = nav.current_screen
+                    if cur_screen and cached_node and (cur_screen is not prior_screen or cached_node is not prior_node):
+                        cur_screen.title = cached_node.title
+                        nav.sync_children([c.thread_id for c in cached_node.subagents])
+                        feed = build_activity_entries(cached_node, args.max_steps)
+                        nav.sync_activities([e.entry_id for e in feed], launch_targets(feed))
 
-                    if cached_node is not None:
+                    if cached_node is not None and cached_node is not prior_node:
                         node_key = make_agent_key(cached_node)
                         stored_samples = history_store.get(node_key)
                         if stored_samples:
@@ -757,13 +848,12 @@ def run_live_loop(
                         width,
                         args.max_steps,
                         cached_snapshot,
-                        usage=usage, now=last_frame_now, syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                        usage=frame_usage(browser.navigation), now=last_frame_now, syncing=syncing, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
                         quota_effort=quota_effort,
                         live_index=cached_live_index,
                     )
-                    cached_frame = frame
                     live.update(frame, refresh=True)
                     last_signature = compute_signature(
                         cached_roots,
@@ -772,7 +862,7 @@ def run_live_loop(
                         last_size,
                         frame_now=last_frame_now,
                     )
-                elif size_changed:
+                elif size_changed or period_ready:
                     height, width = last_size
                     frame = _browser_frame(
                         cached_roots,
@@ -782,13 +872,12 @@ def run_live_loop(
                         width,
                         args.max_steps,
                         cached_snapshot,
-                        usage=usage, now=last_frame_now, syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                        usage=frame_usage(browser.navigation), now=last_frame_now, syncing=syncing, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
                         quota_effort=quota_effort,
                         live_index=cached_live_index,
                     )
-                    cached_frame = frame
                     live.update(frame, refresh=True)
                     last_signature = compute_signature(
                         cached_roots,
@@ -1320,7 +1409,9 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     periods = []
     for key in period_keys(nav.window_mode):
         if usage is not None and hasattr(usage, "period"):
-            period = usage.period(key, 0, nav.home_provider)
+            # The Overview only needs provider totals and buckets, which are
+            # already available in the unfiltered period.
+            period = usage.period(key)
         elif usage is not None and hasattr(usage, "periods") and key in usage.periods:
             period = usage.periods[key]
         else:

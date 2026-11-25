@@ -560,18 +560,21 @@ class UsageReport:
     cache_snapshots: dict[str, ChatCacheSnapshot] = field(default_factory=dict)
     ttl_profiles: dict[str, ProviderTTLProfile] = field(default_factory=dict)
 
-    def period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage:
+    def cached_period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage | None:
+        """Return a ready period without aggregating steps."""
         if offset == 0 and provider == "all" and key in self.periods:
             return self.periods[key]
-        cache_key = (key, offset, provider)
-        cached = self._period_cache.get(cache_key)
+        return self._period_cache.get((key, offset, provider))
+
+    def period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage:
+        cached = self.cached_period(key, offset, provider)
         if cached is not None:
             return cached
         first_date = None
         if key == "lifetime" and self.steps:
             first_date = _to_local(self.steps[0].t, self.generated_at.tzinfo).date()
         built = build_period(period_window(key, self.generated_at, offset, first_date=first_date), self.steps, provider)
-        self._period_cache[cache_key] = built
+        self._period_cache[(key, offset, provider)] = built
         return built
 
     def min_offset(self, key: str) -> int:
