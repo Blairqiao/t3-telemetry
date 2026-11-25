@@ -2424,13 +2424,13 @@ def test_footer_line_cost_and_split():
 
     # Overview screens: with subagents, focus == "activity"
     nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I preview  $ cost  Esc back  q quit"
-    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I preview  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I inspector  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I inspector  $ cost  Esc back  q quit"
 
     # Overview screens: with subagents, focus == "subagents"
     nav_detail.stack = [ScreenState(node_id="p1", focus="subagents")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I preview  $ cost  Esc back  q quit"
-    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I preview  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I inspector  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I inspector  $ cost  Esc back  q quit"
 
     # Overview screens: without subagents
     lone = ThreadTelemetryNode(thread_id="l1", title="Lone", driver="codex", provider_instance_id="codex", model="m")

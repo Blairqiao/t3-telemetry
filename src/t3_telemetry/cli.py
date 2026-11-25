@@ -846,11 +846,11 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             keys = f"{tabs}  Tab activity  {money}  {models}  Esc back  q quit"
         elif screen.focus == "subagents":
             tabs = "1-3 tab" if node.subagents else "1-2 tab"
-            keys = f"{tabs}  Tab overview  W/S move  E/Enter open subagent  I preview  {money}  Esc back  q quit"
+            keys = f"{tabs}  Tab overview  W/S move  E/Enter open subagent  I inspector  {money}  Esc back  q quit"
         else:
             tabs = "1-3 tab" if node.subagents else "1-2 tab"
             next_tab = "subagents" if node.subagents else "overview"
-            keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details  I preview  {money}  Esc back  q quit"
+            keys = f"{tabs}  Tab {next_tab}  W/S move  E/Enter details  I inspector  {money}  Esc back  q quit"
     elif nav.quota_view and not nav.stack:
         models = "M confident" if nav.quota_expanded else "M all"
         action = "W/S model  E effort" if nav.quota_model_keys else "W/S scroll"

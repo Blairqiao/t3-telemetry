@@ -2304,7 +2304,7 @@ def test_activity_tab_body_detailed_at_120_and_compact_at_60():
     for item in body_60:
         c_60.print(item)
     out_60 = c_60.export_text()
-    listing, preview = out_60.split("Preview", 1)
+    listing, preview = out_60.split("Inspector", 1)
     assert "Cache hit" not in listing
     assert "Out" not in listing
     assert "Total" in listing

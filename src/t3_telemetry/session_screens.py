@@ -237,7 +237,10 @@ def _activity_tab_body(
     listing = boxed(content, list_w, title="Activity", note=note, focused=True, height=list_h)[:list_h]
     if not preview_h:
         return listing
-    preview = activity_preview_lines(entries[selected] if entries else None, nav.measure, preview_w, preview_h)
+    preview = activity_preview_lines(
+        entries[selected] if entries else None, nav.measure, preview_w, preview_h,
+        model=node.model, family=family_label(node.provider or provider_key(node.driver, node.provider_instance_id)),
+    )
     if list_h < inner_height:
         return listing + preview
     return hstack([listing, preview], [list_w, preview_w], gap=1)

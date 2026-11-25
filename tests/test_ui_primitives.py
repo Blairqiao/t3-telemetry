@@ -829,23 +829,6 @@ def _session_node():
         input_tokens=3000, output_tokens=300))
 
 
-def test_kind_rows_geometry_values_and_narrow_ellipsis():
-    from t3_telemetry.prices import CostBreakdown
-    from t3_telemetry.ui import kind_rows
-    from t3_telemetry.usage import TokenBreakdown
-    tokens = TokenBreakdown(100, 200, 30, 40)
-    cost = CostBreakdown(input=1, cache_read=2, cache_write=3, output=4)
-    rows = kind_rows(tokens, cost, "tokens", 36)
-    assert len(rows) == 5 and all(row.cell_len == 36 for row in rows)
-    assert rows[0].plain.endswith("200") and rows[-1].plain.endswith("370")
-    rows = kind_rows(tokens, cost, "usd", 36, 12)
-    assert len(rows) == 5 and not any("thinking" in r.plain for r in rows) and rows[-1].plain.endswith("$10.00")
-    assert "$2" in rows[0].plain and "$4" in rows[3].plain
-    narrow = kind_rows(tokens, cost, "tokens", 12, 12)
-    assert all(row.cell_len == 12 for row in narrow)
-    assert narrow[0].plain.endswith("…") and "370" in narrow[4].plain
-
-
 def test_session_header_segments_and_unicode_truncation():
     from datetime import datetime
     from t3_telemetry.ui import session_header
@@ -887,7 +870,9 @@ def test_activity_preview_content_and_truncated_tools():
     assert len(preview) == 15 and all(line.cell_len == 36 for line in preview)
     assert not any("thinking" in line.plain for line in preview)
     assert any("Total" in line.plain and "140" in line.plain for line in preview)
-    assert "+9 more" in preview[-2].plain
+    assert sum(line.plain.count("■") for line in preview) == 2  # the shared legend, one key per kind
+    assert sum(1 for line in preview if "█" in line.plain) == 1
+    assert "+7 more" in preview[-2].plain
 
 
 def test_subagent_inspector_uses_descendant_rollup():

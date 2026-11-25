@@ -2371,76 +2371,6 @@ def usage_row_line(
     return line
 
 
-def kind_rows(tokens: TokenBreakdown | None, cost: CostBreakdown | None, measure: str, width: int, thinking_tokens: int = 0) -> list[Text]:
-    """Render token kinds and total in the active measure in exactly width cells."""
-    del thinking_tokens  # Retired from human-facing views; kept for signature compatibility.
-    iw = max(0, width)
-    content: list[Text] = []
-    bw = max(4, iw - 12 - 10)
-    tokens_obj = tokens
-    tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
-    if tokens_obj and not hasattr(tokens_obj, "total"):
-        tokens_total = (
-            getattr(tokens_obj, "input_tokens", 0)
-            + getattr(tokens_obj, "cache_read_tokens", 0)
-            + getattr(tokens_obj, "cache_creation_tokens", 0)
-            + getattr(tokens_obj, "output_tokens", 0)
-        )
-
-    cost_obj = cost
-    cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
-    unpriced_total = getattr(cost_obj, "unpriced_tokens", 0) if cost_obj else 0
-    overall_unpriced = measure == "usd" and pricing_state(tokens_total, unpriced_total) == "all_unpriced"
-
-    kind_tokens_map = {
-        "cache_read": getattr(tokens_obj, "cache_read_tokens", 0) if tokens_obj else 0,
-        "cache_write": getattr(tokens_obj, "cache_creation_tokens", 0) if tokens_obj else 0,
-        "input": getattr(tokens_obj, "input_tokens", 0) if tokens_obj else 0,
-        "output": getattr(tokens_obj, "output_tokens", 0) if tokens_obj else 0,
-    }
-
-    active_total = cost_total if measure == "usd" else tokens_total
-    for k in KINDS:
-        k_tok = kind_tokens_map[k]
-        k_cost = getattr(cost_obj, k, 0.0) if cost_obj else 0.0
-        k_val = k_cost if measure == "usd" else k_tok
-        share = k_val / active_total if active_total > 0 else 0.0
-        filled = min(bw, max(0, round(share * bw)))
-
-        if measure == "usd":
-            k_unp = _unpriced_for(cost_obj, k)
-            val_text = Text(format_cost_value(k_cost, k_tok, k_unp, zero_as_dash=overall_unpriced))
-        else:
-            val_text = magnitude_text(format_tokens(k_tok))
-
-        row = Text()
-        row.append(KIND_LABELS[k].ljust(12))
-        row.append(KIND_GLYPHS[k] * filled, style=KIND_STYLES[k])
-        row.append("░" * (bw - filled), style="dim")
-        pad = max(1, iw - 12 - bw - val_text.cell_len)
-        row.append(" " * pad)
-        row.append_text(val_text)
-        row.no_wrap = True
-        content.append(row)
-
-    tot_row = Text()
-    tot_row.append("Total", style="bold")
-    if measure == "usd":
-        tot_val = Text(format_cost_value(cost_total, tokens_total, unpriced_total), style="bold")
-    else:
-        tot_val = magnitude_text(format_tokens(tokens_total))
-    pad = max(1, iw - 5 - tot_val.cell_len)
-    tot_row.append(" " * pad)
-    tot_row.append_text(tot_val)
-    tot_row.no_wrap = True
-    content.append(tot_row)
-
-    for row in content:
-        row.truncate(iw, overflow="ellipsis")
-        row.pad_right(max(0, iw - row.cell_len))
-    return content
-
-
 def _inspector_breakdown_lines(tokens, cost, measure: str, width: int) -> list[Text]:
     values = _kind_values_of(tokens, cost, measure)
     token_total = getattr(tokens, "total", None)
@@ -2514,18 +2444,35 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     return result
 
 
-def activity_preview_lines(entry: ActivityEntry | None, measure: str, width: int, height: int) -> list[Text]:
-    """Render the selected activity's usage and tool calls."""
+ACTIVITY_KIND_LABELS = {"provider_turn": "Provider turn", "model_step": "Model step", "subagent_launch": "Subagent launch"}
+
+
+def activity_preview_lines(entry: ActivityEntry | None, measure: str, width: int, height: int,
+                           *, model: str | None = None, family: str | None = None) -> list[Text]:
+    """Inspector for the selected activity: identity, then the one-bar usage breakdown, then tools.
+
+    The usage block is the same bar, total line and legend as the Overview and
+    Subagents Inspectors.
+    """
     iw = max(0, width - 4)
     if entry is None:
-        return boxed([Text("Nothing selected", style="dim italic")], width, title="Preview", height=height)
+        return boxed([Text("Nothing selected", style="dim italic")], width, title="Inspector", height=height)
     title = Text(entry.title, style="bold", no_wrap=True)
     title.truncate(iw, overflow="ellipsis")
-    info = Text(entry.kind + " · ")
-    info.append(entry.status, style=get_status_style(entry.status))
-    info.append(" · " + format_duration(entry.duration_seconds), style="dim")
-    content = [title, info, Text("")]
     step = entry.detail
+    content = [title]
+    step_model = (step.model if step is not None else None) or model
+    if step_model and not entry.is_launch:
+        content.append(model_provider_line(step_model, family))
+    info = Text(ACTIVITY_KIND_LABELS.get(entry.kind, entry.kind.replace("_", " ").capitalize()), style="dim")
+    if entry.status:
+        info.append(" · ", style="dim")
+        info.append(entry.status.upper(), style=get_status_style(entry.status) or "bold")
+    if not entry.is_launch:
+        info.append(" · " + format_duration(entry.duration_seconds), style="dim")
+    info.no_wrap = True
+    info.truncate(iw, overflow="ellipsis")
+    content.append(info)
     if step is None or entry.usage_status == "unavailable" or entry.total_tokens is None:
         msg = "usage unavailable (not recorded; not zero)" if entry.usage_status == "unavailable" else "No token usage"
         content.append(Text(msg, style="dim"))
@@ -2535,17 +2482,18 @@ def activity_preview_lines(entry: ActivityEntry | None, measure: str, width: int
         elif entry.usage_status == "partial":
             content.append(Text("~ partial usage recorded", style="yellow"))
         tokens = TokenBreakdown(step.input_tokens, step.cache_read_tokens, step.cache_creation_tokens, step.output_tokens)
-        content.extend(kind_rows(tokens, step_usd(step.model, step), measure, iw))
-    content.append(Text(""))
+        content.extend(_inspector_breakdown_lines(tokens, step_usd(step_model, step), measure, iw))
     tools = step.tool_calls if step else []
-    remaining = max(0, height - 2 - len(content))
-    shown = min(len(tools), remaining)
-    if len(tools) > remaining and remaining:
-        shown = remaining - 1
-    content.extend(Text("• " + name) for name in tools[:shown])
-    if len(tools) > shown and remaining:
-        content.append(Text(f"+{len(tools) - shown} more", style="dim"))
-    return boxed(content, width, title="Preview", height=height)
+    remaining = max(0, height - 2 - len(content) - 1)
+    if tools and remaining:
+        content.append(Text(""))
+        shown = min(len(tools), remaining)
+        if len(tools) > remaining:
+            shown = remaining - 1
+        content.extend(Text("• " + name) for name in tools[:shown])
+        if len(tools) > shown:
+            content.append(Text(f"+{len(tools) - shown} more", style="dim"))
+    return boxed(content, width, title="Inspector", height=height)
 
 
 def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, width: int, height: int) -> list[Text]:
