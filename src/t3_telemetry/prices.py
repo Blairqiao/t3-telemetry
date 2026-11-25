@@ -1,89 +1,53 @@
-# PRICES_CHECKED: 2026-11-13
-# Sources: https://github.com/rsaryev/tokendoctor/blob/main/lib/prices.mjs (lib/prices.mjs; Claude checked
-# 2026-11-10 against https://platform.claude.com/docs/en/about-claude/pricing),
-# https://ai.google.dev/gemini-api/docs/pricing (Gemini checked 2026-11-13; Neon 2026-11-18),
-# https://aistudio.google.com/docs/pricing, https://openai.com/index/gpt-6-1-sol/,
-# https://aitokenprice.com/pricing/gpt-6 (third-party, verify).
+from __future__ import annotations
+
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from functools import lru_cache
+import json
+import math
+from pathlib import Path
 import re
+import threading
+from types import MappingProxyType
+from typing import Any
+
+from .paths import t3_dir
 
 # Display order everywhere (bars, legends, tables): the prompt kinds, then output.
 KINDS: tuple[str, ...] = ("cache_read", "cache_write", "input", "output")
 PRICES_CHECKED: str = "2026-11-13"
+RATES_FILENAME: str = "usage-model-rates.json"
 
+FIRST_PARTY_PROVIDERS: frozenset[str] = frozenset({
+    "anthropic",
+    "deepseek",
+    "gemini",
+    "meta",
+    "mistral",
+    "openai",
+    "xai",
+})
 
-@dataclass(frozen=True, slots=True)
-class Rate:
-    input: float
-    output: float
-    cache_read: float
-    cache_write: float
+UNPRICEABLE_MODELS: frozenset[str] = frozenset({
+    "<synthetic>",
+    "synthetic",
+})
 
-
-@dataclass(slots=True)
-class CostBreakdown:
-    input: float = 0.0
-    cache_read: float = 0.0
-    cache_write: float = 0.0
-    output: float = 0.0
-    unpriced_tokens: int = 0
-
-    @property
-    def total(self) -> float:
-        return self.input + self.cache_read + self.cache_write + self.output
-
-    def add(self, other: "CostBreakdown") -> None:
-        self.input += other.input
-        self.cache_read += other.cache_read
-        self.cache_write += other.cache_write
-        self.output += other.output
-        self.unpriced_tokens += other.unpriced_tokens
-
-
-_TABLE: dict[str, list[tuple[date | None, Rate]]] = {
-    "claude-fable-5-2": [(None, Rate(8, 40, 0.2, 10))],
-    "claude-fable-5-1": [(None, Rate(10, 50, 0.25, 12.5))],
-    "claude-fable-5": [(None, Rate(10, 50, 0.25, 12.5))],
-    "claude-opus-5-5": [(None, Rate(4, 20, 0.2, 5))],
-    "claude-opus-5": [(None, Rate(5, 25, 0.5, 6.25))],
-    **{f"claude-opus-4-{n}": [(None, Rate(5, 25, 0.5, 6.25))] for n in (5, 6, 7, 8)},
-    "claude-sonnet-5-5": [(None, Rate(2, 10, 0.1, 2.5))],
-    "claude-sonnet-5": [(None, Rate(2, 10, 0.2, 2.5))],
-    **{f"claude-sonnet-4-{n}": [(None, Rate(3, 15, 0.3, 3.75))] for n in (5, 6)},
-    "claude-haiku-5-5": [(None, Rate(0.1, 0.5, 0.01, 0.125))],
-    "claude-haiku-4-5": [(None, Rate(1, 5, 0.1, 1.25))],
-    "gpt-6.2-astra": [(None, Rate(8, 40, 0.4, 10))],
-    "gpt-6-astra": [(None, Rate(10, 50, 1, 12.5))],  # third-party, verify
-    "gpt-6.2-sol": [(None, Rate(2, 10, 0.1, 2.5))],
-    "gpt-6.1-sol": [(None, Rate(2, 10, 0.1, 2.5))],
-    "gpt-6.1-terra": [(None, Rate(1, 5, 0.05, 1.25))],  # third-party, verify
-    "gpt-6-luna": [(None, Rate(0.1, 0.5, 0.01, 0.125))],  # third-party, verify
-    "gemini-4-carbon": [(None, Rate(2, 10, 0.1, 2.5)), (date(2026, 12, 1), Rate(4, 20, 0.2, 5))],
-    "gemini-4-argon": [(None, Rate(2, 10, 0.1, 2.5)), (date(2026, 12, 1), Rate(4, 20, 0.2, 5))],
-    "gemini-4-neon": [(None, Rate(3, 15, 0.15, 3.75))],
-    "gemini-4-hydrogen": [(None, Rate(1.5, 7.5, 0.075, 1.875))],
-    "gemini-3.8-flash": [(None, Rate(0.75, 3.75, 0.075, 0.9375)), (date(2027, 1, 1), Rate(1.5, 7.5, 0.15, 1.875))],
-    "gemini-3.6-flash": [(None, Rate(0.75, 3.75, 0.075, 0.9375)), (date(2027, 1, 1), Rate(1.5, 7.5, 0.15, 1.875))],
-    "gemini-3.5-flash-lite": [(None, Rate(0.3, 2.5, 0.03, 0.375))],
-    "gemini-3.1-pro-preview": [(None, Rate(2, 12, 0.2, 2.5))],
-    "gemini-3.1-flash-lite": [(None, Rate(0.25, 1.5, 0.025, 0.3125))],
-    "gemini-3-flash-preview": [(None, Rate(0.5, 3, 0.05, 0.625))],
-    "gemini-2.5-pro": [(None, Rate(1.25, 10, 0.125, 1.5625))],
-    "gemini-2.5-flash": [(None, Rate(0.3, 2.5, 0.03, 0.375))],
-}
-_LONG: dict[str, tuple[int, Rate]] = {
-    "claude-haiku-5-5": (100_000, Rate(0.5, 2.5, 0.05, 0.625)),
-    "gpt-6.2-astra": (272_000, Rate(16, 60, 0.8, 10)),
-    "gpt-6-astra": (272_000, Rate(20, 75, 1, 12.5)),  # third-party, verify
-    "gpt-6.2-sol": (272_000, Rate(4, 15, 0.2, 5)),
-    "gpt-6.1-sol": (272_000, Rate(4, 15, 0.2, 5)),
-    "gpt-6.1-terra": (272_000, Rate(2, 7.5, 0.05, 1.25)),  # third-party, verify
-    "gpt-6-luna": (272_000, Rate(0.2, 0.75, 0.01, 0.125)),  # third-party, verify
-    "gemini-3.1-pro-preview": (200_000, Rate(4, 18, 0.4, 5)),
-    "gemini-2.5-pro": (200_000, Rate(2.5, 15, 0.25, 3.125)),
-}
+_CONTEXT_TIER_INPUT_KEY = re.compile(
+    r"^input_cost_per_token_above_(\d{1,7})k_tokens(?:_priority|_ultrafast)?$"
+)
+_ANTIGRAVITY_SUFFIX_RE = re.compile(
+    r"-(?:extra-low|low|medium|high|tiered|control|thinking|agent|orchestrator)$"
+)
+_ANTIGRAVITY_FLASH_AGENT_RE = re.compile(r"^gemini-3-flash-(?:agent(?:-[ab])?|[ab])$")
+_EFFORT_SUFFIX_RE = re.compile(
+    r"-(?:extra-low|xhigh|low|medium|high|max|minimal|tiered|control|thinking|trial|agent|orchestrator)$"
+)
+_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+_PARENS_RE = re.compile(r"\s*\([^)]*\)")
+_WS_UNDERSCORE_RE = re.compile(r"[\s_]+")
 
 _MODEL_ALIASES: dict[str, str] = {
     "claude-sonnet": "claude-sonnet-5-5",
@@ -118,68 +82,685 @@ _MODEL_ALIASES: dict[str, str] = {
     "luna": "gpt-6-luna",
 }
 
+_VERSIONED_PREFIX_FAMILIES: dict[str, str] = {
+    "sonnet": "claude",
+    "opus": "claude",
+    "haiku": "claude",
+    "fable": "claude",
+    "argon": "gemini",
+    "flash": "gemini",
+    "carbon": "gemini",
+    "hydrogen": "gemini",
+    "neon": "gemini",
+    "flash-lite": "gemini",
+    "pro": "gemini",
+    "sol": "gpt",
+    "terra": "gpt",
+    "astra": "gpt",
+    "luna": "gpt",
+}
 
-@lru_cache(maxsize=512)
+
+@dataclass(frozen=True, slots=True)
+class Rate:
+    """USD per million tokens for each token kind."""
+
+    input: float
+    output: float
+    cache_read: float
+    cache_write: float
+
+
+@dataclass(slots=True)
+class CostBreakdown:
+    input: float = 0.0
+    cache_read: float = 0.0
+    cache_write: float = 0.0
+    output: float = 0.0
+    unpriced_tokens: int = 0
+    unpriced_input: int = 0
+    unpriced_cache_read: int = 0
+    unpriced_cache_write: int = 0
+    unpriced_output: int = 0
+
+    @property
+    def total(self) -> float:
+        return self.input + self.cache_read + self.cache_write + self.output
+
+    def unpriced_for(self, kind: str) -> int:
+        return getattr(self, f"unpriced_{kind}")
+
+    def add(self, other: "CostBreakdown") -> None:
+        self.input += other.input
+        self.cache_read += other.cache_read
+        self.cache_write += other.cache_write
+        self.output += other.output
+        self.unpriced_tokens += other.unpriced_tokens
+        self.unpriced_input += other.unpriced_input
+        self.unpriced_cache_read += other.unpriced_cache_read
+        self.unpriced_cache_write += other.unpriced_cache_write
+        self.unpriced_output += other.unpriced_output
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenRates:
+    """Per-million-token USD rates normalized once from LiteLLM per-token numbers."""
+
+    input: float
+    output: float
+    cache_read: float
+    cache_write: float
+    cache_write_1h: float
+
+    def to_rate(self) -> Rate:
+        return Rate(self.input, self.output, self.cache_read, self.cache_write)
+
+
+@dataclass(frozen=True, slots=True)
+class _SpeedRates:
+    standard: _TokenRates
+    fast: _TokenRates | None = None
+    ultrafast: _TokenRates | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ContextTier:
+    threshold_tokens: int
+    rate: _SpeedRates
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelRates:
+    speed: _SpeedRates
+    context_tiers: tuple[_ContextTier, ...] = ()
+
+
+def _finite_nonnegative(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        f = float(value)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) and f >= 0.0 else None
+
+
+def _read_per_million(entry: Mapping[str, Any], key: str) -> float | None:
+    raw = _finite_nonnegative(entry.get(key))
+    if raw is None:
+        return None
+    per_million = raw * 1_000_000.0
+    return per_million if math.isfinite(per_million) else None
+
+
+def _read_token_rates(
+    entry: Mapping[str, Any],
+    suffix: str = "",
+    standard: _TokenRates | None = None,
+    output_fallback: float | None = None,
+) -> _TokenRates | None:
+    inp = _read_per_million(entry, f"input_cost_per_token{suffix}")
+    out = _read_per_million(entry, f"output_cost_per_token{suffix}")
+    if out is None:
+        out = output_fallback
+    if inp is None or out is None:
+        return None
+
+    def cache_rate(name: str, field: str, fallback: float) -> float:
+        explicit = _read_per_million(entry, f"{name}{suffix}")
+        if explicit is not None:
+            return explicit
+        if standard is not None and standard.input > 0.0:
+            derived = getattr(standard, field) / standard.input * inp
+            if math.isfinite(derived) and derived >= 0.0:
+                return derived
+        return fallback
+
+    cache_write = cache_rate("cache_creation_input_token_cost", "cache_write", inp)
+    return _TokenRates(
+        input=inp,
+        output=out,
+        cache_read=cache_rate("cache_read_input_token_cost", "cache_read", inp),
+        cache_write=cache_write,
+        cache_write_1h=cache_rate("cache_creation_input_token_cost_above_1hr", "cache_write_1h", cache_write),
+    )
+
+
+def _scale_token_rates(rates: _TokenRates, multiple: float) -> _TokenRates | None:
+    scaled = (
+        rates.input * multiple,
+        rates.output * multiple,
+        rates.cache_read * multiple,
+        rates.cache_write * multiple,
+        rates.cache_write_1h * multiple,
+    )
+    if not all(math.isfinite(value) and value >= 0.0 for value in scaled):
+        return None
+    return _TokenRates(*scaled)
+
+
+def _fast_multiplier(entry: Mapping[str, Any]) -> float | None:
+    specific = entry.get("provider_specific_entry")
+    if not isinstance(specific, Mapping):
+        return None
+    fast = _finite_nonnegative(specific.get("fast"))
+    return fast if fast is not None and fast > 0.0 else None
+
+
+def _read_speed_rates(entry: Mapping[str, Any], standard: _TokenRates, suffix: str = "") -> _SpeedRates:
+    multiple = _fast_multiplier(entry)
+    fast = _scale_token_rates(standard, multiple) if multiple is not None else None
+    if fast is None:
+        fast = _read_token_rates(entry, f"{suffix}_priority", standard)
+    ultrafast = _read_token_rates(entry, f"{suffix}_ultrafast", standard)
+    return _SpeedRates(standard=standard, fast=fast, ultrafast=ultrafast)
+
+
+def _read_context_tiers(entry: Mapping[str, Any], base: _TokenRates) -> tuple[_ContextTier, ...]:
+    thresholds: set[str] = set()
+    for key in entry:
+        if not isinstance(key, str):
+            continue
+        match = _CONTEXT_TIER_INPUT_KEY.match(key)
+        if match is not None:
+            thresholds.add(match.group(1))
+    tiers: list[_ContextTier] = []
+    for threshold in thresholds:
+        suffix = f"_above_{threshold}k_tokens"
+        standard = _read_token_rates(entry, suffix, base, base.output) or base
+        tiers.append(
+            _ContextTier(
+                threshold_tokens=int(threshold) * 1_000,
+                rate=_read_speed_rates(entry, standard, suffix),
+            )
+        )
+    tiers.sort(key=lambda t: t.threshold_tokens, reverse=True)
+    return tuple(tiers)
+
+
+def _same_token_rates(a: _TokenRates | None, b: _TokenRates | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return (
+        a.input == b.input
+        and a.output == b.output
+        and a.cache_read == b.cache_read
+        and a.cache_write == b.cache_write
+        and a.cache_write_1h == b.cache_write_1h
+    )
+
+
+def _merge_speed_rates(a: _SpeedRates, b: _SpeedRates) -> _SpeedRates | None:
+    fast = a.fast if a.fast is not None else b.fast
+    ultrafast = a.ultrafast if a.ultrafast is not None else b.ultrafast
+    if (
+        not _same_token_rates(a.standard, b.standard)
+        or not _same_token_rates(fast, b.fast if b.fast is not None else fast)
+        or not _same_token_rates(ultrafast, b.ultrafast if b.ultrafast is not None else ultrafast)
+    ):
+        return None
+    return _SpeedRates(standard=a.standard, fast=fast, ultrafast=ultrafast)
+
+
+def _merge_context_tiers(
+    a: tuple[_ContextTier, ...],
+    b: tuple[_ContextTier, ...],
+) -> tuple[_ContextTier, ...] | None:
+    if not a:
+        return b
+    if not b:
+        return a
+    if len(a) != len(b):
+        return None
+    merged: list[_ContextTier] = []
+    for tier, other in zip(a, b):
+        if tier.threshold_tokens != other.threshold_tokens:
+            return None
+        rate = _merge_speed_rates(tier.rate, other.rate)
+        if rate is None:
+            return None
+        merged.append(_ContextTier(threshold_tokens=tier.threshold_tokens, rate=rate))
+    return tuple(merged)
+
+
+def _merge_alias_rate(a: _ModelRates, b: _ModelRates) -> _ModelRates | None:
+    speed = _merge_speed_rates(a.speed, b.speed)
+    if speed is None:
+        return None
+    tiers = _merge_context_tiers(a.context_tiers, b.context_tiers)
+    if tiers is None:
+        return None
+    return _ModelRates(speed=speed, context_tiers=tiers)
+
+
+def normalize_rate_key(model: str) -> str:
+    return model.strip().lower()
+
+
+def _bare_model_name(key: str) -> str:
+    slash = key.rfind("/")
+    return key if slash == -1 else key[slash + 1 :]
+
+
+def _bedrock_base_model_name(key: str) -> str:
+    return key[10:] if key.startswith("anthropic.") else key
+
+
+def _strip_variant_suffix(key: str) -> str:
+    bracket = key.find("[")
+    return key if bracket == -1 else key[:bracket]
+
+
+def antigravity_rate_model(model: str) -> str:
+    base = _ANTIGRAVITY_SUFFIX_RE.sub("", model)
+    if _ANTIGRAVITY_FLASH_AGENT_RE.match(model):
+        return "gemini-3.5-flash"
+    if model == "gemini-3.7-flash-safety-le":
+        return "gemini-3.7-flash"
+    if model == "gemini-pro-orchestrator-neon":
+        return "gemini-4-neon"
+    if model == "gemini-pro-orchestrator-g1-pro":
+        return "gemini-4-argon"
+    if base == "gemini-3-flash":
+        return "gemini-3-flash-preview"
+    return base
+
+
+def parse_rate_table(document: Any) -> dict[str, _ModelRates]:
+    """Parse a LiteLLM rate document into normalized keys + deterministic bare aliases."""
+    table: dict[str, _ModelRates] = {}
+    if not isinstance(document, Mapping):
+        return table
+    for name, raw in document.items():
+        if not isinstance(name, str) or not isinstance(raw, Mapping):
+            continue
+        standard = _read_token_rates(raw, "")
+        if standard is None:
+            continue
+        key = normalize_rate_key(name)
+        if not key:
+            continue
+        table[key] = _ModelRates(
+            speed=_read_speed_rates(raw, standard),
+            context_tiers=_read_context_tiers(raw, standard),
+        )
+
+    alias_candidates: dict[str, tuple[_ModelRates | None, bool]] = {}
+    for key, rate in table.items():
+        slash = key.find("/")
+        alias = _bedrock_base_model_name(key) if slash == -1 else _bare_model_name(key)
+        if not alias or alias == key or alias in table:
+            continue
+        first_party = slash != -1 and key[:slash] in FIRST_PARTY_PROVIDERS
+        held = alias_candidates.get(alias)
+        if held is None or (first_party and not held[1]):
+            alias_candidates[alias] = (rate, first_party)
+        elif held[0] is not None and first_party == held[1]:
+            alias_candidates[alias] = (_merge_alias_rate(held[0], rate), first_party)
+
+    for alias, (rate, _) in alias_candidates.items():
+        if rate is not None:
+            table[alias] = rate
+    return table
+
+
+def _rates_at(model_rates: _ModelRates, speed: str, prompt_tokens: int) -> _TokenRates:
+    tier = next(
+        (t.rate for t in model_rates.context_tiers if prompt_tokens > t.threshold_tokens),
+        None,
+    )
+    if speed == "fast":
+        if tier is not None and tier.fast is not None:
+            return tier.fast
+        if model_rates.speed.fast is not None:
+            return model_rates.speed.fast
+        return tier.standard if tier is not None else model_rates.speed.standard
+    if speed == "ultrafast":
+        if tier is not None and tier.ultrafast is not None:
+            return tier.ultrafast
+        if model_rates.speed.ultrafast is not None:
+            return model_rates.speed.ultrafast
+        return tier.standard if tier is not None else model_rates.speed.standard
+    return tier.standard if tier is not None else model_rates.speed.standard
+
+
+@lru_cache(maxsize=1024)
 def model_key(model: str | None) -> str | None:
-    if not model or model.startswith("<"):
+    """Normalize a model name for grouping/filtering, independent of rate availability."""
+    if not model:
         return None
-    cleaned = re.sub(r"\s*\([^)]*\)", "", model.strip()).strip()
-    normalized = re.sub(r"[\s_]+", "-", cleaned).lower()
-    normalized = re.sub(r"-\d{8}$", "", normalized)
+    raw = model.strip()
+    if not raw or raw.startswith("<"):
+        return None
+    cleaned = _PARENS_RE.sub("", raw).strip()
+    cleaned = _strip_variant_suffix(cleaned).strip()
+    if not cleaned or cleaned.startswith("<"):
+        return None
+    normalized = _WS_UNDERSCORE_RE.sub("-", cleaned).lower()
+    if not normalized or normalized in UNPRICEABLE_MODELS:
+        return None
 
-    # 1. Direct or prefix match against _TABLE
-    match = max((key for key in _TABLE if normalized == key or normalized.startswith(key + "-")), key=len, default=None)
-    if match is not None:
-        return match
+    # Preserve provider prefix if present, normalizing only the leaf model name.
+    prefix = ""
+    leaf = normalized
+    if "/" in normalized:
+        prefix, leaf = normalized.rsplit("/", 1)
+        if not leaf or leaf in UNPRICEABLE_MODELS:
+            return None
 
-    # 2. Check if normalized with dots replaced matches _TABLE (e.g. claude-sonnet-5.5 -> claude-sonnet-5-5)
-    alt = normalized.replace(".", "-")
-    match = max((key for key in _TABLE if alt == key or alt.startswith(key + "-")), key=len, default=None)
-    if match is not None:
-        return match
+    # Apply explicit Antigravity aliases before generic suffix stripping.
+    ag = antigravity_rate_model(leaf)
+    if ag != leaf and leaf.startswith("gemini-"):
+        leaf = ag
 
-    # 3. Check aliases (e.g. claude-sonnet -> claude-sonnet-5-5, gemini-argon -> gemini-4-argon)
-    candidate = normalized
-    for alias, target in _MODEL_ALIASES.items():
-        if candidate == alias:
-            candidate = target
+    # Strip trailing date and effort/variant suffixes repeatedly.
+    while True:
+        prev = leaf
+        leaf = _DATE_SUFFIX_RE.sub("", leaf)
+        leaf = _EFFORT_SUFFIX_RE.sub("", leaf)
+        if leaf == prev or not leaf:
             break
-        if candidate.startswith(alias + "-"):
-            suffix = candidate[len(alias):]
-            if not re.match(r"^-\d", suffix):
-                candidate = target + suffix
-                break
-            if alias in ("sonnet", "opus", "haiku", "fable"):
-                candidate = f"claude-{alias}{suffix}"
-                break
-            if alias in ("argon", "flash", "carbon", "hydrogen", "neon", "flash-lite", "pro"):
-                candidate = f"gemini-{alias}{suffix}"
-                break
-            if alias in ("sol", "terra", "astra", "luna"):
-                candidate = f"gpt-{alias}{suffix}"
-                break
-    match = max((key for key in _TABLE if candidate == key or candidate.startswith(key + "-")), key=len, default=None)
-    if match is not None:
-        return match
-    alt_cand = candidate.replace(".", "-")
-    return max((key for key in _TABLE if alt_cand == key or alt_cand.startswith(key + "-")), key=len, default=None)
-
-
-def rate_for(model: str | None, when: datetime | None, prompt_tokens: int = 0) -> Rate | None:
-    key = model_key(model)
-    if key is None:
+    if not leaf or leaf in UNPRICEABLE_MODELS:
         return None
-    if key in _LONG and prompt_tokens > _LONG[key][0]:
-        return _LONG[key][1]
-    entries = _TABLE[key]
-    if when is None:
-        return entries[0][1]
-    local_date = when.astimezone().date()
-    return next((rate for effective, rate in reversed(entries) if effective is None or effective <= local_date), None)
+
+    # Re-apply Antigravity alias in case stripping left e.g. "gemini-3-flash".
+    if leaf.startswith("gemini-"):
+        leaf = antigravity_rate_model(leaf)
+
+    # Claude version dots normalize to dashes (e.g. claude-sonnet-5.5 -> claude-sonnet-5-5).
+    if leaf.startswith("claude-"):
+        leaf = leaf.replace(".", "-")
+
+    # Apply explicit shorthand mappings only.
+    if leaf in _MODEL_ALIASES:
+        leaf = _MODEL_ALIASES[leaf]
+    else:
+        for alias, target in _MODEL_ALIASES.items():
+            if leaf.startswith(alias + "-"):
+                suffix = leaf[len(alias) :]
+                if re.match(r"^-\d", suffix):
+                    family = _VERSIONED_PREFIX_FAMILIES.get(alias)
+                    if family is not None:
+                        leaf = f"{family}-{alias}{suffix}"
+                        if family == "claude":
+                            leaf = leaf.replace(".", "-")
+                        break
+                else:
+                    leaf = target + suffix
+                    break
+
+    return f"{prefix}/{leaf}" if prefix else leaf
 
 
-def step_cost(model: str | None, when: datetime | None, input: int, cache_read: int, cache_write: int, output: int) -> CostBreakdown:
-    rate = rate_for(model, when, input + cache_read + cache_write)
-    if rate is None:
-        return CostBreakdown(unpriced_tokens=input + cache_read + cache_write + output)
-    return CostBreakdown(input=input * rate.input / 1_000_000, cache_read=cache_read * rate.cache_read / 1_000_000, cache_write=cache_write * rate.cache_write / 1_000_000, output=output * rate.output / 1_000_000)
+def _resolve_candidates(model: str) -> tuple[str, ...]:
+    raw = normalize_rate_key(model)
+    if not raw or raw.startswith("<"):
+        return ()
+    stripped = _strip_variant_suffix(raw)
+    bare = _bare_model_name(stripped)
+    if not bare or bare in UNPRICEABLE_MODELS:
+        return ()
+
+    candidates: list[str] = []
+
+    def add(key: str | None) -> None:
+        if key and key not in candidates:
+            candidates.append(key)
+
+    add(raw)
+    add(stripped)
+
+    if "/" in stripped:
+        prefix, leaf = stripped.rsplit("/", 1)
+        ag_leaf = antigravity_rate_model(leaf)
+        add(f"{prefix}/{ag_leaf}")
+        norm_leaf = model_key(leaf)
+        if norm_leaf:
+            add(f"{prefix}/{norm_leaf}")
+            add(f"{prefix}/{antigravity_rate_model(norm_leaf)}")
+        if prefix in FIRST_PARTY_PROVIDERS:
+            add(leaf)
+            add(ag_leaf)
+            if norm_leaf:
+                add(norm_leaf)
+                add(antigravity_rate_model(norm_leaf))
+    else:
+        ag = antigravity_rate_model(stripped)
+        add(ag)
+        norm = model_key(model)
+        if norm:
+            add(norm)
+            add(antigravity_rate_model(norm))
+
+    return tuple(candidates)
+
+
+@dataclass(frozen=True, slots=True)
+class RateCatalog:
+    """Immutable catalog of model rates parsed from T3's usage-model-rates.json."""
+
+    fetched_at_ms: int | None
+    _table: Mapping[str, _ModelRates]
+    source_path: Path | None = None
+
+    @classmethod
+    def empty(cls, *, source_path: Path | None = None) -> "RateCatalog":
+        return cls(fetched_at_ms=None, _table=MappingProxyType({}), source_path=source_path)
+
+    @classmethod
+    def from_document(
+        cls,
+        document: Any,
+        *,
+        fetched_at_ms: int | None = None,
+        source_path: Path | None = None,
+    ) -> "RateCatalog":
+        return cls(
+            fetched_at_ms=fetched_at_ms,
+            _table=MappingProxyType(parse_rate_table(document)),
+            source_path=source_path,
+        )
+
+    @classmethod
+    def from_payload(cls, payload: Any, *, source_path: Path | None = None) -> "RateCatalog":
+        if not isinstance(payload, Mapping):
+            return cls.empty(source_path=source_path)
+        raw_fetched = payload.get("fetchedAtMs")
+        fetched_at_ms: int | None = None
+        if not isinstance(raw_fetched, bool) and isinstance(raw_fetched, (int, float)):
+            try:
+                is_valid = math.isfinite(raw_fetched) and raw_fetched >= 0
+            except OverflowError:
+                is_valid = False
+            if is_valid:
+                fetched_at_ms = int(raw_fetched)
+        document = payload.get("document")
+        if not isinstance(document, Mapping):
+            return cls(
+                fetched_at_ms=fetched_at_ms,
+                _table=MappingProxyType({}),
+                source_path=source_path,
+            )
+        return cls.from_document(document, fetched_at_ms=fetched_at_ms, source_path=source_path)
+
+    @classmethod
+    def from_file(cls, path: Path) -> "RateCatalog":
+        file_path = Path(path)
+        try:
+            raw = json.loads(file_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return cls.empty(source_path=file_path)
+        return cls.from_payload(raw, source_path=file_path)
+
+    @classmethod
+    def from_t3_dir(cls, t3_userdata: Path | None = None) -> "RateCatalog":
+        return cls.from_file(rates_path(t3_userdata))
+
+    def __len__(self) -> int:
+        return len(self._table)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._table
+
+    @property
+    def is_empty(self) -> bool:
+        return not self._table
+
+    def resolve(self, model: str | None) -> _ModelRates | None:
+        if not model or not self._table:
+            return None
+        for candidate in _resolve_candidates(model):
+            found = self._table.get(candidate)
+            if found is not None:
+                return found
+        return None
+
+    def rate_for(
+        self,
+        model: str | None,
+        prompt_tokens: int = 0,
+        *,
+        speed: str = "standard",
+    ) -> Rate | None:
+        rates = self.resolve(model)
+        if rates is None:
+            return None
+        return _rates_at(rates, speed, prompt_tokens).to_rate()
+
+    def step_cost(
+        self,
+        model: str | None,
+        input: int,
+        cache_read: int,
+        cache_write: int,
+        output: int,
+        *,
+        speed: str = "standard",
+        cache_write_1h: int = 0,
+    ) -> CostBreakdown:
+        rates = self.resolve(model)
+        if rates is None:
+            return CostBreakdown(
+                unpriced_tokens=input + cache_read + cache_write + output,
+                unpriced_input=input,
+                unpriced_cache_read=cache_read,
+                unpriced_cache_write=cache_write,
+                unpriced_output=output,
+            )
+        selected = _rates_at(rates, speed, input + cache_read + cache_write)
+        one_hour = max(0, min(cache_write_1h, cache_write))
+        cache_write_cost = (
+            (cache_write - one_hour) * selected.cache_write
+            + one_hour * selected.cache_write_1h
+        ) / 1_000_000.0
+        return CostBreakdown(
+            input=input * selected.input / 1_000_000.0,
+            cache_read=cache_read * selected.cache_read / 1_000_000.0,
+            cache_write=cache_write_cost,
+            output=output * selected.output / 1_000_000.0,
+        )
+
+
+_CACHE_LOCK = threading.Lock()
+_FILE_CACHE: dict[Path, tuple[tuple[int, int, int] | None, RateCatalog]] = {}
+_ACTIVE_CATALOG: RateCatalog | None = None
+
+
+def rates_path(t3_userdata: Path | None = None) -> Path:
+    """Path to T3's downloaded ``usage-model-rates.json`` for the given userdata directory."""
+    base = t3_dir(t3_userdata)
+    return base if base.suffix == ".json" else base / RATES_FILENAME
+
+
+def load_rate_catalog(t3_userdata: Path | None = None) -> RateCatalog:
+    """Load and cache the RateCatalog for ``t3_userdata`` (invalidating on file stat change)."""
+    path = rates_path(t3_userdata)
+    try:
+        st = path.stat()
+        sig: tuple[int, int, int] | None = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        sig = None
+    with _CACHE_LOCK:
+        cached = _FILE_CACHE.get(path)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    catalog = RateCatalog.empty(source_path=path) if sig is None else RateCatalog.from_file(path)
+    with _CACHE_LOCK:
+        _FILE_CACHE[path] = (sig, catalog)
+    return catalog
+
+
+def get_active_catalog() -> RateCatalog:
+    """Return the active override catalog, or load the catalog for the configured T3 userdata."""
+    with _CACHE_LOCK:
+        active = _ACTIVE_CATALOG
+    if active is not None:
+        return active
+    return load_rate_catalog()
+
+
+def set_active_catalog(catalog: RateCatalog | None) -> None:
+    """Set or clear the process-wide active RateCatalog override."""
+    global _ACTIVE_CATALOG
+    with _CACHE_LOCK:
+        _ACTIVE_CATALOG = catalog
+
+
+@contextmanager
+def use_catalog(catalog: RateCatalog | None) -> Iterator[RateCatalog]:
+    """Temporarily activate a RateCatalog for module-level rate_for/step_cost calls."""
+    global _ACTIVE_CATALOG
+    with _CACHE_LOCK:
+        previous = _ACTIVE_CATALOG
+        _ACTIVE_CATALOG = catalog
+    try:
+        yield get_active_catalog()
+    finally:
+        with _CACHE_LOCK:
+            _ACTIVE_CATALOG = previous
+
+
+def clear_rate_cache() -> None:
+    """Clear the cached file-backed RateCatalog entries."""
+    with _CACHE_LOCK:
+        _FILE_CACHE.clear()
+
+
+def rate_for(
+    model: str | None,
+    when: datetime | None = None,
+    prompt_tokens: int = 0,
+    *,
+    speed: str = "standard",
+    catalog: RateCatalog | None = None,
+) -> Rate | None:
+    """Return the USD-per-million Rate for ``model`` at ``prompt_tokens`` and ``speed``."""
+    del when  # Effective dates retired with the hardcoded table.
+    active = catalog if catalog is not None else get_active_catalog()
+    return active.rate_for(model, prompt_tokens, speed=speed)
+
+
+def step_cost(
+    model: str | None,
+    when: datetime | None,
+    input: int,
+    cache_read: int,
+    cache_write: int,
+    output: int,
+    *,
+    speed: str = "standard",
+    cache_write_1h: int = 0,
+    catalog: RateCatalog | None = None,
+) -> CostBreakdown:
+    """Price one model step using the active or provided RateCatalog."""
+    del when  # Effective dates retired with the hardcoded table.
+    active = catalog if catalog is not None else get_active_catalog()
+    return active.step_cost(
+        model,
+        input,
+        cache_read,
+        cache_write,
+        output,
+        speed=speed,
+        cache_write_1h=cache_write_1h,
+    )
