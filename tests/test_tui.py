@@ -919,7 +919,7 @@ def test_child_selection_is_visible_after_every_key_across_all_children(height, 
     for expected in range(1, 6):
         lines = _render_lines(node, nav, height, width)
         assert any("▶" in line and f"Child {expected}" in line for line in lines), (expected, lines)
-        visible_rows_seen.add(sum(1 for line in lines if "Child " in line and " m " in line))
+        visible_rows_seen.add(sum(1 for line in lines if "Child " in line and "0.0s" in line))
         browser.handle_key("DOWN")
     # Tall sizes expand the list to show all five rows.
     if height >= 30:
@@ -1521,7 +1521,7 @@ def test_list_ranges_and_focus_are_in_section_rules():
             rule = lines[rules[0]]
             assert "─" in rule
             # Column names sit on the line directly under the box border.
-            assert "Tokens" in lines[rules[0] + 1] and "Time" in lines[rules[0] + 1]
+            assert "Total" in lines[rules[0] + 1] and "Time" in lines[rules[0] + 1]
 
 
 def test_every_overview_section_uses_a_box():
@@ -1540,10 +1540,12 @@ def test_subagent_table_shows_total_tokens_not_in_out():
     node = _activity_node(n_children=3)
     nav = _open_overview(node)
     nav.current_screen.focus = "subagents"
+    nav.inspector = False
     lines = _render_lines(node, nav, 30, 120)
-    header = next(line for line in lines if "Model" in line and "Steps" in line)
-    assert "Tokens" in header
-    assert " In " not in header and "Out" not in header
+    header = next(line for line in lines if "Total" in line and "Steps" in line)
+    # The shared usage order: Mix, Total, then each kind; never a combined In column.
+    assert header.index("Mix") < header.index("Total") < header.index("Uncached")
+    assert " In " not in header
 
 
 def test_focus_switch_preserves_table_capacity_and_section_rules():
@@ -2466,10 +2468,10 @@ def test_dollar_toggle_reaches_overview_subagents_and_activity():
     assert "Total $6.00" in text
     assert "est. $" in text
 
-    # On dedicated subagents tab, Cost column and kid cost are visible
+    # On dedicated subagents tab, the kid cost is visible and the box names the unit
     nav.current_screen.focus = "subagents"
     text_sub = "\n".join(_render_lines(root, nav, 40, 120))
-    assert "Cost" in text_sub and "$2.00" in text_sub  # subagent row and column header
+    assert "$2.00" in text_sub and "of 1 · est. $" in text_sub
 
     # On activity tab, activity row shows root spend
     nav.current_screen.focus = "activity"
@@ -2478,7 +2480,7 @@ def test_dollar_toggle_reaches_overview_subagents_and_activity():
 
     nav.measure = "tokens"
     text_tokens = "\n".join(_render_lines(root, nav, 40, 120))
-    assert "Total 1.50M" in text_tokens and "Cost" not in text_tokens
+    assert "Total 1.50M" in text_tokens and "of 1 · tokens" in text_tokens
 
 
 def test_chat_list_shows_lifetime_totals_in_active_measure():

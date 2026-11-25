@@ -2127,7 +2127,7 @@ def test_activity_table_detailed_columns_by_width():
     # 1. Width 120 with two models: shows Model column, Mix, Tokens, Hit, Write, Uncached, Out, Hit %, Time
     table120_two = build_activity_table([e1, e2], interactive=True, detailed=True, width=120)
     col_names_two = [c.header for c in table120_two.columns]
-    assert col_names_two == ["", "Model", "Mix", "Tokens", "Hit", "Write", "Uncached", "Out", "Hit %", "Time"]
+    assert col_names_two == ["", "Model", "Mix", "Total", "Hit", "Write", "Uncached", "Out", "Hit %", "Time"]
     c120_two = Console(width=120, record=True)
     c120_two.print(table120_two)
     out120_two = c120_two.export_text()
@@ -2163,7 +2163,7 @@ def test_activity_table_detailed_columns_by_width():
     )
     table120_one = build_activity_table([e1, e3], interactive=True, detailed=True, width=120)
     col_names_one = [c.header for c in table120_one.columns]
-    assert col_names_one == ["", "Mix", "Tokens", "Hit", "Write", "Uncached", "Out", "Hit %", "Time"]
+    assert col_names_one == ["", "Mix", "Total", "Cache hit", "Cache write", "Uncached", "Output", "Hit %", "Time"]
     c120_one = Console(width=120, record=True)
     c120_one.print(table120_one)
     out120_one = c120_one.export_text()
@@ -2204,7 +2204,7 @@ def test_activity_table_detailed_columns_by_width():
     table60_det = build_activity_table([e1, e2], interactive=True, detailed=True, width=60)
     table60_nodet = build_activity_table([e1, e2], interactive=True, detailed=False, width=60)
     col_names_60 = [c.header for c in table60_det.columns]
-    assert col_names_60 == ["", "Tokens", "Time"]
+    assert col_names_60 == ["", "Total", "Time"]
     c60_a = Console(width=60, record=True)
     c60_b = Console(width=60, record=True)
     c60_a.print(table60_det)
@@ -2214,7 +2214,7 @@ def test_activity_table_detailed_columns_by_width():
     # 5. Medium width (70 <= width < 100): shows "" | Mix | Tokens | Time
     table80 = build_activity_table([e1, e2], interactive=True, detailed=True, width=80)
     col_names_80 = [c.header for c in table80.columns]
-    assert col_names_80 == ["", "Mix", "Tokens", "Time"]
+    assert col_names_80 == ["", "Mix", "Total", "Hit %", "Time"]
     c80 = Console(width=80, record=True)
     c80.print(table80)
     out80 = c80.export_text()
@@ -2226,7 +2226,7 @@ def test_activity_table_detailed_columns_by_width():
     table_once_det = build_activity_table([e1, e2], interactive=False, detailed=True, width=120)
     table_once_nodet = build_activity_table([e1, e2], interactive=False, detailed=False, width=120)
     col_names_once = [c.header for c in table_once_det.columns]
-    assert col_names_once == ["Activity", "Tokens", "Time"]
+    assert col_names_once == ["Activity", "Total", "Time"]
     c_once_a = Console(width=120, record=True)
     c_once_b = Console(width=120, record=True)
     c_once_a.print(table_once_det)
@@ -2307,7 +2307,7 @@ def test_activity_tab_body_detailed_at_120_and_compact_at_60():
     listing, preview = out_60.split("Preview", 1)
     assert "Cache hit" not in listing
     assert "Out" not in listing
-    assert "Tokens" in listing
+    assert "Total" in listing
     assert "Cache hit" in preview and "Total" in preview
 
 
