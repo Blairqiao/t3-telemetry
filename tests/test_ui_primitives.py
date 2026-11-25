@@ -590,6 +590,36 @@ def test_inspector_lines():
     assert style.bold and not style.dim and not style.reverse
 
 
+def test_short_inspector_keeps_all_four_kinds_beside_the_live_line():
+    """At 80 columns the legend wraps; the live line must not push Output out of the box."""
+    from t3_telemetry.live_activity import LiveActivity
+
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    usage = SimpleNamespace(
+        tokens=TokenBreakdown(2_600, 156_000, 7_800, 2_900),
+        cost=CostBreakdown(),
+        steps=5,
+        last_ts=now,
+    )
+    act = LiveActivity("running", "Bash", now - timedelta(seconds=9), 50.0, "interval")
+    common = dict(
+        title="Busy", status="running", model="claude-opus-5-5", family="Claude", reasoning=None,
+        created_at="2026-11-14T10:00:00Z", usage=usage, measure="tokens", width=76, now=now,
+        live_activity=act,
+    )
+    roomy = "\n".join(line.plain for line in inspector_lines(**common, height=20))
+    assert "reasoning" in roomy and "created Nov 14" in roomy
+
+    # Nine content rows plus borders need 11; one row short, the reasoning row goes first.
+    lines = inspector_lines(**common, height=10)
+    text = "\n".join(line.plain for line in lines)
+    assert len(lines) == 10
+    for kind in ("Cache hit", "Cache write", "Uncached", "Output"):
+        assert kind in text
+    assert "Bash" in text and "Total tokens" in text
+    assert "reasoning" not in text
+
+
 def test_inspector_lines_cache_estimate():
     from t3_telemetry.cache_cost import CacheEstimate
 
