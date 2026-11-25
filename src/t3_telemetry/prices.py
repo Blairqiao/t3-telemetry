@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import lru_cache
 import json
 import math
@@ -13,11 +13,10 @@ import threading
 from types import MappingProxyType
 from typing import Any
 
-from .paths import t3_dir
+from .paths import t3_rates_path
 
 # Display order everywhere (bars, legends, tables): the prompt kinds, then output.
 KINDS: tuple[str, ...] = ("cache_read", "cache_write", "input", "output")
-PRICES_CHECKED: str = "2026-11-13"
 RATES_FILENAME: str = "usage-model-rates.json"
 
 FIRST_PARTY_PROVIDERS: frozenset[str] = frozenset({
@@ -535,6 +534,9 @@ def _resolve_candidates(model: str) -> tuple[str, ...]:
     return tuple(candidates)
 
 
+_MISSING = object()
+
+
 @dataclass(frozen=True, slots=True)
 class RateCatalog:
     """Immutable catalog of model rates parsed from T3's usage-model-rates.json."""
@@ -542,6 +544,12 @@ class RateCatalog:
     fetched_at_ms: int | None
     _table: Mapping[str, _ModelRates]
     source_path: Path | None = None
+    _resolve_cache: dict[str, _ModelRates | None] = field(
+        default_factory=dict,
+        init=False,
+        repr=False,
+        compare=False,
+    )
 
     @classmethod
     def empty(cls, *, source_path: Path | None = None) -> "RateCatalog":
@@ -609,11 +617,18 @@ class RateCatalog:
     def resolve(self, model: str | None) -> _ModelRates | None:
         if not model or not self._table:
             return None
+        cached = self._resolve_cache.get(model, _MISSING)
+        if cached is not _MISSING:
+            return cached  # type: ignore[return-value]
+        found: _ModelRates | None = None
         for candidate in _resolve_candidates(model):
-            found = self._table.get(candidate)
-            if found is not None:
-                return found
-        return None
+            match = self._table.get(candidate)
+            if match is not None:
+                found = match
+                break
+        if len(self._resolve_cache) < 4096:
+            self._resolve_cache[model] = found
+        return found
 
     def rate_for(
         self,
@@ -667,9 +682,27 @@ _ACTIVE_CATALOG: RateCatalog | None = None
 
 
 def rates_path(t3_userdata: Path | None = None) -> Path:
-    """Path to T3's downloaded ``usage-model-rates.json`` for the given userdata directory."""
-    base = t3_dir(t3_userdata)
-    return base if base.suffix == ".json" else base / RATES_FILENAME
+    """Path to T3's downloaded ``usage-model-rates.json`` alongside the selected T3 state DB."""
+    return t3_rates_path(t3_userdata)
+
+
+def catalog_checked_date(catalog: RateCatalog) -> str | None:
+    """Format ``catalog.fetched_at_ms`` as ``YYYY-MM-DD`` (UTC), or ``None`` if absent/invalid."""
+    ms = catalog.fetched_at_ms
+    if ms is None:
+        return None
+    try:
+        dt = datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return dt.strftime("%Y-%m-%d")
+
+
+def configure_rate_catalog(t3_userdata: Path | None = None) -> RateCatalog:
+    """Load and pin the immutable process-lifetime RateCatalog for ``t3_userdata``."""
+    catalog = RateCatalog.from_t3_dir(t3_userdata)
+    set_active_catalog(catalog)
+    return catalog
 
 
 def load_rate_catalog(t3_userdata: Path | None = None) -> RateCatalog:
