@@ -67,7 +67,7 @@ def test_activity_detail_geometry_width_80_stacked():
 
     # Line 0 is step title above boxes
     assert ("Model step #1" in lines[0].plain or "Provider turn #1" in lines[0].plain)
-    assert "completed" in lines[0].plain
+    assert "COMPLETED" in lines[0].plain
 
     text = "\n".join(line.plain for line in lines)
 
@@ -410,7 +410,8 @@ def test_activity_detail_four_categories_and_active_measure():
             assert label in text
         assert "Response" not in text
         assert "Thinking" not in text
-        assert text.index("Cache hit") < text.index("Cache write") < text.index("Uncached") < text.index("Output") < text.index("Total")
+        # Total leads, as in every usage view; then the kinds in bar order.
+        assert text.index("Total") < text.index("Cache hit") < text.index("Cache write") < text.index("Uncached") < text.index("Output")
         screen = ScreenState(node_id=node.thread_id)
         body = _activity_detail_body(node, screen, entry, inner_height=30, inner_width=106, unit=measure)
         assert len(body) == 30

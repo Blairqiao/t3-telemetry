@@ -1727,7 +1727,7 @@ def test_detail_token_split_context_and_reply_filter():
                      output_tokens=907, thinking_tokens=249,
                      context_texts=[RecordedText(role="assistant", text="secret reply")])
     _, text = _detail_text(step)
-    for value in ("Cache hit", "241,250", "99.6%", "Uncached", "943", "Total", "243,106"):
+    for value in ("Cache hit", "241,250", "99.2%", "Uncached", "943", "Total", "243,106"):
         assert value in text
     assert "Context at end" not in text
     assert "secret reply" not in text and "Recorded reply" not in text
@@ -2578,7 +2578,7 @@ def test_detail_token_rows_and_step_pricing():
 
     step = ModelStep(step_index=1, activity_kind="provider_turn", model="claude-opus-5-5", provider="claude", input_tokens=49, cache_read_tokens=241250, cache_creation_tokens=900, output_tokens=907, thinking_tokens=207, response_tokens=700)
     _, text = _detail_text(step)
-    for value in ("Claude", "Cache hit", "241,250", "99.6%", "Cache write", "900", "0.4%", "Uncached", "49", "Output", "907"):
+    for value in ("Claude", "Cache hit", "241,250", "99.2%", "Cache write", "900", "0.4%", "Uncached", "49", "Output", "907"):
         assert value in text
     assert "Thinking" not in text and "Response" not in text
     cost = step_usd(step.model, step)
