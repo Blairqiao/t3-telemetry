@@ -69,6 +69,7 @@ class TurnRecord:
     reply: str | None = None
     reply_truncated: bool = False
     context_limit: int | None = None
+    status: str | None = None
 
 
 @dataclass(slots=True)
@@ -86,6 +87,61 @@ class ItemRecord:
     tool_name: str | None = None
     fields: dict[str, str] = field(default_factory=dict)
     truncated_fields: list[str] = field(default_factory=list)
+
+
+_ITEM_STATUS_RANK = {"running": 1, "completed": 2, "failed": 3}
+
+
+def merge_item_record(items: dict[str, ItemRecord], record: ItemRecord) -> None:
+    """Merge an ItemRecord into ``items`` by item_id with monotonic status."""
+    existing = items.get(record.item_id)
+    if existing is None:
+        items[record.item_id] = record
+        return
+    if (existing.turn_id == "" and record.turn_id) or (
+        existing.started_at is None and record.started_at is not None and record.turn_id
+    ):
+        existing.turn_id = record.turn_id
+        existing.seq = record.seq
+    if record.started_at is not None and (
+        existing.started_at is None or record.started_at < existing.started_at
+    ):
+        existing.started_at = record.started_at
+    if record.completed_at is not None and (
+        existing.completed_at is None or record.completed_at > existing.completed_at
+    ):
+        existing.completed_at = record.completed_at
+    existing_terminal = existing.status in ("completed", "failed")
+    incoming_terminal = record.status in ("completed", "failed")
+    if existing_terminal and not incoming_terminal:
+        # Preserve terminal details; only fill missing start/identity metadata.
+        if existing.kind == "tool" and record.kind != "tool":
+            existing.kind = record.kind
+        if not existing.text and record.text:
+            existing.text = record.text
+            existing.truncated = record.truncated
+        if existing.tool_name is None and record.tool_name is not None:
+            existing.tool_name = record.tool_name
+        if not existing.fields and record.fields:
+            existing.fields = record.fields
+            existing.truncated_fields = record.truncated_fields
+        return
+    if existing.kind == "tool" and record.kind != "tool":
+        existing.kind = record.kind
+    elif incoming_terminal and record.kind != "tool":
+        existing.kind = record.kind
+    if record.text:
+        existing.text = record.text
+        existing.truncated = record.truncated
+    if _ITEM_STATUS_RANK.get(record.status, 0) >= _ITEM_STATUS_RANK.get(existing.status, 0):
+        existing.status = record.status
+    if existing.tool_name is None and record.tool_name is not None:
+        existing.tool_name = record.tool_name
+    elif incoming_terminal and record.tool_name is not None:
+        existing.tool_name = record.tool_name
+    if record.fields:
+        existing.fields = record.fields
+        existing.truncated_fields = record.truncated_fields
 
 
 @dataclass(slots=True)
@@ -136,6 +192,7 @@ CREATE TABLE IF NOT EXISTS turns (
   session_key TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'provider_turn',
   started_at TEXT, completed_at TEXT, prompt TEXT, prompt_truncated INTEGER NOT NULL DEFAULT 0,
   reply TEXT, reply_truncated INTEGER NOT NULL DEFAULT 0, context_limit INTEGER,
+  status TEXT,
   PRIMARY KEY (session_key, turn_id)
 );
 CREATE TABLE IF NOT EXISTS turn_items (
@@ -223,6 +280,11 @@ class TelemetryStore:
                     if "cache_write_1h" not in step_columns:
                         self.conn.execute("ALTER TABLE steps ADD COLUMN cache_write_1h INTEGER NOT NULL DEFAULT 0")
                     self.conn.execute("DELETE FROM files WHERE provider IN ('claude', 'codex', 'antigravity')")
+                turn_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(turns)")}
+                if "status" not in turn_columns:
+                    self.conn.execute("ALTER TABLE turns ADD COLUMN status TEXT")
+                    if row is not None and int(row[0]) >= 8:
+                        self.conn.execute("DELETE FROM files WHERE provider IN ('claude', 'codex', 'antigravity')")
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
@@ -338,8 +400,10 @@ class TelemetryStore:
 
     def _upsert_turns(self, records: list[TurnRecord]) -> None:
         self.conn.executemany("""
-            INSERT INTO turns VALUES (:session_key, :turn_id, :kind, :started_at, :completed_at,
-              :prompt, :prompt_truncated, :reply, :reply_truncated, :context_limit)
+            INSERT INTO turns (session_key, turn_id, kind, started_at, completed_at,
+              prompt, prompt_truncated, reply, reply_truncated, context_limit, status)
+            VALUES (:session_key, :turn_id, :kind, :started_at, :completed_at,
+              :prompt, :prompt_truncated, :reply, :reply_truncated, :context_limit, :status)
             ON CONFLICT(session_key, turn_id) DO UPDATE SET
               kind=COALESCE(excluded.kind, turns.kind),
               started_at=CASE WHEN turns.started_at IS NULL THEN excluded.started_at
@@ -350,7 +414,16 @@ class TelemetryStore:
               prompt=COALESCE(turns.prompt, excluded.prompt),
               reply_truncated=CASE WHEN excluded.reply IS NOT NULL THEN excluded.reply_truncated ELSE turns.reply_truncated END,
               reply=COALESCE(excluded.reply, turns.reply),
-              context_limit=COALESCE(excluded.context_limit, turns.context_limit)
+              context_limit=COALESCE(excluded.context_limit, turns.context_limit),
+              status=CASE
+                WHEN turns.status = 'failed' THEN 'failed'
+                WHEN excluded.status = 'failed' THEN 'failed'
+                WHEN turns.status = 'completed' THEN 'completed'
+                WHEN excluded.status = 'completed' THEN 'completed'
+                WHEN turns.status = 'running' THEN 'running'
+                WHEN excluded.status = 'running' THEN 'running'
+                ELSE COALESCE(excluded.status, turns.status)
+              END
         """, [asdict(record) for record in records])
 
     def upsert_items(self, records: list[ItemRecord]) -> None:
@@ -368,17 +441,68 @@ class TelemetryStore:
             INSERT INTO turn_items VALUES (:session_key, :item_id, :turn_id, :seq, :kind, :text,
               :truncated, :status, :started_at, :completed_at, :tool_name, :fields_json, :truncated_fields_json)
             ON CONFLICT(session_key, item_id) DO UPDATE SET
-              turn_id=COALESCE(turn_items.turn_id, excluded.turn_id), seq=COALESCE(turn_items.seq, excluded.seq),
-              kind=COALESCE(turn_items.kind, excluded.kind), started_at=COALESCE(turn_items.started_at, excluded.started_at),
-              tool_name=COALESCE(turn_items.tool_name, excluded.tool_name),
-              truncated=CASE WHEN excluded.text != '' THEN excluded.truncated ELSE turn_items.truncated END,
-              text=CASE WHEN excluded.text != '' THEN excluded.text ELSE turn_items.text END,
-              completed_at=COALESCE(excluded.completed_at, turn_items.completed_at),
-              status=CASE WHEN excluded.status='completed' AND turn_items.status='failed'
-                THEN turn_items.status ELSE excluded.status END,
-              fields_json=CASE WHEN excluded.fields_json != '{}' THEN excluded.fields_json ELSE turn_items.fields_json END,
-              truncated_fields_json=CASE WHEN excluded.truncated_fields_json != '[]'
-                THEN excluded.truncated_fields_json ELSE turn_items.truncated_fields_json END
+              turn_id=CASE
+                WHEN turn_items.turn_id = '' AND excluded.turn_id != '' THEN excluded.turn_id
+                WHEN turn_items.started_at IS NULL AND excluded.started_at IS NOT NULL AND excluded.turn_id != '' THEN excluded.turn_id
+                ELSE turn_items.turn_id
+              END,
+              seq=CASE
+                WHEN turn_items.turn_id = '' AND excluded.turn_id != '' THEN excluded.seq
+                WHEN turn_items.started_at IS NULL AND excluded.started_at IS NOT NULL AND excluded.turn_id != '' THEN excluded.seq
+                ELSE turn_items.seq
+              END,
+              kind=CASE
+                WHEN turn_items.status IN ('completed', 'failed') AND excluded.status = 'running' THEN
+                  CASE WHEN turn_items.kind = 'tool' AND excluded.kind != 'tool' THEN excluded.kind ELSE turn_items.kind END
+                WHEN excluded.kind != 'tool' THEN excluded.kind
+                ELSE COALESCE(turn_items.kind, excluded.kind)
+              END,
+              started_at=CASE
+                WHEN turn_items.started_at IS NULL THEN excluded.started_at
+                WHEN excluded.started_at IS NULL THEN turn_items.started_at
+                ELSE MIN(turn_items.started_at, excluded.started_at)
+              END,
+              tool_name=CASE
+                WHEN turn_items.status IN ('completed', 'failed') AND excluded.status = 'running' THEN
+                  COALESCE(turn_items.tool_name, excluded.tool_name)
+                ELSE COALESCE(excluded.tool_name, turn_items.tool_name)
+              END,
+              truncated=CASE
+                WHEN turn_items.status IN ('completed', 'failed') AND excluded.status = 'running' THEN
+                  CASE WHEN turn_items.text = '' AND excluded.text != '' THEN excluded.truncated ELSE turn_items.truncated END
+                WHEN excluded.text != '' THEN excluded.truncated
+                ELSE turn_items.truncated
+              END,
+              text=CASE
+                WHEN turn_items.status IN ('completed', 'failed') AND excluded.status = 'running' THEN
+                  CASE WHEN turn_items.text = '' AND excluded.text != '' THEN excluded.text ELSE turn_items.text END
+                WHEN excluded.text != '' THEN excluded.text
+                ELSE turn_items.text
+              END,
+              completed_at=CASE
+                WHEN turn_items.completed_at IS NULL THEN excluded.completed_at
+                WHEN excluded.completed_at IS NULL THEN turn_items.completed_at
+                ELSE MAX(turn_items.completed_at, excluded.completed_at)
+              END,
+              status=CASE
+                WHEN turn_items.status = 'failed' THEN 'failed'
+                WHEN excluded.status = 'failed' THEN 'failed'
+                WHEN turn_items.status = 'completed' THEN 'completed'
+                WHEN excluded.status = 'completed' THEN 'completed'
+                ELSE excluded.status
+              END,
+              fields_json=CASE
+                WHEN turn_items.status IN ('completed', 'failed') AND excluded.status = 'running' THEN
+                  CASE WHEN turn_items.fields_json = '{}' AND excluded.fields_json != '{}' THEN excluded.fields_json ELSE turn_items.fields_json END
+                WHEN excluded.fields_json != '{}' THEN excluded.fields_json
+                ELSE turn_items.fields_json
+              END,
+              truncated_fields_json=CASE
+                WHEN turn_items.status IN ('completed', 'failed') AND excluded.status = 'running' THEN
+                  CASE WHEN turn_items.fields_json = '{}' AND excluded.fields_json != '{}' THEN excluded.truncated_fields_json ELSE turn_items.truncated_fields_json END
+                WHEN excluded.truncated_fields_json != '[]' THEN excluded.truncated_fields_json
+                ELSE turn_items.truncated_fields_json
+              END
         """, values)
 
     def get_meta(self, key: str) -> str | None:
@@ -418,7 +542,13 @@ class TelemetryStore:
 
     def items_for(self, session_keys: list[str]) -> list[sqlite3.Row]:
         return self._rows_for(session_keys, "SELECT * FROM turn_items",
-                              ("session_key", lambda row: (row["session_key"], row["turn_id"], row["seq"])))
+                              ("session_key", lambda row: (
+                                  row["session_key"],
+                                  row["turn_id"],
+                                  row["started_at"] or row["completed_at"] or "",
+                                  row["seq"],
+                                  row["item_id"],
+                              )))
 
     def sessions_by_key(self) -> dict[str, SessionRecord]:
         return {session.session_key: session for session in self.sessions()}

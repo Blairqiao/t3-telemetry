@@ -79,6 +79,7 @@ def parse_antigravity_conversation(
             reply = asst_rec.text
             reply_truncated = asst_rec.truncated
 
+        step_status = getattr(step, "status", None)
         turns.append(
             TurnRecord(
                 session_key=session_key,
@@ -90,6 +91,7 @@ def parse_antigravity_conversation(
                 prompt_truncated=prompt_truncated,
                 reply=reply,
                 reply_truncated=reply_truncated,
+                status=step_status if step_status in ("running", "completed", "failed") else None,
             )
         )
 
@@ -104,6 +106,9 @@ def parse_antigravity_conversation(
                     kind="tool",
                     text=item_text or "",
                     truncated=item_truncated,
+                    status="completed",
+                    started_at=None,
+                    completed_at=None,
                     tool_name=detail.name,
                     fields=detail.fields,
                     truncated_fields=detail.truncated,

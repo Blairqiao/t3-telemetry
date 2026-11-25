@@ -271,3 +271,29 @@ def test_antigravity_uses_standard_speed_and_model_step_usage_parts_default(tmp_
     assert result.steps[0].speed == "standard"
     assert result.steps[0].cache_write_1h == 0
     assert result.sessions[0].speed == "standard"
+
+
+def test_antigravity_persists_turn_status_and_keeps_tool_details_completed_only(tmp_path):
+    steps = [
+        ModelStep(
+            step_index=1,
+            status="completed",
+            started_at="2026-11-03T22:08:01Z",
+            completed_at="2026-11-03T22:08:02Z",
+            tool_details=[ToolCallDetail(name="run_command", fields={"command": "pytest"})],
+        ),
+        ModelStep(
+            step_index=2,
+            status="failed",
+            started_at="2026-11-03T22:08:03Z",
+            completed_at="2026-11-03T22:08:04Z",
+        ),
+    ]
+    conv = ConversationTelemetry("native-status", steps=steps, model_name="gemini-4-neon")
+    result = parse_antigravity_conversation("native-status", tmp_path, reader=lambda *_: conv)
+    assert [(t.turn_id, t.status, t.started_at, t.completed_at) for t in result.turns] == [
+        ("step:1", "completed", "2026-11-03T22:08:01.000000Z", "2026-11-03T22:08:02.000000Z"),
+        ("step:2", "failed", "2026-11-03T22:08:03.000000Z", "2026-11-03T22:08:04.000000Z"),
+    ]
+    assert len(result.items) == 1
+    assert (result.items[0].status, result.items[0].started_at, result.items[0].completed_at) == ("completed", None, None)
