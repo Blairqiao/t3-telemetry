@@ -773,3 +773,114 @@ def test_empirical_ttl_calibration_and_estimate_cache():
     assert est_codex.status == "warm"
     assert est_codex.ttl_minutes == 120
     assert est_codex.ttl_source == "empirical"
+
+
+def test_detect_cold_rewrite_and_estimate_cache_respect_speed_and_1h_writes(rate_catalog_writer):
+    from t3_telemetry.models import RequestUsage
+
+    rate_catalog_writer({
+        # Flat cache/input pricing with 2x fast multiplier: a speed premium alone
+        # must NEVER manufacture a cold-rewrite penalty.
+        "flat-fast-model": {
+            "input_cost_per_token": 2.0 / 1_000_000,
+            "output_cost_per_token": 8.0 / 1_000_000,
+            "cache_read_input_token_cost": 2.0 / 1_000_000,
+            "cache_creation_input_token_cost": 2.0 / 1_000_000,
+            "provider_specific_entry": {"fast": 2.0},
+        },
+        # Claude-like model with fast 2x multiplier and 1h cache write pricing.
+        "claude-speed-model": {
+            "input_cost_per_token": 2.0 / 1_000_000,
+            "output_cost_per_token": 10.0 / 1_000_000,
+            "cache_read_input_token_cost": 0.2 / 1_000_000,
+            "cache_creation_input_token_cost": 2.5 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr": 4.0 / 1_000_000,
+            "provider_specific_entry": {"fast": 2.0},
+        },
+        # Codex-like model with ultrafast rates and 1h cache write pricing.
+        "codex-ultra-model": {
+            "input_cost_per_token": 2.0 / 1_000_000,
+            "output_cost_per_token": 10.0 / 1_000_000,
+            "cache_read_input_token_cost": 0.2 / 1_000_000,
+            "cache_creation_input_token_cost": 2.5 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr": 4.0 / 1_000_000,
+            "input_cost_per_token_ultrafast": 6.0 / 1_000_000,
+            "output_cost_per_token_ultrafast": 30.0 / 1_000_000,
+            "cache_read_input_token_cost_ultrafast": 0.6 / 1_000_000,
+            "cache_creation_input_token_cost_ultrafast": 7.5 / 1_000_000,
+            "cache_creation_input_token_cost_above_1hr_ultrafast": 12.0 / 1_000_000,
+        },
+    })
+
+    t0 = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(minutes=65)
+
+    # 1. Speed premium alone cannot manufacture a cold-rewrite alert on Claude or Codex.
+    claude_counts = (0, 0, 100_000, 1_000)
+    flat_claude_cost = step_cost("flat-fast-model", t1, *claude_counts, speed="fast")
+    assert detect_cold_rewrite(
+        t0, 100_000, t1, "Claude", "flat-fast-model", claude_counts, flat_claude_cost, speed="fast"
+    ) == 0.0
+
+    codex_counts = (100_000, 0, 0, 1_000)
+    flat_codex_cost = step_cost("flat-fast-model", t1, *codex_counts, speed="fast")
+    assert detect_cold_rewrite(
+        t0, 100_000, t1, "Codex", "flat-fast-model", codex_counts, flat_codex_cost, speed="fast"
+    ) == 0.0
+
+    # 2. Claude fast + 1h cache write penalty compares fast actual against fast warm.
+    fast_1h_cost = step_cost(
+        "claude-speed-model", t1, 0, 0, 100_000, 1_000, speed="fast", cache_write_1h=40_000
+    )
+    penalty_claude = detect_cold_rewrite(
+        t0, 100_000, t1, "Claude", "claude-speed-model", (0, 0, 100_000, 1_000),
+        fast_1h_cost, speed="fast", cache_write_1h=40_000,
+    )
+    # Fast rates: cw5m=5.0, cw1h=8.0, cr=0.4 -> penalty = (60k*(5.0-0.4) + 40k*(8.0-0.4)) / 1e6
+    expected_claude = (60_000 * (5.0 - 0.4) + 40_000 * (8.0 - 0.4)) / 1_000_000
+    assert penalty_claude == pytest.approx(expected_claude)
+
+    # 3. Non-Claude ultrafast with 1h cache writes passes both speed and cache_write_1h to warm_cost.
+    ultra_counts = (60_000, 0, 20_000, 1_000)
+    ultra_cost = step_cost(
+        "codex-ultra-model", t1, *ultra_counts, speed="ultrafast", cache_write_1h=20_000
+    )
+    penalty_codex = detect_cold_rewrite(
+        t0, 60_000, t1, "Codex", "codex-ultra-model", ultra_counts,
+        ultra_cost, speed="ultrafast", cache_write_1h=20_000,
+    )
+    # Ultrafast rates: inp=6.0, cr=0.6 -> only the 60k input->cr difference counts
+    expected_codex = 60_000 * (6.0 - 0.6) / 1_000_000
+    assert penalty_codex == pytest.approx(expected_codex)
+
+    # 4. estimate_cache and node_cache_snapshot honor speed tier.
+    node = ThreadTelemetryNode(
+        thread_id="fast-chat",
+        title="Fast Chat",
+        driver="claudeAgent",
+        provider_instance_id="claude-1",
+        model="claude-speed-model",
+        steps=[
+            ModelStep(
+                step_index=1,
+                completed_at=t0.isoformat().replace("+00:00", "Z"),
+                input_tokens=10_000,
+                cache_creation_tokens=90_000,
+                output_tokens=0,
+                usage_parts=(
+                    RequestUsage(
+                        model="claude-speed-model",
+                        input=10_000,
+                        cache_write=90_000,
+                        speed="fast",
+                    ),
+                ),
+            )
+        ],
+    )
+    snap = node_cache_snapshot(node)
+    assert snap is not None
+    assert snap.speed == "fast"
+    est = estimate_cache(snap, t0)
+    assert est.warm_turn_usd == pytest.approx(100_000 * 0.4 / 1_000_000)
+    assert est.cold_turn_usd == pytest.approx(100_000 * 5.0 / 1_000_000)
