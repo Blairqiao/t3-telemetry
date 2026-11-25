@@ -1,6 +1,6 @@
 # t3-telemetry
 
-`t3-top` is a terminal telemetry companion for [T3 Code](https://github.com/pingdotgg/t3code). It shows token usage, estimated cost, context-window occupancy, cache efficiency and subagent trees for the coding agents T3 drives: **Claude Code**, **Codex** and **Antigravity**. It also counts sessions you ran outside T3, such as `claude`, `codex` or `agy` in a plain terminal or through an SDK, and totals them by provider in an **Other** chats view (press `M` on Home).
+`t3-top` is a terminal telemetry companion for [T3 Code](https://github.com/pingdotgg/t3code). It shows token usage, estimated cost, context-window occupancy, cache efficiency and subagent trees for the coding agents T3 drives: **Claude Code**, **Codex** and **Antigravity**. It also counts sessions you ran outside T3, such as `claude`, `codex` or `agy` in a plain terminal or through an SDK, and lists them beside T3 threads in the **All** tab of the Home Chats box (press `A`/`D` while Chats is focused).
 
 Usage numbers come from each harness's own session files, which `t3-top` indexes into a small local SQLite store. Thread titles, lineage and status come from T3's own database, which is opened read-only.
 
@@ -38,6 +38,7 @@ Each location resolves in this order: CLI flag, then environment variable, then 
 |---|---|---|
 | Telemetry store (written by `t3-top`) | `~/.t3-telemetry/telemetry.sqlite` | `--store`, `T3_TELEMETRY_STORE` |
 | T3 userdata (`statev2.sqlite`) | `$T3CODE_HOME/userdata`, else `~/.t3/userdata` | `--t3-dir`, `T3_TELEMETRY_T3_DIR` |
+| Model rates (written by T3) | `<t3-dir>/usage-model-rates.json` | follows `--t3-dir` |
 | Configuration file | `~/.t3-telemetry/config.toml` | `T3_TELEMETRY_CONFIG` |
 | Claude Code sessions | `~/.claude/projects/*/*.jsonl` and `*/*/subagents/agent-*.jsonl` | `CLAUDE_CONFIG_DIR` |
 | Codex sessions | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl` | `CODEX_HOME` |
@@ -66,11 +67,24 @@ If `statev2.sqlite` is missing or unreadable, `t3-top` prints the path it checke
 | Antigravity | native conversation databases | supported |
 | Anything else T3 drives (OpenCode, …) | T3's own per-turn usage records | totals only, shown as **Other** |
 
-A T3 thread whose harness has no parser still counts toward usage, from the turn totals T3 recorded, labelled "Other". It has no activity detail, and sessions run outside T3 aren't counted. A real parser fixes both: see [CONTRIBUTING.md](CONTRIBUTING.md#adding-a-harness). An OpenCode parser would be very welcome.
+A T3 thread whose harness has no parser still counts toward usage, from the turn totals T3 recorded, labelled "Other". It has no activity detail, and sessions run outside T3 aren't counted. A real parser fixes both: see [CONTRIBUTING.md](/CONTRIBUTING.md#adding-a-harness). An OpenCode parser would be very welcome.
 
 ## Estimated costs
 
-Press `$` to switch between tokens and estimated USD. Costs are **estimates at API list prices**, taken from a static table in [`src/t3_telemetry/prices.py`](src/t3_telemetry/prices.py). The date the table was last checked is shown in the footer in cost mode. On a subscription plan, the figure is what the same work would cost on the API. Models missing from the table show as `unpriced` rather than `$0`. To add or correct a rate, see [CONTRIBUTING.md](CONTRIBUTING.md#updating-prices).
+Press `$` to switch between tokens and estimated USD. Costs are **estimates at API list prices**. On a subscription plan, the figure is what the same work would cost on the API.
+
+**Where rates come from.** `t3-top` has no price table of its own. It reads the rate cache T3 Code keeps, `usage-model-rates.json`, from the same T3 userdata directory as `statev2.sqlite` (so `--t3-dir` moves both). The file holds LiteLLM per-token prices, which [`src/t3_telemetry/prices.py`](/src/t3_telemetry/prices.py) converts to USD per million tokens. In cost mode the footer shows `est. at list prices checked YYYY-MM-DD`, the UTC date T3 fetched the file.
+
+**Restart to pick up new rates.** The rate cache is read once when `t3-top` starts, and every screen and `--json` figure in that process uses it. When T3 refreshes the file, restart `t3-top` to price with the new rates.
+
+**Coverage.** A model is priced when its recorded name matches a cache entry, either exactly or after normalization: date and reasoning-effort suffixes are dropped, a first-party provider prefix such as `anthropic/` is removed, and known shorthands and Antigravity model names map to their catalog names. Everything else is counted as unpriced rather than `$0`:
+
+- `no T3 rate cache` in the footer: the file is missing or unreadable, so every amount shows `unpriced`. Check that `--t3-dir` points at the userdata directory T3 actually uses and that T3 has written `usage-model-rates.json` there, then restart `t3-top`.
+- `unpriced`: none of the tokens behind this figure have a rate.
+- `$1.07+`: some tokens are priced and some are not; the amount covers only the priced part.
+- `1.8k tokens unpriced` in a period Breakdown title: how many tokens in that window have no rate.
+
+**Speed tiers.** Each model step is priced at its recorded speed tier: Standard, Fast or Ultrafast. Claude steps use the transcript's `usage.speed`, carrying the previous step's tier forward when a step omits it. Codex uses the session's `service_tier` (`fast` or `ultrafast`), and anything else, including no setting, is Standard. Antigravity steps default to Standard. When the cache has no Fast or Ultrafast rate for a model, the step is priced at Standard. Long-context rates apply when a step's prompt crosses the threshold in the cache, and Claude's one-hour cache writes use their own rate. The period Breakdown lists one total per tier, for example `Speed  Standard $0.10  ·  Fast $0.97`.
 
 ## 5-hour and weekly limits
 
@@ -243,24 +257,39 @@ t3-top --max-steps 15
 
 #### Keys
 
-The bottom footer dynamically reflects the available keys for the current screen and focus:
+The footer lists the keys that work on the current screen and focus. Letter keys are case-insensitive.
 
-- **1-4**: Switch provider filter tab on Home, Period, and Quota screens (`1-4 provider`: All, Claude, Codex, Antigravity). In a session, **1-3** (or **1-2** without subagents) directly switches session tabs (`1-3 tab` / `1-2 tab`: Overview, Activity, and Subagents when present).
-- **5**: Open or close the Quota page from Home (`5 quota`). Inside Quota, each provider panel features an **Effort ×** column comparing top reasoning multipliers. Use **1-4** to filter by provider, **Tab** (or **Shift-Tab**) to switch between provider panels, **A/D** to switch windows (`all`, `5h`, `weekly`), **W/S** to move between individual models, **E/Enter** to toggle inline effort breakdown for the selected model, **M** to toggle expanded mode (showing low-confidence models and unfitted pools), **U** to cycle effort unit (`turn`/`step`), **B** to cycle effort baseline, **$** to toggle measure, **R** to refresh, and **Esc** or **5** to return home.
-- **Tab**: Switch between Usage and Chats on Home (`Tab chats` when Usage focused, `Tab usage` when Chats focused), switch between provider panels on Quota (`Tab panel`), cycle tabs in a session (`Tab activity` / `Tab subagents` / `Tab overview`), or switch between page and actions in activity details (`Tab actions` / `Tab page`). Shift-Tab cycles in reverse.
-- **A / D** (or **← / →**, **h / l**): When Usage is focused on Home, move selection across calendar periods (`A/D period`).
-- **W / S** (or **Up / Down**, **k / j**): Move selection in lists (`W/S move`), scroll details (`W/S scroll`), or select an action item (`W/S select`).
-- **E / Enter**: Open selected chat thread or period (`E/Enter open`), open top thread on period screens (`E/Enter open thread`), drill into a child subagent on Subagents (`E/Enter open subagent`), open activity details on Activity tab (`E/Enter details`), or expand full action text (`E/Enter full text`).
-- **$** or **c**: Toggle usage numbers between token counts and estimated USD cost (`$ tokens` / `$ cost`).
-- **I**: Toggle the Inspector side pane in the chats box on Home (`I inspector`) or the preview side pane on session list tabs (`I preview` on Activity and Subagents), available when terminal inner width is at least 110 columns.
-- **Tab / Shift-Tab** and **A / D** on a period screen: cycle day/week/month and move through calendar dates.
-- **P**: Toggle prompt expansion in activity details (`P prompt`).
-- **M** or **F**: Expand or collapse per-model rows in the Providers & models tables on the session Overview and period screens (`M/F models` / `M/F fewer models`). Collapsed, a provider with several models is one row of totals (`▸ Claude · 2 models`); expanded, the provider row is a label (`▾`) and each model gets its own row, as space allows. On a period screen, expanding also moves focus to the model rows so **W/S** scrolls them; collapsing returns focus to Top threads. **F** works wherever **M** does, including Quota.
-- **G**: Switch period chart between provider and scope splits (`G split`).
-- **Esc**: Return one level back (`Esc back`) or return home from a period screen (`Esc home`).
-- **q** or **Ctrl-C**: Quit `t3-top` cleanly (`q quit`).
+| Key | Home (Usage focused) | Home (Chats focused) | Period screen | Session | Quota |
+|---|---|---|---|---|---|
+| `Tab` / `Shift-Tab` | focus Chats | focus Usage | toggle focus between Top threads and model rows | next / previous tab (Overview, Activity, Subagents) | next / previous provider panel |
+| `W` / `S`, `↑` / `↓`, `k` / `j` | select a period card | move the chat selection | move in the focused list | move in Activity or Subagents; scroll details | move between models |
+| `A` / `D`, `←` / `→`, `h` / `l` | select a period card | switch the Chats tab between **T3** and **All** | switch period kind (Today, week, month…) at the same date | | switch window (`all`, `5h`, `weekly`) |
+| `V` | switch calendar and rolling windows | | switch calendar and rolling windows | | |
+| `[` / `]` | | | previous / next window of the same kind | | |
+| `T` | | | back to the window containing now | | |
+| `E` / `Enter` | open the selected period | open the selected chat | open the selected top thread | open a subagent or activity detail | show the selected model's effort breakdown |
+| `1`–`4` | provider filter (All, Claude, Codex, Antigravity) | provider filter | provider filter | `1`–`3` pick a tab (`1`–`2` without subagents) | provider filter |
+| `$` or `c` | tokens ↔ estimated USD everywhere | same | same | same | same |
+| `5` | open Quota | open Quota | | | back to Home |
+| `I` | toggle the Inspector | toggle the Inspector | | toggle the preview pane on Activity and Subagents | |
+| `M` or `F` | | | expand or collapse model rows and focus them | expand or collapse model rows on Overview | show or hide low-confidence models |
+| `G` | | | switch the chart between provider and scope splits | | |
+| `Esc` | | | back to Home, keeping the period selected | back one level, keeping selection and scroll | back to Home |
+| `q` or `Ctrl-C` | quit | quit | quit | quit | quit |
 
-Standalone `t3-top --quota` and `t3-top --reasoning` retain their existing options and output.
+Inside an activity detail, `W`/`S` scrolls, `Tab` or `P` expands the prompt, `E`/`Enter` opens the full text of the highlighted action (or the linked subagent of a launch), and `Esc` closes it. On Quota, `U` cycles the effort unit (`turn`/`step`), `B` the effort baseline and `R` refreshes. Standalone `t3-top --quota` and `t3-top --reasoning` keep their own options and output.
+
+#### A walk from Home
+
+Starting on Home with the Chats box focused (the default):
+
+1. `Enter` opens the selected chat on its **Overview** tab. `3` (or `Tab` twice) shows **Subagents**, `2` shows **Activity**. `Esc` returns to Home with the same chat selected.
+2. `Tab` focuses the **Usage** cards. `A`/`D` selects a card, and `V` switches between calendar windows (Today, This week, This month, Lifetime) and rolling windows (Last 24h, 7d, 30d, 90d). The selected slot is kept, so Today becomes Last 24h.
+3. `Enter` opens the period screen for the selected card. `[` steps back one window, `]` forward, `T` returns to now, and `V` switches window style here too. `$` switches the whole screen between tokens and estimated USD. `Esc` returns to Home with the card still selected.
+4. `Tab` returns focus to Chats, and `A`/`D` switches between **T3** threads only and **All** chats, including those run outside T3.
+5. `5` opens Quota; `Esc` or `5` returns to Home.
+
+Selections survive refreshes and terminal resizes. A selected chat stays selected while new chats push it down the list.
 
 ### Snapshot mode
 
@@ -295,55 +324,76 @@ t3-top --json
 t3-top th-root-alpha --json
 ```
 
-### Terminal navigation and controls
+### Screens
 
-Live watch mode provides an interactive terminal browser with full keyboard navigation across root application threads, session tabs, and subagent trees:
+Keys are listed under [Keys](#keys). Every usage table uses the same column order: the row's name, then **Mix** (the token-kind bar), the **Total** in the active measure, then **Cache hit**, **Cache write**, **Uncached**, **Output** and **Hit %**. Other numeric columns, such as Steps and Time, come after these. Narrow terminals drop the detail columns first, then Mix, then the model.
 
-- 1 through 4: Switch the provider filter tab on the home screen border (`1-4 provider`: All, Claude, Codex, Antigravity). In a session, keys 1 through 3 (or 1-2 without subagents) switch tabs (`1-3 tab`).
-- Up / Down, k / j, or W / S: Move selection in the home T3 chat list (`W/S move`), select top threads on a period screen (`W/S move`), select child subagents on the session Subagents tab (`W/S move`), select activity entries on the session Activity tab (`W/S move`), scroll open activity details (`W/S scroll`), or select an action item when the actions list is focused (`W/S select`).
-- Left / Right, h / l, or A / D: Move selection across usage periods (Today, This week, This month) when the Usage section is focused on Home (`A/D period`).
-- Tab: Switch between Usage and Chats sections on the home screen (`Tab chats` when Usage is focused, `Tab usage` when Chats is focused), cycle tabs in a session (Overview, Activity, Subagents), or switch focus between the page and actions list in activity details (`Tab actions` / `Tab page`). Shift-Tab cycles tabs in reverse.
-- E or Enter: Open the session screen for the selected app thread or period screen for a selected usage period (`E/Enter open`), open a top thread from a period screen (`E/Enter open thread`), drill down into a highlighted child subagent on the Subagents tab (`E/Enter open subagent`), open details for the selected activity entry on the Activity tab (`E/Enter details`), drill into a linked child subagent in a launch activity detail (`E/Enter open subagent`), or open full text for a selected action item (`E/Enter full text`).
-- $ or c: Toggle all usage numbers between token counts and estimated USD cost (`$ tokens` / `$ cost`).
-- I: Toggle the Inspector side pane in the chats box on Home (`I inspector`) or the preview side pane on session list tabs (`I preview`), available when terminal inner width is at least 110 columns.
-- M or F: On session and period screens, expand or collapse per-model rows in Providers & models tables (`M/F models` / `M/F fewer models`). On a period screen, expanded model rows take focus for W/S scrolling.
-- P: Toggle prompt expansion in activity details (`P prompt`).
-- G: Switch the period usage chart between provider and scope splits (`G split`).
-- Escape: Return one level back, restoring focus, selection, and scroll position (`Esc back`). From a period screen, return home with the period selection preserved (`Esc home`). A child opened from a launch returns to that launch detail first.
-- q or Ctrl-C: Exit t3-top cleanly and restore the terminal to canonical cooked mode (`q quit`).
+1. **Home**: live work, usage totals and recent chats.
+   - **Header**: today's total, this hour's total, how many chats are running, a syncing indicator and the date.
+   - **Provider tabs** on the outer border (`1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity`) filter usage and chats.
+   - **Limits**: 5-hour and weekly use per provider account (see [5-hour and weekly limits](#5-hour-and-weekly-limits)). `5` opens the Quota page.
+   - **Usage**: four cards, one per window, each with a Mix bar, the total and a sparkline. Calendar mode shows Today, This week (from Monday), This month and Lifetime, in local time. Rolling mode (`V`) shows Last 24h, 7d, 30d and 90d; see [Usage windows](#usage-windows). In terminals narrower than 100 columns the cards become one row per window.
+   - **Chats**: one list ordered by recent activity, with two tabs. **T3** shows T3 threads only, and **All** adds CLI and SDK sessions. Each row shows the title, a status marker, the origin, the starting model (plus other provider families in first-use order, such as `argon-4+Codex+Claude`), the [live segment](#live-activity) and the chat's lifetime total. Mixed chats appear under each provider filter they used.
+   - **Inspector** (`I`): the selected chat's model, reasoning level, created and active times, a live line such as `RUNNING · Bash · ≈50 output tok/s · last step 10s ago`, prompt-cache state, and the chat's total with its Mix.
+2. **Period screen**: one usage window, opened with `Enter` on a Usage card.
+   - **Header**: window style (`Calendar` or `Rolling`), the window's name and exact bounds, and its total.
+   - **Breakdown**: the Mix bar, then Total, Cache hit, Cache write, Uncached, Output and Hit % on one line, then one total per speed tier. The box title says `tokens` or `est. $`, and how many tokens are unpriced.
+   - **Usage over time**: a stacked bar chart, hourly for Today and Last 24h and daily otherwise (merged when the terminal is narrow). The provider split stacks Claude (`█`), Codex (`▓`), Antigravity (`▒`) and Other (`░`); `G` switches to the Main/Subagents split. Future buckets show `·`.
+   - **Providers & models**: a row per provider, expandable to a row per model (`M`).
+   - **Top threads**: root threads ranked by in-window usage in the active measure, with subagents rolled into their root. Chats run outside T3 are ranked alongside. `Enter` opens one with a breadcrumb that starts with the window name, such as `This week › Root Thread`.
+3. **Session screen**: a chat or subagent, with tabs on the border (`1 ● Overview │ 2 Activity <count> │ 3 Subagents <count>`).
+   - **Header strip**: breadcrumb, status, the total (marked `(rollup)` when the agent has subagents, otherwise `(this agent)`), how many subagents are running, the model and the date.
+   - **Overview**: a **Usage** box with two scopes, `Whole chat · this agent` and `Chat + subagents`, with Tokens (or Est. $) and Time, then the Mix bar and legend. Beside it, the **About** box shows model, status, steps, estimated cost, context use and prompt-cache state. Below are the **Context** graph and the **Providers & models** table.
+   - **Activity**: provider turns and model steps, newest last, with the shared usage columns and Time. `Enter` opens a step's details. `I` toggles a preview pane at 110 columns and wider.
+   - **Subagents**: present when the agent has children. The first row, `This agent (own)`, is the agent's own usage and can't be selected. Each row below it is one direct child's whole subtree, with ` ● N running` and `(+N sub)` when the child has descendants. The pinned row plus all child rows add up to the header's rollup total in either measure, so each row's share of the total is directly comparable. The box title counts direct and total descendants and how many are running. `Enter` opens the selected child.
 
-#### Screens and breadcrumbs
+`Esc` goes back one level at a time: from a step's details to the Activity tab, from a subagent to its parent's Subagents tab, and from a session to the screen that opened it, keeping selection and scroll.
 
-The browser supports hierarchical navigation across primary view levels:
+#### Usage windows
 
-1. Home screen: Combines real-time workspace activity, aggregated token usage, and recent chats:
-   - Header metrics: Top header displays `t3-top` alongside live workspace metrics: today's total usage, usage this hour, running/idle thread status, background syncing indicator, and the current date.
-   - Provider tabs: Outer panel border features provider filter tabs (`1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity`) switched with keys `1`–`4` to filter both usage and chat lists.
-   - Limits box: Shows measured 5-hour and weekly use and reset times when space and current readings allow. Press `5` from Home to open the dedicated Quota page, which groups each provider into its own panel with separated 5-hour and weekly quota sections. Each section lists per-model 100% quota token capacity, estimated API cost, estimated tokens left, and relative quota usage per token (`Rel / tok`). Use `1`–`4` to filter by provider, `Tab` / `Shift-Tab` to switch provider panels, `A/D` to switch windows (`all`, `5h`, `weekly`), `W/S` to move between models, `E` to show a model's effort breakdown, `M` to include low-confidence models and unfitted pools, `R` to refresh, and `Esc` or `5` to return home. Run `t3-top --quota` for the full fit diagnostics.
-   - Usage cards: Displays token consumption across local calendar periods: Today, This week (starting Monday), and This month, along with each period's date range. When terminal inner width is at least 72 columns, usage is displayed as three side-by-side cards with proportional bars and sparklines; under 72 columns, it falls back to a compact row list. Pressing Tab switches focus to the Chats section (`Tab chats`). When Usage is focused, navigate periods horizontally with `A / D` (or `← / →`, `h / l`), and press `Enter` to open the selected period screen.
-   - Chats box: T3, CLI, and SDK chats share a list ordered by recent activity. Each row shows the recorded starting model and additional provider families in first-use order, such as `argon-4+Codex+Claude`. Before activity is recorded, the current model is provisional. Mixed chats appear under each observed provider filter and keep their whole-chat lifetime totals. Where space allows, the row shows its origin. Narrow rows shorten model and provider labels to fit.
-   - Inspector: Press `I` to toggle the side pane when the inner width is at least 110 columns. The Inspector shows current chat metadata and recorded models grouped by provider.
-2. Period screen: Detailed breakdown for a selected calendar period (Today, This week, or This month):
-   - Breakdown: Total, cache hit, cache write, uncached input, and output are shown in tokens or estimated USD. Output includes stored reasoning tokens. Hit % divides cache reads by cache reads plus cache writes and uncached input in either measure. Unpriced usage is identified alongside the list-price estimates. The figures stay on one line, with a colored square before each token kind that matches its segment in the solid kind bar below; labels shorten on narrow terminals instead of wrapping.
-   - Usage over time: Stacked bar chart broken into hourly buckets (Today) or daily buckets (This week and This month; merged when terminal width requires). Bars stack provider tokens with distinct glyphs and colors: Claude (`█`, dark orange), Codex (`▓`, green), Antigravity (`▒`, medium purple), and Other (`░`, grey). A legend displays each provider's color and total tokens. Axis labels are evenly spaced, each under its own bar. Future time buckets display `·`.
-   - Providers & models table: Lists provider totals with compact token or USD columns and cache hit rate. Press `M` or `F` to expand the model rows and focus them, then `W/S` to scroll. Reasoning effort comparisons are consolidated on the Quota page (`5`).
-   - Top threads: Root threads ranked by in-period token usage, with descendant subagents rolled into the root app thread. Chats run outside T3 are ranked alongside and open the same way. Displays the root thread title, active provider families, and total tokens.
-   - Navigation: Up / Down selects a thread; Enter opens the thread's detail screen with a breadcrumb starting with the period name (for example, `This week › Root Thread`). Pressing Escape returns to the period screen with the top thread selection preserved; pressing Escape again returns home with the period row still selected.
-3. Session screen (Overview, Activity, and Subagents tabs): Opening an app thread or subagent provides dedicated tabs switched with `1`–`3` or Tab:
-   - **Header strip**: Top line displays `t3-top`, lineage breadcrumb (`Today › Root Thread › Child Subagent`), thread status, lifetime token or estimated cost total, model pill, and date.
-   - **Border tabs**: Panel top border features inline tabs (`1 ● Overview │ 2 Activity <count> │ 3 Subagents <count>`), switched with `1`–`3` or Tab / Shift-Tab.
-   - **Overview tab**: A consolidated view of thread telemetry in aligned boxed panels:
-     - **Usage**: A boxed grid of two scopes (`Whole chat · this agent` and `Chat + subagents`) with Tokens (or Est. $) and Time columns, followed by the token-mix breakdown bar and compact legend. When inner width is at least 110 columns, horizontally stacks with an **About** box showing model, status, step count, estimated cost, and context usage.
-     - **Context**: Boxed panel with the context window occupancy history graph absorbing spare height, showing automatic token ceiling scale, limit, provenance (`Measured`, `Estimated`, or `Unknown`), and peak retention across drops.
-     - **Providers & models**: Boxed panel with hierarchical table breaking down token usage by provider family (Claude, Codex, Antigravity, Other) and individual model sub-rows (press `M` to expand), reporting Cache hit, Cache write, Uncached, Output, Total, and Hit % (toggle between tokens and estimated cost via `$`).
-   - **Activity tab**: Boxed stream of provider turns and model inference steps showing the token mix bar, model, cache hits, new input tokens, output tokens, total tokens or cost, and duration. Navigate entries with `W / S` and press `E / Enter` to open detailed step telemetry. When terminal inner width is at least 110 columns, pressing `I` toggles a side **Preview** pane showing status, duration, token usage, and tool names for the selected entry.
-   - **Subagents tab**: Present when the thread has child subagents, providing a dedicated boxed table listing child status, model pill, step count, thinking/response tokens, total tokens or cost, and duration. Navigate with `W / S` and press `E / Enter` to drill down into a child subagent. When terminal inner width is at least 110 columns, pressing `I` toggles a side inspector pane for the selected subagent.
+Calendar windows (`today`, `week`, `month`, `lifetime` in `--json` and code) follow local midnight, Monday and the first of the month. Rolling windows (`24h`, `7d`, `30d`, `90d`) end at the moment the usage report was built and reach back exactly that long. One refresh builds one report, so every card and the period screen share the same end time.
 
-When drilling down into child or native subagents, pressing Escape ascends the stack one level at a time, returning from Activity detail to the Activity tab, and from subagents back to the parent session with previous cursor selections and scroll positions preserved.
+On the period screen, `[` moves to the previous window of the same kind and `]` to the next. For a rolling window, the previous one is the same length and ends where the current one starts, so windows never overlap. For example, after Last 24h comes `24h from Sun 22 Nov`. Every window includes its start instant and excludes its end instant, compared in UTC, so a step is counted in exactly one window. `T` returns to the window that contains now. `]` stops at that window, and `[` stops at the window holding the oldest recorded step.
+
+`V` switches calendar and rolling windows on Home and on the period screen, and the choice is shared between them. The selected slot is kept (Today ↔ Last 24h, This week ↔ Last 7d, This month ↔ Last 30d, Lifetime ↔ Last 90d).
+
+#### Live activity
+
+Each Home chat row and the Inspector carry live information about that row's own agent. On a narrow row the rightmost parts are dropped first. Session headers and Subagents rows show the running-descendant count only.
+
+- **`N running`**: how many distinct descendants of this agent are running right now, not counting the agent itself.
+- **Current tool**, for example `Bash`: the newest tool call that has started but not finished in the agent's current turn. Shown only while the agent is running.
+- **Output rate**, for example `≈50 out tok/s`: output tokens per second of the agent's current native session. Shown only while it is running. Always measured in tokens, even in cost mode.
+- **Age**, for example `10s`: time since the agent's last recorded model step.
+
+Status comes from T3 when T3 knows the thread: its provider thread and latest provider turn. For a session T3 doesn't know, status comes from the native files. A turn or tool call marked as running means running, unless nothing new has been recorded for 30 minutes. A write in the last two minutes with no running marker shows `◌` (recent).
+
+Everything except status is computed from the native observations `t3-top` has recorded in its store, so a value appears only after the harness has written it to disk:
+
+- **Antigravity** records each model step's start and end. The rate is the output of the latest completed step divided by its duration, shown without `≈`. While a step is still in progress, the previous completed step of the same user turn and model is used.
+- **Claude and Codex** record when each request finished, not when it started. The rate is the latest request's output divided by the time since the previous request in the same turn, marked `≈` because that interval includes the time before generation began.
+
+**Why the rate is missing.** The rate is left blank rather than guessed when any of these holds:
+
+- the turn has only one recorded request, or its last two requests used different models;
+- a tool call ran between those two requests, so the interval measures the tool, not the model;
+- the agent's turn has finished, or the newest Antigravity step belongs to another turn;
+- the request recorded no output, or its timestamps are missing.
+
+**Why the tool is missing.** The tool is left blank when:
+
+- the agent isn't running;
+- the latest tool call has already returned;
+- the harness hasn't written the tool call to its transcript yet (a Claude tool call appears once the model message that contains it is written);
+- the running item is thinking or compaction rather than a tool.
+
+**Why the age is missing.** No model step has been recorded for this agent yet.
+
+`--once` and `--json` don't include live activity; they report recorded totals only.
 
 #### Header and thread selection
 
-The top header displays the 5-hour and weekly limits strip on Home and period screens, keeping current provider rate limits visible while browsing chats and periods. On session screens, the header displays the session identity strip with breadcrumbs, status, and spend.
+The top header changes with the screen: live totals and the running count on Home, the window and its total on a period screen, and the breadcrumb, status and total on a session screen. On a period screen, the 5-hour and weekly limits strip stands in for the header while usage is still loading.
 
 Passing a thread query on the command line initially resolves and focuses that thread in the detail view.
 
@@ -365,7 +415,7 @@ Claude records uncached input directly; for Codex, uncached input is `inputToken
 
 #### Activity details and retention
 
-Activity rows show a recorded description, total tokens, and duration. Visible ranges indicate the list window, and selection scrolls at the visible boundary. Open details to inspect the detail sections (Tokens breakdown separating cache hit, cache write, uncached, response, thinking, and cost, What it did timeline, Prompt with `P` to expand, Details footer). Provider-turn totals cover the entire turn, including any listed tools. Missing usage differs from recorded zero; approximate or partial totals are marked.
+Activity rows show a recorded description, total tokens, and duration. Visible ranges indicate the list window, and selection scrolls at the visible boundary. Open details to inspect the detail sections (a Tokens table with one row each for Cache hit, Cache write, Uncached and Output, their share, their estimated cost and the total; What it did timeline; Prompt with `P` or `Tab` to expand; Details footer). Provider-turn totals cover the entire turn, including any listed tools. Missing usage differs from recorded zero; approximate or partial totals are marked.
 
 Descriptions use recorded command, path, task, or explicitly associated message fields. Name-only tools and unassociated turns report unavailable details. T3 message associations require explicit references; arbitrary provider logs are not searched. Retained text is bounded and truncation is labeled. Recorded commands are displayed as text and never executed.
 
@@ -400,11 +450,13 @@ The breakdown bar, legends, and token tables categorize usage into four token ki
 - **Cache hit** (`cache_read`): Prompt context re-read from cache, billed at discounted cache-read rates (`re-read from cache, cheap`).
 - **Cache write** (`cache_write`): New prompt context stored into cache for reuse in subsequent turns, billed at cache-creation rates (`stored for reuse, premium`).
 - **Uncached** (`input`): Uncached input tokens and cache misses, billed at full standard input price (`cache miss, full input price`).
-- **Output** (`output`): What the model wrote, including reply text, tool calls, and thinking / reasoning tokens (`what the model wrote, incl. thinking`). In activity details, output is further detailed into **Response** (reply text and tool calls) and **Thinking** (reasoning tokens, billed as output).
+- **Output** (`output`): Everything the model wrote, counted once: reply text, tool calls, and thinking / reasoning tokens (`what the model wrote, incl. thinking`).
 
-Press `$` or `c` on any screen to toggle usage figures between token counts and estimated USD cost: home period totals, the lifetime total shown beside each chat, the period breakdown, chart, providers & models table and top threads (ranked by the active measure), each agent's usage lines and header total (agent plus all its subagents), and the Subagents and Activity columns. The activity detail always shows both a step's tokens and its estimated cost. The context graph stays in tokens, since it measures window occupancy rather than spend. Press `g` to switch the period chart between provider and scope splits.
+**Hit %** is always cache-hit tokens divided by all prompt tokens (cache hit + cache write + uncached), in either measure, so it describes cache efficiency rather than spend. Separate Thinking and Response columns are no longer shown on any screen, because Output already includes thinking. The recorded split is kept in the store, and `--json` still reports `thinking_tokens`.
 
-Dollars are estimates at API list prices from a static table in `src/t3_telemetry/prices.py` (checked 2026-11-10). On subscription plans this is what the same work would cost on the API. Unknown models are shown as unpriced tokens.
+Press `$` or `c` on any screen to switch every usage figure between token counts and estimated USD: Home cards and sparklines, the lifetime total beside each chat, the period breakdown, chart, providers & models table and top threads (ranked by the active measure), each agent's usage lines and header total, and the Subagents and Activity columns. A bar and the amounts next to it always use the same measure, so a bar segment's length matches its number. A few headline totals add the other unit as a secondary figure, for example `Total cost $0.10 est. / 169k tokens`. The activity detail's Tokens table always shows both a step's tokens and its estimated cost. Three things stay in tokens whatever the measure: the context graph (it measures window occupancy), the live output rate (`tok/s`) and Hit %. Press `g` to switch the period chart between provider and scope splits.
+
+Dollars are estimates at API list prices from T3's rate cache; see [Estimated costs](#estimated-costs) for where the rates come from, when they reload and what `unpriced` and `$x+` mean.
 
 ## Ghostty terminal integration
 
@@ -490,7 +542,7 @@ t3-top --no-store
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md), including how to add a harness and update prices.
+See [CONTRIBUTING.md](/CONTRIBUTING.md), including how to add a harness.
 
 ## License
 
