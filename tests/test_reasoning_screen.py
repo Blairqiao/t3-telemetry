@@ -487,3 +487,18 @@ def test_live_loop_opens_historical_model_effort_and_returns(tmp_path):
     # Quota page asks for reasoning report to populate effort column and inline levels
     assert any(call[0].model is None for call in calls)
     assert any("Quota" in frame and "Effort" in frame for frame in frames)
+
+
+def test_open_reasoning_retains_current_period_window_bounds():
+    now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
+    hist_win = period_window("7d", now, -1)
+    nav = NavigationState(window_mode="rolling", period="7d", period_offset=-1)
+    nav.sync_period_models([("codex", "gpt-6.2-sol")], hist_win)
+    nav.period_model_key = ("codex", "gpt-6.2-sol")
+    nav.open_reasoning()
+    assert nav.reasoning_view is True
+    assert nav.reasoning_scope == ReasoningScope(hist_win.start, hist_win.end, "codex", "gpt-6.2-sol")
+    assert nav.reasoning_window_label == hist_win.label
+    # Quota reasoning retains quota origin (period is None, quota_view is True)
+    nav_q = NavigationState(quota_view=True)
+    assert nav_q.period is None and nav_q.quota_view is True

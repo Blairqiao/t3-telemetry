@@ -29,11 +29,12 @@ from t3_telemetry.ui import (
     limits_strip,
     magnitude_text,
     period_model_rows,
+    period_speed_lines,
     period_summary_lines,
     renderable_lines,
     usage_graph_lines,
 )
-from t3_telemetry.usage import PERIOD_LABELS, UsageReport
+from t3_telemetry.usage import PERIOD_LABELS, ROLLING_PERIODS, UsageReport
 
 SCOPE_PHRASE = {"today": "today's", "week": "this week's", "month": "this month's"}
 
@@ -81,6 +82,7 @@ def _period_body(usage, nav, inner_height, inner_width, now, effort=None) -> lis
     p = usage.period(nav.period, nav.period_offset, nav.home_provider)
     content_width = max(1, inner_width - 4)
     breakdown = period_summary_lines(p.stats, nav.measure, content_width)
+    breakdown.extend(period_speed_lines(p.stats, nav.measure, content_width))
     expanded_rows = period_model_rows(p.stats, expanded=True, measure=nav.measure)
     nav.sync_period_models([row.key for row in expanded_rows if row.key is not None], p.window)
     models_focused = nav.period_focus == "models"
@@ -180,7 +182,8 @@ def period_frame(
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
     p = usage.period(nav.period, nav.period_offset, nav.home_provider) if usage is not None else None
-    window_label = p.window.label if p is not None else PERIOD_LABELS[nav.period]
+    window_label = p.window.label if p is not None else PERIOD_LABELS.get(nav.period, nav.period)
+    mode_label = "Rolling" if nav.window_mode == "rolling" else "Calendar"
     panel_title = provider_tabs_title(nav)
     if panel_title.cell_len + len(window_label) + 3 <= width - 6:
         panel_title.append("· ", style="dim")
@@ -196,15 +199,26 @@ def period_frame(
     suffix = f"{today:%a} {today.day} {today:%b}"
     if usage is None and limits is not None:
         return limits_strip(limits, today, width, suffix=suffix), body_panel
-    parts = [Text("t3-top", style="bold cyan"), Text(window_label, style="bold")]
+    parts = [Text("t3-top", style="bold cyan"), Text(mode_label, style="dim"), Text(window_label, style="bold")]
     if p is not None:
-        start, end = p.window.start, p.window.end - timedelta(days=1)
         date = lambda d: f"{d:%a} {d.day} {d:%b}"
-        label = "all time" if nav.period == "lifetime" else (date(start) if nav.period == "today" else (f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}"))
-        total = Text("Total ", style="dim")
+        dt = lambda d: f"{d:%a} {d.day} {d:%b} {d:%H:%M}"
+        if nav.period == "lifetime":
+            label = "all time"
+        elif nav.period == "today":
+            label = date(p.window.start)
+        elif nav.period == "month":
+            label = f"{p.window.start:%B %Y}"
+        elif nav.period == "24h":
+            label = f"{dt(p.window.start)} – {dt(p.window.end)}"
+        elif nav.period in ROLLING_PERIODS:
+            label = f"{date(p.window.start)} – {date(p.window.end)}"
+        else:
+            label = f"{date(p.window.start)} – {date(p.window.end - timedelta(days=1))}"
+        total = Text("Total ", style="bold")
         amount = _period_cost_text(p.stats.cost, p.stats.tokens) if nav.measure == "usd" else magnitude_text(format_measure(p.total_value(nav.measure), nav.measure))
         total.append_text(amount)
-        parts.extend([Text(label), total])
+        parts.extend([Text(label, style="bold"), total])
     while True:
         header = Text(no_wrap=True)
         for i, part in enumerate(parts):
