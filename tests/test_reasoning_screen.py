@@ -240,7 +240,7 @@ def test_model_detail_lines_compact_and_expanded():
     report = _sample_report(now)
     model = report.per_turn[0]  # gpt-6.2-sol
 
-    # Compact mode (tokens)
+    # Compact mode (tokens): one total column, no Est. $ or Think
     lines_tok = _model_detail_lines(model, unit="turn", expanded=False, width=80, measure="tokens")
     rendered_tok = "\n".join(line.plain for line in lines_tok)
     assert "medium" in rendered_tok
@@ -249,29 +249,134 @@ def test_model_detail_lines_compact_and_expanded():
     assert "high" in rendered_tok
     assert "Multiplier" in rendered_tok
     assert "Change" in rendered_tok
-    assert "Est. $" in rendered_tok
+    assert "Total tok" in rendered_tok
+    assert "Est. $" not in rendered_tok
+    assert "Think" not in rendered_tok
     assert "2.17×" in rendered_tok
     assert "+117%" in rendered_tok
     assert "-50%" in rendered_tok
     assert "Totals:" in rendered_tok
 
-    # Compact mode (usd): headers stay stable, ratios flip to cost
+    # Compact mode (usd): Output, Total and multiplier all in USD, no token totals
     lines_usd = _model_detail_lines(model, unit="turn", expanded=False, width=80, measure="usd")
     rendered_usd = "\n".join(line.plain for line in lines_usd)
     assert "Multiplier" in rendered_usd
     assert "Change" in rendered_usd
     assert "Est. $" in rendered_usd
+    assert "Total tok" not in rendered_usd
+    assert "Think" not in rendered_usd
     assert "3.50×" in rendered_usd
     assert "+250%" in rendered_usd
-    assert "6.5k" in rendered_usd  # Tokens remain visible
-    assert "172k" in rendered_usd
+    assert "$0.07" in rendered_usd
+    assert "$0.04" in rendered_usd
+    assert "$1.72" in rendered_usd
+    assert "6.5k" not in rendered_usd
+    assert "172k" not in rendered_usd
 
-    # Expanded mode
+    # Expanded mode (tokens and usd)
     lines_exp = _model_detail_lines(model, unit="turn", expanded=True, width=120, measure="tokens")
     rendered_exp = "\n".join(line.plain for line in lines_exp)
     assert "Think" not in rendered_exp
+    assert "Est. $" not in rendered_exp
     assert "Median" in rendered_exp and "Sum" in rendered_exp
     assert "Output" in rendered_exp and "Total tok" in rendered_exp
+
+    lines_exp_usd = _model_detail_lines(model, unit="turn", expanded=True, width=120, measure="usd")
+    rendered_exp_usd = "\n".join(line.plain for line in lines_exp_usd)
+    assert "Median" in rendered_exp_usd and "Sum" in rendered_exp_usd
+    assert "$1.72" in rendered_exp_usd and "tok" not in rendered_exp_usd.split("Extended Statistics", 1)[1]
+
+
+def test_model_detail_lines_partial_and_unpriced_usd():
+    partial = LevelStats(
+        level="medium", samples=2, total_steps=2, avg_steps_per_sample=1.0,
+        mean_thinking=0.0, median_thinking=0.0, mean_output=150.0, median_output=150.0,
+        mean_total=150.0, median_total=150.0, mean_cost=0.002, median_cost=0.002,
+        sum_thinking=0, sum_output=300, sum_total=300, sum_cost=0.002,
+        mean_output_cost=0.002, sum_output_cost=0.002, median_output_cost=0.002,
+        priced_samples=1, unpriced_samples=1, unpriced_tokens=200,
+    )
+    absent = LevelStats(
+        level="high", samples=1, total_steps=1, avg_steps_per_sample=1.0,
+        mean_thinking=0.0, median_thinking=0.0, mean_output=300.0, median_output=300.0,
+        mean_total=300.0, median_total=300.0, mean_cost=0.0, median_cost=0.0,
+        sum_thinking=0, sum_output=300, sum_total=300, sum_cost=0.0,
+        mean_output_cost=0.0, sum_output_cost=0.0, median_output_cost=0.0,
+        priced_samples=0, unpriced_samples=1, unpriced_tokens=300,
+    )
+    entry = ModelReasoningComparison("codex", "Codex", "hand-paid", "medium", True, (partial, absent))
+    rendered = "\n".join(line.plain for line in _model_detail_lines(entry, width=100, expanded=True, measure="usd"))
+    assert "$0.002+" in rendered
+    assert "unpriced" in rendered
+    assert "1.00×" not in rendered
+
+
+def test_model_detail_lines_same_turn_mixed_and_free_baseline(tmp_path):
+    from t3_telemetry.prices import RateCatalog, use_catalog
+
+    now = datetime(2026, 11, 19, 12, tzinfo=timezone.utc)
+    catalog = RateCatalog.from_document({
+        "hand-paid-medium": {
+            "input_cost_per_token": 2e-6,
+            "output_cost_per_token": 10e-6,
+            "cache_read_input_token_cost": 0.2e-6,
+            "cache_creation_input_token_cost": 2.5e-6,
+        },
+        "hand-free": {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "cache_read_input_token_cost": 0.0,
+            "cache_creation_input_token_cost": 0.0,
+        },
+    })
+    store = TelemetryStore(tmp_path / "store.db")
+    try:
+        store.upsert_sessions([SessionRecord("codex", "codex", "codex")])
+        store.upsert_steps([
+            StepRecord(
+                "codex", "paid-step", utc_iso(now - timedelta(hours=2)), "hand-paid-medium",
+                input_tokens=1000, output_tokens=500, reasoning_level="medium", turn_id="t1",
+            ),
+            StepRecord(
+                "codex", "unpriced-step", utc_iso(now - timedelta(hours=1)), "hand-paid",
+                input_tokens=300, output_tokens=200, reasoning_level="medium", turn_id="t1",
+            ),
+            StepRecord(
+                "codex", "free-med", utc_iso(now - timedelta(hours=2)), "hand-free",
+                input_tokens=100, output_tokens=100, reasoning_level="medium", turn_id="tf1",
+            ),
+            StepRecord(
+                "codex", "free-high", utc_iso(now - timedelta(hours=1)), "hand-free",
+                input_tokens=200, output_tokens=300, reasoning_level="high", turn_id="tf2",
+            ),
+        ])
+        with use_catalog(catalog):
+            report = build_reasoning_report(store, now, provider="codex")
+    finally:
+        store.close()
+
+    by_model = {m.model: m for m in report.per_turn}
+    mixed = by_model["hand-paid"]
+    med = mixed.levels[0]
+    assert med.samples == 1
+    assert med.priced_samples == 0
+    assert med.unpriced_samples == 1
+    assert med.cost_ratio is None
+    assert med.sum_output_cost == pytest.approx(0.005)
+    assert med.sum_cost == pytest.approx(0.007)
+
+    mixed_lines = [line.plain for line in _model_detail_lines(mixed, width=100, expanded=True, unit="turn", measure="usd")]
+    mixed_text = "\n".join(mixed_lines)
+    assert "unpriced" in mixed_text
+    assert "1.00×" not in mixed_text
+    assert any(line.startswith("Totals:") and "$0.005+" in line and "$0.007+" in line for line in mixed_lines)
+    assert any(line.startswith("Sum") and "$0.005+" in line and "$0.007+" in line for line in mixed_lines)
+    assert any(line.startswith("Median") and "unpriced" in line for line in mixed_lines)
+
+    free = by_model["hand-free"]
+    free_text = "\n".join(line.plain for line in _model_detail_lines(free, width=100, expanded=True, unit="turn", measure="usd"))
+    assert "$0.00" in free_text
+    assert "1.00×" not in free_text
 
 
 def test_reasoning_frame_loading_and_empty():
