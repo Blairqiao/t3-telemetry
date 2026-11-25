@@ -878,20 +878,19 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
         foot.append("  ·  ")
 
     items = keys.split("  ")
-    if not nav.stack:
-        # Every footer ends with how to leave (Esc …, q quit); keep those and drop
-        # the lowest-priority keys before them when the line is too narrow.
-        tail = [item for item in items if item.startswith(("Esc ", "q "))]
-        body = [item for item in items if item not in tail]
-        budget = width - foot.cell_len - sum(len(item) + 2 for item in tail)
-        kept: list[str] = []
-        for item in body:
-            if sum(len(k) + 2 for k in kept) + len(item) > budget:
-                break
-            kept.append(item)
-        items = kept + tail
-        while items and foot.cell_len + sum(len(item) for item in items) + 2 * (len(items) - 1) > width:
-            items.pop()
+    # Every footer ends with how to leave (Esc …, q quit); keep those and drop
+    # the lowest-priority keys before them when the line is too narrow.
+    tail = [item for item in items if item.startswith(("Esc ", "q "))]
+    body = [item for item in items if item not in tail]
+    budget = width - foot.cell_len - sum(len(item) + 2 for item in tail)
+    kept: list[str] = []
+    for item in body:
+        if sum(len(k) + 2 for k in kept) + len(item) > budget:
+            break
+        kept.append(item)
+    items = kept + tail
+    while items and foot.cell_len + sum(len(item) for item in items) + 2 * (len(items) - 1) > width:
+        items.pop()
     for i, item in enumerate(items):
         if i > 0:
             foot.append("  ")
