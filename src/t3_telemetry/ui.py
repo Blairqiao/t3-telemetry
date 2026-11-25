@@ -2613,7 +2613,8 @@ def inspector_lines(
     line2 = model_provider_line(model, family)
     line2.no_wrap = True
     content.append(line2)
-    content.append(reasoning_line(model, reasoning))
+    reasoning_row = reasoning_line(model, reasoning)
+    content.append(reasoning_row)
 
     metadata = Text(no_wrap=True)
     if created_at:
@@ -2674,6 +2675,13 @@ def inspector_lines(
         tokens = getattr(usage, "tokens", None) or TokenBreakdown()
         cost = getattr(usage, "cost", None) or CostBreakdown()
         content.extend(_inspector_breakdown_lines(tokens, cost, measure, iw))
+
+    # Short Inspectors give up the reasoning and created/steps rows before any usage
+    # category, so all four kinds stay visible when the live line takes a row.
+    for optional in (reasoning_row, metadata):
+        if len(content) + 2 <= height:
+            break
+        content = [row for row in content if row is not optional]
 
     return boxed(content, width, title="Inspector", note="lifetime", height=min(height, len(content) + 2))
 
