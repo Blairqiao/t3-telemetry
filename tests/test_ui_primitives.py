@@ -412,23 +412,17 @@ def test_usage_card_lines():
     card_unsel_unfoc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
     assert not any(s.style == BOX_FOCUSED_STYLE for s in card_unsel_unfoc[0].spans)
 
-    # 4. think appears only with thinking tokens
+    # 4. Mix comes before total, and no numeric thinking count is shown
     card_think = usage_card_lines(stats, "tokens", 40, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert "think 300" in card_think[1].plain
-
-    stats_no_think = SimpleNamespace(
-        cost=CostBreakdown(input=1.0, output=2.0),
-        tokens=TokenBreakdown(input_tokens=1000, output_tokens=1000),
-        thinking_tokens=0,
-    )
-    card_no_think = usage_card_lines(stats_no_think, "tokens", 40, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert "think" not in card_no_think[1].plain
+    assert set(card_think[1].plain.strip("│ ")) == {"█"}
+    assert "5.0k" in card_think[2].plain
+    assert "think" not in "\n".join(l.plain for l in card_think)
 
     # 5. stats=None shows …
     card_none = usage_card_lines(None, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
     assert len(card_none) == 6
-    assert "…" in card_none[1].plain
-    assert "░" in card_none[2].plain
+    assert "░" in card_none[1].plain
+    assert "…" in card_none[2].plain
 
 
 def test_usage_row_line():
@@ -815,11 +809,11 @@ def test_kind_rows_geometry_values_and_narrow_ellipsis():
     assert len(rows) == 5 and all(row.cell_len == 36 for row in rows)
     assert rows[0].plain.endswith("200") and rows[-1].plain.endswith("370")
     rows = kind_rows(tokens, cost, "usd", 36, 12)
-    assert len(rows) == 6 and "thinking" in rows[4].plain and rows[-1].plain.endswith("370")
+    assert len(rows) == 5 and not any("thinking" in r.plain for r in rows) and rows[-1].plain.endswith("$10.00")
     assert "$2" in rows[0].plain and "$4" in rows[3].plain
     narrow = kind_rows(tokens, cost, "tokens", 12, 12)
     assert all(row.cell_len == 12 for row in narrow)
-    assert narrow[0].plain.endswith("…") and narrow[4].plain.endswith("…")
+    assert narrow[0].plain.endswith("…") and "370" in narrow[4].plain
 
 
 def test_session_header_segments_and_unicode_truncation():
@@ -861,9 +855,9 @@ def test_activity_preview_content_and_truncated_tools():
     entry = ActivityEntry("id", "Action", "model", "completed", 140, 1, "inference step", detail=step)
     preview = activity_preview_lines(entry, "tokens", 36, 15)
     assert len(preview) == 15 and all(line.cell_len == 36 for line in preview)
-    assert any("thinking" in line.plain and "12" in line.plain for line in preview)
+    assert not any("thinking" in line.plain for line in preview)
     assert any("Total" in line.plain and "140" in line.plain for line in preview)
-    assert "+10 more" in preview[-2].plain
+    assert "+9 more" in preview[-2].plain
 
 
 def test_subagent_inspector_uses_descendant_rollup():
@@ -875,3 +869,14 @@ def test_subagent_inspector_uses_descendant_rollup():
     assert not any("thinking tokens" in line.plain for line in inspector)
     usd = subagent_inspector_lines(_session_node(), "usd", 36, 14)
     assert any("Total cost unpriced" in line.plain for line in usd)
+
+
+def test_sparkline_distinguishes_gap_zero_unpriced_and_partial():
+    from t3_telemetry.ui import CHART_YELLOW
+    sp = sparkline([None, 0.0, 0.0, 5.0, 10.0], 5, states=["known", "known", "all_unpriced", "partial", "known"])
+    assert sp.plain[0] == " "
+    assert sp.plain[1] == "▁"
+    assert sp.plain[2] == "?"
+    assert sp.plain[3] in SPARK_BLOCKS
+    assert sp.plain[4] == "█"
+    assert any(s.start == 3 and s.style == CHART_YELLOW for s in sp.spans)

@@ -1901,14 +1901,13 @@ def test_detail_view_antigravity_step_with_thinking_and_two_tools():
     entry, text = _detail_text(step)
     lines = _actions_lines(step, width=80)
 
-    assert len(lines) == 4
+    assert len(lines) == 3
     assert lines[0].plain == "1 Run command · 1 Read file"
-    assert lines[1].plain == "[Think] 1,500 thinking tokens"
-    assert lines[2].plain == "[Run] cargo test"
-    assert lines[3].plain == "[Read] src/main.rs"
+    assert lines[1].plain == "[Run] cargo test"
+    assert lines[2].plain == "[Read] src/main.rs"
 
     assert "1 Run command · 1 Read file" in text
-    assert "[Think] 1,500 thinking tokens" in text
+    assert "[Think]" not in text
     assert "[Run] cargo test" in text
     assert "[Read] src/main.rs" in text
 
@@ -2577,20 +2576,18 @@ def test_detail_token_rows_and_step_pricing():
 
     step = ModelStep(step_index=1, activity_kind="provider_turn", model="claude-opus-5-5", provider="claude", input_tokens=49, cache_read_tokens=241250, cache_creation_tokens=900, output_tokens=907, thinking_tokens=207, response_tokens=700)
     _, text = _detail_text(step)
-    for value in ("Claude", "Cache hit", "241,250", "99.6%", "Cache write", "900", "0.4%", "Uncached", "49", "Response", "700", "Thinking", "207"):
+    for value in ("Claude", "Cache hit", "241,250", "99.6%", "Cache write", "900", "0.4%", "Uncached", "49", "Output", "907"):
         assert value in text
+    assert "Thinking" not in text and "Response" not in text
     cost = step_usd(step.model, step)
     assert abs(sum(round(getattr(cost, kind), 2) for kind in ("cache_read", "cache_write", "input", "output")) - cost.total) <= 0.02
-    for kind in ("cache_read", "cache_write", "input"):
+    for kind in ("cache_read", "cache_write", "input", "output"):
         assert f"${getattr(cost, kind):.2f}" in text
-    resp_usd = cost.output * (step.response_tokens / step.output_tokens)
-    think_usd = cost.output - resp_usd
-    assert f"${resp_usd:.2f}" in text
-    assert f"${think_usd:.2f}" in text
     step.cache_creation_tokens = 0
     step.thinking_tokens = 0
     _, text = _detail_text(step)
-    assert "Cache write" not in text and "Thinking" not in text and "Response" in text
+    assert "Cache write" in text and "Output" in text
+    assert "Thinking" not in text and "Response" not in text
 
 
 def test_home_chat_navigation():

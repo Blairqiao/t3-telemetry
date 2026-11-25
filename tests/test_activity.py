@@ -329,14 +329,12 @@ def test_activity_detail_token_arithmetic_proportional_thinking_cost():
     expected_think_usd = cost.output - expected_resp_usd
     assert abs((expected_resp_usd + expected_think_usd) - cost.output) < 1e-6
 
-    for val in ("Cache hit", "10,000", "Cache write", "500", "Uncached", "100", "Response", "700", "Thinking", "300", "Total", "11,600"):
+    for val in ("Cache hit", "10,000", "Cache write", "500", "Uncached", "100", "Output", "1,000", "Total", "11,600"):
         assert val in text
 
-    thinking_line = next(line for line in lines if "Thinking" in line.plain and "300" in line.plain)
-    assert any(span.style == "bold cyan" for span in thinking_line.spans)
-
     assert "Prompt total" not in text
-    assert "\n  Output" not in text
+    assert "Thinking" not in text
+    assert "Response" not in text
 
     step_nothink = ModelStep(
         step_index=2,
@@ -363,10 +361,10 @@ def test_activity_detail_token_arithmetic_proportional_thinking_cost():
     lines_nothink = build_activity_detail_lines(entry_nothink, node_nothink, width=80)
     text_nothink = "\n".join(line.plain for line in lines_nothink)
 
-    assert "Cache write" not in text_nothink
+    for val in ("Cache hit", "Cache write", "Uncached", "Output", "400"):
+        assert val in text_nothink
     assert "Thinking" not in text_nothink
-    assert "Response" in text_nothink
-    assert "400" in text_nothink
+    assert "Response" not in text_nothink
 
 
 def test_activity_detail_prompt_visual_wrap():
@@ -464,11 +462,12 @@ def test_activity_detail_missing_and_unpriced_usage():
     lines_unpriced = build_activity_detail_lines(entry_unpriced, node_unpriced, width=80)
     text_unpriced = "\n".join(line.plain for line in lines_unpriced)
     assert "no list price for this model" in text_unpriced
-    assert "Est. $" not in text_unpriced
+    assert "unpriced" in text_unpriced
+    assert "$0.00" not in text_unpriced
 
 
 def test_token_table_output_only_step_fallback_response():
-    """Regression: output=200 default response=0 renders Response 200 using fallback semantics."""
+    """Regression: output=200 default response=0 renders Output 200 without Response row."""
     from t3_telemetry.activity import build_activity_entries
     from t3_telemetry.models import ModelStep, ThreadTelemetryNode
     from t3_telemetry.ui import build_activity_detail_lines
@@ -494,10 +493,10 @@ def test_token_table_output_only_step_fallback_response():
     lines = build_activity_detail_lines(entry, node, width=80)
     text = "\n".join(line.plain for line in lines)
 
-    assert "Response" in text
-    resp_line = next(line for line in lines if "Response" in line.plain)
-    assert "200" in resp_line.plain
-    assert "Response        0" not in text
+    assert "Output" in text
+    assert "Response" not in text
+    out_line = next(line for line in lines if "Output" in line.plain)
+    assert "200" in out_line.plain
 
 
 def test_activity_detail_tall_height_all_items_selectable():

@@ -416,7 +416,7 @@ def run_live_loop(
             return
         period = usage.period(nav.period, nav.period_offset, nav.home_provider)
         nav.sync_top([thread.thread_id for thread in period.top(nav.measure)])
-        nav.sync_period_models([row.key for row in period_model_rows(period.stats, expanded=True)
+        nav.sync_period_models([row.key for row in period_model_rows(period.stats, expanded=True, measure=nav.measure)
                                 if row.key is not None], period.window)
 
     def refresh_reasoning(nav):

@@ -85,8 +85,6 @@ def test_overview_geometry_and_graph_growth():
             assert any("Providers & models" in line for line in text)
             assert any("About" in line for line in text)
             assert ("About" in usage_heading) == (width >= 76)
-            if width == 106:
-                assert any("Thinking" in line for line in text)
             assert any(thread.updated_at in line for line in text)
             graph_start = next(i for i, line in enumerate(text) if "Context" in line and line.startswith("╭"))
             provider_start = next(i for i, line in enumerate(text) if "Providers & models" in line)

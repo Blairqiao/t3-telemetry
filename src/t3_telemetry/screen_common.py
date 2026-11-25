@@ -7,7 +7,7 @@ from rich.text import Text
 from t3_telemetry.models import ThreadTelemetryNode
 from t3_telemetry.tui import HOME_PROVIDERS, NavigationState
 from t3_telemetry.ui import format_measure
-from t3_telemetry.usage import PERIOD_LABELS, node_cost
+from t3_telemetry.usage import PERIOD_LABELS, node_cost, pricing_state
 
 
 def inspector_layout(width: int, height: int, enabled: bool) -> tuple[int, int, int, int]:
@@ -52,8 +52,12 @@ def scope_phrase(key: str, offset: int = 0) -> str:
 
 def _usage_label(row, measure: str) -> str:
     """A thread's total in the active measure; spend with no list price reads 'unpriced', not $0."""
-    if measure == "usd" and row.cost.total <= 0 and row.cost.unpriced_tokens:
-        return "unpriced"
+    if measure == "usd":
+        state = pricing_state(row.tokens.total, row.cost.unpriced_tokens)
+        if state == "all_unpriced":
+            return "unpriced"
+        text = format_measure(row.cost.total, measure)
+        return f"{text}+" if state == "partial" else text
     return format_measure(row.value(measure), measure)
 
 
@@ -78,5 +82,9 @@ def _agent_total(node: ThreadTelemetryNode, measure: str) -> str:
     """Spend of this agent plus every subagent below it, in the active measure."""
     if measure == "usd":
         cost = node_cost(node)
-        return "unpriced" if cost.total <= 0 and cost.unpriced_tokens else format_measure(cost.total, measure)
+        state = pricing_state(node.rollup_metrics.total_tokens, cost.unpriced_tokens)
+        if state == "all_unpriced":
+            return "unpriced"
+        text = format_measure(cost.total, measure)
+        return f"{text}+" if state == "partial" else text
     return format_measure(node.rollup_metrics.total_tokens, measure)
