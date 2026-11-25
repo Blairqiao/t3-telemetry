@@ -3582,7 +3582,7 @@ def _span_styles_at(text, index):
     return {str(span.style) for span in text.spans if span.start <= index < span.end}
 
 
-def test_running_row_shows_cold_title_tool_rate_and_running_count_together():
+def test_running_row_shows_cold_title_and_rate_and_leaves_activity_to_inspector():
     from datetime import timedelta
     from t3_telemetry.cli import _root_list_rows
     from t3_telemetry.live_activity import LiveActivity
@@ -3598,9 +3598,10 @@ def test_running_row_shows_cold_title_tool_rate_and_running_count_together():
             plain = row.plain
             # The waiting agent's own cache has gone cold while it runs a tool.
             assert "COLD $" in plain
-            assert "Bash" in plain and "2 running" in plain and "42s" in plain
+            # The list carries only the rate; tool, subagents and age belong to the Inspector.
+            assert "Bash" not in plain and "running" not in plain and "42s" not in plain
             # Interval estimates carry ≈ and the rate stays in tokens in cost mode.
-            assert "≈38 out tok/s" in plain
+            assert "≈38 tok/s" in plain
             title_at = plain.index("Busy [bold]chat[/]")
             assert "bold bright_red" in _span_styles_at(row, title_at)
             marker_at = plain.index("●")
@@ -3612,7 +3613,7 @@ def test_running_row_shows_cold_title_tool_rate_and_running_count_together():
                                and row.spans[0].end == len(plain))
 
 
-def test_narrow_row_keeps_marker_count_and_total_and_inspector_holds_detail():
+def test_narrow_row_keeps_marker_and_total_and_inspector_holds_detail():
     from datetime import timedelta
     from t3_telemetry.cli import _root_list_rows
     from t3_telemetry.live_activity import LiveActivity
@@ -3627,9 +3628,9 @@ def test_narrow_row_keeps_marker_count_and_total_and_inspector_holds_detail():
         row = _root_list_rows(roots, nav, 5, width, None, True, usage=usage, now=now, live_index={"t-busy": act})[0]
         assert row.cell_len <= width
         assert "●" in row.plain and row.plain.rstrip().endswith("10.0k")
-        assert "Bash" not in row.plain and "tok/s" not in row.plain
-    wide_enough = _root_list_rows(roots, nav, 5, 70, None, True, usage=usage, now=now, live_index={"t-busy": act})[0]
-    assert "2 running" in wide_enough.plain
+        assert "Bash" not in row.plain
+        # The short rate column survives at 70; at 45 it moves to the Inspector too.
+        assert ("≈38 tok/s" in row.plain) == (width == 70)
 
     lines = inspector_lines(
         title="Busy", status="running", model="claude-opus-5-5", family="Claude", reasoning=None,
@@ -3637,7 +3638,14 @@ def test_narrow_row_keeps_marker_count_and_total_and_inspector_holds_detail():
     )
     text = "\n".join(line.plain for line in lines)
     assert "Bash" in text and "≈38 output tok/s" in text and "last step 42s ago" in text
-    assert "2 running of 3 subagents" in text
+    assert "● 2 running of 3 subs" in text
+    # Narrow Inspectors drop the age, then subagents, then the tool; status and rate stay.
+    narrow = inspector_lines(
+        title="Busy", status="running", model="claude-opus-5-5", family="Claude", reasoning=None,
+        created_at=None, usage=None, measure="usd", width=34, height=20, now=now, live_activity=act,
+    )
+    live = next(line.plain for line in narrow if "RUNNING" in line.plain)
+    assert "≈38 output tok/s" in live and "last step" not in live and "…" not in live
 
 
 def test_stopped_and_untimed_rows_show_no_tool_rate_or_age():
@@ -3738,8 +3746,10 @@ def test_live_loop_builds_live_index_once_per_poll_and_reuses_it_on_key_and_resi
     assert len(calls) == 1 and calls[0] is not None and calls[0].tzinfo is not None
     assert len(capture.updates) >= 4
     for frame in capture.updates:
-        text = _frame_text(frame)
-        assert "Bash" in text and "1 running" in text
+        # The list's rate follows every redraw; the selected Inspector holds the activity.
+        assert "22 tok/s" in _frame_text(frame)
+    first = _frame_text(capture.updates[0])
+    assert "Bash" in first and "● 1 running of 2 subs" in first
 
 
 def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
@@ -3776,7 +3786,7 @@ def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
     run_live_loop(_live_loop_args(synthetic_t3_dir), _adapter=Watch([], initial_size=(61, 110)),
                   _clock=lambda: t, _max_iterations=3, _live_cls=lambda **kw: capture)
     final = _frame_text(capture.updates[-1])
-    assert "Bash" in texts[0] and "22 out tok/s" in texts[0]
+    assert "Bash" in texts[0] and "22 output tok/s" in texts[0] and "22 tok/s" in texts[0]
     # The failed second build leaves the first index on screen.
     assert "Bash" in texts[1]
     assert "Bash" not in final and "tok/s" not in final
@@ -3813,6 +3823,7 @@ def test_live_loop_redraws_when_visible_age_ticks(synthetic_t3_dir: Path, monkey
                   _quota_cache=QuotaCache(), _usage_cache=UsageCache(reader=lambda *_: None))
     # Same index both polls; only the frame clock moved, so the age label changed and redrew.
     assert len(capture.updates) == 2
-    ages = [line for line in _frame_text(capture.updates[0]).splitlines() if "Alpha" in line]
-    later = [line for line in _frame_text(capture.updates[1]).splitlines() if "Alpha" in line]
+    ages = [line for line in _frame_text(capture.updates[0]).splitlines() if "last step" in line]
+    later = [line for line in _frame_text(capture.updates[1]).splitlines() if "last step" in line]
+    assert ages
     assert ages != later

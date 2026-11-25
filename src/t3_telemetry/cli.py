@@ -930,48 +930,14 @@ def _status_marker(status: str) -> tuple[str, str]:
     return ("○ ", "dim")
 
 
-def _live_summary_parts(
-    act: LiveActivity | None,
-    status: str,
-    now: datetime,
-) -> list[tuple[str, str]]:
-    """Return ordered (text, style) live segments for an Overview row."""
-    if act is None:
-        return []
-    parts: list[tuple[str, str]] = []
-    if act.running_descendants > 0:
-        parts.append((f"{act.running_descendants} running", "bold bright_green"))
-    if status == "running" and act.current_tool:
-        tool_name = act.current_tool.strip()
-        if len(tool_name) > 16:
-            tool_name = tool_name[:15] + "…"
-        parts.append((tool_name, "cyan"))
-    if status == "running":
-        rate_str = format_output_rate(act.output_tps, act.rate_basis, label="out tok/s")
-        if rate_str:
-            parts.append((rate_str, "bright_white"))
-    age_str = format_live_age(act.last_step_at, now)
-    if age_str:
-        parts.append((age_str, "dim"))
-    return parts
+def _live_rate_label(act: LiveActivity | None, status: str) -> str:
+    """The chat list's only live figure: output tokens per second while running.
 
-
-def _render_live_segment(parts: list[tuple[str, str]], max_width: int) -> Text:
-    """Render as many live parts as fit within max_width."""
-    if not parts or max_width <= 0:
-        return Text("")
-    selected = list(parts)
-    while selected:
-        candidate = Text(no_wrap=True)
-        for i, (label, style) in enumerate(selected):
-            if i > 0:
-                candidate.append(" · ", style="dim")
-            candidate.append(label, style=style)
-        if candidate.cell_len <= max_width:
-            return candidate
-        # Shed lowest-priority detail from the right (age, rate, tool), keeping N running longest.
-        selected.pop()
-    return Text("")
+    What the agent is doing (tool, last step, running subagents) lives in the Inspector.
+    """
+    if act is None or status != "running":
+        return ""
+    return format_output_rate(act.output_tps, act.rate_basis, label="tok/s")
 
 
 def _chats_panel_title(nav, focused: bool, t3_count: int | None, all_count: int | None) -> Text:
@@ -1102,7 +1068,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
     totals = []
     badges = []
     statuses = []
-    live_parts_list = []
+    rates: list[str] = []
     cold_tints: list[bool] = []
     for root in window:
         row = usage.all_time.get(root.thread_id) if usage is not None else None
@@ -1110,7 +1076,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         status = _chat_status(snapshot, root, live_index=live_index)
         statuses.append(status)
         act = live_index.get(root.thread_id) if live_index is not None else None
-        live_parts_list.append(_live_summary_parts(act, status, effective_now))
+        rates.append(_live_rate_label(act, status))
         if root.thread_id in snapshots and not getattr(root, "settled", False):
             # While the agent waits on a tool or subagent its own cache keeps aging, so a
             # running row can still read cold; only an agent mid-inference counts as warm.
@@ -1123,10 +1089,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
             cold_tints.append(False)
     token_w = max((len(x) for x in totals), default=0)
     cache_w = max((b.cell_len for b in badges), default=0)
-    live_w = max(
-        (sum(Text(p).cell_len for p, _ in parts) + max(0, len(parts) - 1) * 3 for parts in live_parts_list),
-        default=0,
-    )
+    live_w = max((len(rate) for rate in rates), default=0)
 
     marker_w = 2
     prefix_w = 2
@@ -1149,20 +1112,14 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         origin_w = 0
     if _title_space() < 14:
         model_w = 0
-    if _title_space() < 14 and live_w:
-        # Narrow: tool, rate and age move to the selected Inspector. The list keeps the
-        # status marker, the running-descendant count and the total.
-        live_parts_list = [
-            [part for part in parts if part[0].endswith(" running")] for parts in live_parts_list
-        ]
-        live_w = max((sum(Text(p).cell_len for p, _ in parts) for parts in live_parts_list), default=0)
-        if _title_space() < 14:
-            live_w = 0
+    if _title_space() < 14:
+        # Narrow: the rate joins the rest of the live detail in the Inspector.
+        live_w = 0
     if _title_space() < 14:
         cache_w = 0
     title_w = max(1, _title_space())
 
-    for root, total_str, badge, status, live_parts, cold in zip(window, totals, badges, statuses, live_parts_list, cold_tints):
+    for root, total_str, badge, status, rate, cold in zip(window, totals, badges, statuses, rates, cold_tints):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
@@ -1194,10 +1151,9 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
             # Pad to the column width so live info and cache badges line up across rows.
             line.append(" " * max(0, model_w - fitted_model.cell_len))
         if live_w:
-            live_seg = _render_live_segment(live_parts, live_w)
+            # Right-aligned so the figures line up down the list.
             line.append("  ")
-            line.append_text(live_seg)
-            line.append(" " * max(0, live_w - live_seg.cell_len))
+            line.append(rate.rjust(live_w), style="" if is_selected else "bright_white")
         if cache_w:
             line.append("  ")
             line.append(" " * max(0, cache_w - badge.cell_len))

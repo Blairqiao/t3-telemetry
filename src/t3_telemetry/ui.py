@@ -2523,6 +2523,54 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     return boxed(content, width, title="Inspector", note="rollup", height=height)
 
 
+def fit_parts(parts: Sequence[tuple[int, Text]], width: int, sep: str = " · ") -> Text:
+    """Join display-ordered parts, dropping the highest priority number first until they fit.
+
+    Each part is (priority, text); priority 0 always stays (and is cut with an ellipsis if alone).
+    """
+    kept = list(parts)
+    while True:
+        line = Text(no_wrap=True)
+        for _, part in kept:
+            if line.plain:
+                line.append(sep, style="dim")
+            line.append_text(part)
+        droppable = [p for p, _ in kept if p > 0]
+        if line.cell_len <= width or not droppable:
+            line.truncate(width, overflow="ellipsis")
+            return line
+        worst = max(droppable)
+        index = max(i for i, (p, _) in enumerate(kept) if p == worst)
+        kept.pop(index)
+
+
+def live_status_line(act: LiveActivity, status: str | None, now: datetime, width: int) -> Text:
+    """What the agent is doing now: status, current tool, output rate, running subagents, last step.
+
+    This is the one place the live detail appears; the chat list shows only the rate.
+    Parts drop right to left by priority (age, subagents, tool, rate) when narrow.
+    """
+    eff = status or act.status or "idle"
+    running = eff == "running"
+    parts: list[tuple[int, Text]] = [(0, Text(eff.upper(), style=get_status_style(eff) or "dim"))]
+    if running and act.current_tool:
+        parts.append((3, Text(act.current_tool, style="cyan")))
+    if running:
+        rate = format_output_rate(act.output_tps, act.rate_basis)
+        if rate:
+            parts.append((1, Text(rate, style="bright_white")))
+    if act.running_descendants > 0:
+        subs = Text(f"● {act.running_descendants} running", style="bold bright_green")
+        if act.total_descendants != act.running_descendants:
+            subs.append(f" of {subagent_count(act.total_descendants)}", style="dim")
+        parts.append((2, subs))
+    if running:
+        age = format_live_age(act.last_step_at, now)
+        if age:
+            parts.append((4, Text(f"last step {age} ago", style="dim")))
+    return fit_parts(parts, width)
+
+
 def inspector_lines(
     *,
     title: str,
@@ -2579,28 +2627,7 @@ def inspector_lines(
     content.append(metadata)
 
     if live_activity is not None:
-        live_line = Text(no_wrap=True)
-        eff_status = (status or live_activity.status or "idle").upper()
-        live_line.append(eff_status, style=get_status_style(status or live_activity.status) or "dim")
-        if running and live_activity.current_tool:
-            live_line.append(" · ", style="dim")
-            live_line.append(live_activity.current_tool, style="cyan")
-        if running:
-            rate_str = format_output_rate(live_activity.output_tps, live_activity.rate_basis)
-            if rate_str:
-                live_line.append(" · ", style="dim")
-                live_line.append(rate_str)
-        age_str = format_live_age(live_activity.last_step_at, now)
-        if age_str:
-            live_line.append(" · ", style="dim")
-            live_line.append(f"last step {age_str} ago", style="dim")
-        if live_activity.running_descendants > 0:
-            live_line.append(" · ", style="dim")
-            live_line.append(f"{live_activity.running_descendants} running", style="bold bright_green")
-            if live_activity.total_descendants != live_activity.running_descendants:
-                live_line.append(f" of {live_activity.total_descendants} subagents", style="dim")
-        live_line.truncate(iw, overflow="ellipsis")
-        content.append(live_line)
+        content.append(live_status_line(live_activity, status, now, iw))
 
     if cache_estimate is not None and cache_estimate.status != "unknown":
         cache_lines = format_session_cache_lines(cache_estimate, iw)
