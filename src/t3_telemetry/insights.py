@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .prices import KINDS
-from .usage import UsageStats
+from .usage import UsageStats, pricing_state
 
 MEASURES: tuple[str, ...] = ("tokens", "usd")
 
@@ -97,18 +97,26 @@ def kpis(stats: UsageStats, measure: str) -> list[Kpi]:
     sub = stats.subagent_tokens.total if measure == "tokens" else stats.subagent_cost.total
 
     models = stats.model_tokens if measure == "tokens" else stats.model_cost
-    if not models:
-        top_model_kpi = Kpi("–", "no model data", "Top model")
+    whole_models = sum(models.values()) if models else 0
+    if not models or (measure == "usd" and whole_models <= 0 and stats.cost.unpriced_tokens > 0):
+        note = "no priced model data" if (models and stats.cost.unpriced_tokens > 0) else "no model data"
+        top_model_kpi = Kpi("–", note, "Top model")
     else:
         top_model = max(models, key=lambda m: models[m])
         top_model_value = models[top_model]
-        whole_models = sum(models.values())
         top_model_kpi = Kpi(share_label(top_model_value, whole_models), f"on {top_model}", "Top model")
 
     prompt_tokens = stats.tokens.input_tokens + stats.tokens.cache_read_tokens + stats.tokens.cache_creation_tokens
+    cost_state = pricing_state(stats.tokens.total, stats.cost.unpriced_tokens)
+    if cost_state == "all_unpriced":
+        cost_label = "unpriced"
+    elif cost_state == "partial":
+        cost_label = f"{_usd(stats.cost.total)}+"
+    else:
+        cost_label = _usd(stats.cost.total)
 
     return [
-        Kpi(_usd(stats.cost.total), "est. at API list prices", "Cost"),
+        Kpi(cost_label, "est. at API list prices", "Cost"),
         Kpi(share_label(sub, whole), "went to subagents", "Subagents"),
         top_model_kpi,
         Kpi(share_label(stats.tokens.cache_read_tokens, prompt_tokens), "of prompt tokens from cache", "Cache hit"),

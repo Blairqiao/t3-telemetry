@@ -39,8 +39,8 @@ def test_period_boxes_fill_body(period_data, width, height, measure):
     assert all(line.cell_len == width - 4 for line in lines)
     text = "\n".join(line.plain for line in lines)
     assert all(title in text for title in ("Breakdown", "Usage over time", "Providers & models", "Top threads"))
-    # The summary is one line, with the kind bar right under it.
-    summary, bar = lines[1].plain, lines[2].plain
+    # Mix bar comes first, with the one-line summary right under it.
+    bar, summary = lines[1].plain, lines[2].plain
     assert summary.count("■") == 4 and "Hit" in summary and not summary.rstrip(" │").endswith("…")
     assert set(bar.strip("│ ")) == {"█"}
     assert "Usage over time" in lines[4].plain
@@ -146,15 +146,17 @@ def test_model_keys_and_table_columns(period_data):
     ]
     assert "unknown" in expanded[-1].label
     for width, headers in [
-        (32, ["Name", "Total", "Hit %"]),
-        (59, ["Name", "Total", "Read", "Write", "Input", "Out", "Hit %"]),
+        (32, ["Name", "Total"]),
+        (59, ["Name", "Mix", "Total", "Hit %"]),
         (112, ["Name", "Mix", "Total", "Cache hit", "Cache write", "Uncached", "Output", "Hit %"]),
     ]:
         table = build_period_model_table(expanded, "tokens", width, selected=("claude", "claude-haiku-3-5"))
         assert [col.header for col in table.columns] == headers
         lines = [line.plain for line in renderable_lines(table, width)]
         selected = [line for line in lines if "▶" in line]
-        assert len(selected) == 1 and "60%" in selected[0]
+        assert len(selected) == 1
+        if width >= 59:
+            assert "60%" in selected[0]
         # Unselected rows keep the marker column so names stay aligned.
         body = lines[1:]
         assert all(line.startswith(("▶ ", "  ")) for line in body)
@@ -318,3 +320,68 @@ def test_period_models_scroll_to_selection_and_leave_threads_available(period_da
     lines = _period_body(report, nav, height - 4, 56, now)
     assert any("No model usage recorded" in line.plain for line in lines)
     assert nav.period_model_key is None and nav.period_focus == "threads"
+
+
+def test_priced_unpriced_fixture_at_110x61_and_80x32_and_measure_sort_preserves_identity():
+    from t3_telemetry.prices import CostBreakdown
+    from t3_telemetry.tui import TelemetryBrowser
+
+    now = datetime(2026, 11, 15, 12, tzinfo=timezone.utc)
+    report = build_store_usage_report(TelemetryStore(":memory:"), now)
+    p = report.periods["week"]
+    # Model A: fewer tokens (10k) but expensive ($2.00) -> 2nd in tokens, 1st in usd
+    p.stats.add(
+        "claude-opus-5-5", now, 5000, 3000, 1000, 1000, False, family="Claude",
+        cost=CostBreakdown(input=0.5, cache_read=0.1, cache_write=0.2, output=1.2),
+    )
+    # Model B: more tokens (50k) but cheaper ($0.50) -> 1st in tokens, 2nd in usd
+    p.stats.add(
+        "claude-sonnet-5-5", now, 25000, 20000, 2500, 2500, False, family="Claude",
+        cost=CostBreakdown(input=0.2, cache_read=0.05, cache_write=0.05, output=0.2),
+    )
+    # Model C: unpriced -> last in usd mode, renders "unpriced" (never $0.00)
+    p.stats.add(
+        "unpriced-experimental", now, 8000, 0, 0, 2000, False, family="Claude",
+        cost=CostBreakdown(unpriced_tokens=10000, unpriced_input=8000, unpriced_output=2000),
+    )
+    p.by_provider = p.stats.provider_tokens
+    p.cost_by_provider = p.stats.provider_cost
+
+    # 1. Selection follows identity when measure switches order
+    tok_rows = period_model_rows(p.stats, expanded=True, measure="tokens")
+    usd_rows = period_model_rows(p.stats, expanded=True, measure="usd")
+    tok_keys = [r.key for r in tok_rows if r.key is not None]
+    usd_keys = [r.key for r in usd_rows if r.key is not None]
+    assert tok_keys[0] == ("claude", "claude-sonnet-5-5")
+    assert usd_keys[0] == ("claude", "claude-opus-5-5")
+    assert usd_keys[-1] == ("claude", "unpriced-experimental")
+
+    nav = NavigationState(period="week", period_focus="models", models_expanded=True)
+    browser = TelemetryBrowser(None, nav)
+    _period_body(report, nav, 61 - 4, 110 - 4, now)
+    nav.period_model_key = ("claude", "claude-opus-5-5")
+    browser.handle_key("$")
+    assert nav.measure == "usd"
+    assert nav.period_model_key == ("claude", "claude-opus-5-5")
+
+    # 2. Render at 110x61 and 80x32 in both measures
+    for height, width in ((61, 110), (32, 80)):
+        for measure in ("tokens", "usd"):
+            nav_m = NavigationState(period="week", measure=measure, models_expanded=True)
+            header, panel = period_frame(report, nav_m, height, width, now=now)
+            assert header.cell_len == width
+            buf_lines = renderable_lines(panel, width)
+            assert len(buf_lines) == height - 2
+            text = "\n".join(line.plain for line in buf_lines)
+            assert "Total" in text
+            if measure == "usd":
+                assert "unpriced" in text
+                assert "$2.50+" in text or "$2.50" in text
+            else:
+                assert "70.0k" in text
+            if width >= 110:
+                assert "Cache hit" in text and "Cache write" in text and "Uncached" in text and "Output" in text
+            else:
+                # At 80 cols, detail columns drop as a group while keeping Mix and Total
+                assert "Cache write" not in text
+                assert "Mix" in text and "Total" in text

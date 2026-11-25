@@ -105,10 +105,6 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
     table.add_column("", ratio=2, no_wrap=True, overflow="ellipsis")
     table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
     table.add_column("Steps", justify="right", no_wrap=True)
-    wide = width >= 76
-    if wide:
-        table.add_column("Thinking", justify="right", no_wrap=True)
-        table.add_column("Response", justify="right", no_wrap=True)
     table.add_column("Cost" if measure == "usd" else "Tokens", justify="right", no_wrap=True)
     table.add_column("Time", justify="right", no_wrap=True)
     selected_id = screen.selected_child_id
@@ -121,12 +117,13 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
         title.append("▶ " if selected else "  ", style="bold" if highlighted else "bold cyan")
         title.append(child.title or child.thread_id, style="" if highlighted else (get_status_style(child.status) or "bold"))
         metrics = child.rollup_metrics
-        cells = [title, model_pill(child.model, child.provider), str(metrics.step_count)]
-        if wide:
-            thinking = metrics.thinking_tokens or 0
-            cells.extend([magnitude_text(format_tokens(thinking)) if thinking else Text("-", style="dim"),
-                          magnitude_text(format_tokens(metrics.response_tokens or 0))])
-        cells.extend([magnitude_text(_agent_total(child, measure)), format_duration(metrics.duration_seconds)])
+        cells = [
+            title,
+            model_pill(child.model, child.provider),
+            str(metrics.step_count),
+            magnitude_text(_agent_total(child, measure)),
+            format_duration(metrics.duration_seconds),
+        ]
         table.add_row(*cells, style=SELECTED_ROW_STYLE if highlighted else "")
     return table
 
@@ -268,7 +265,7 @@ def _about_lines(
     status.append(f" · updated {node.updated_at or 'unknown'}", style="dim")
     limit = node.context_limit or node.context_max_tokens
     used = format_tokens(node.context_used_tokens)
-    context = f"Context {used} / {format_tokens(limit)} ({node.context_pct:.0f}%)" if limit else f"Context {used} / unknown"
+    context = f"Context {used} / {format_tokens(limit)} tok ({node.context_pct:.0f}%)" if limit else f"Context {used} tok / unknown"
     steps = Text(f"Steps {node.rollup_metrics.step_count} · est. {_agent_total(node, 'usd')}")
     fields = [model, level, status, steps, Text(context)]
     snap = node_cache_snapshot(node, cache_history)
@@ -300,8 +297,7 @@ def _overview_body(
     about_width = inner_width - usage_width - 1 if side_by_side else inner_width
     content_width = max(1, usage_width - 4)
     about = _about_lines(node, max(1, about_width - 4), now=now, cache_history=cache_history, ttl_profiles=ttl_profiles)
-    usage = build_scopes_summary(node, width=content_width, measure=nav.measure,
-                                 thinking_min_width=52 if side_by_side else 76)
+    usage = build_scopes_summary(node, width=content_width, measure=nav.measure)
     if side_by_side:
         # About only needs extra rows when it exceeds the compact Usage panel.
         about_extra = max(0, len(about) - len(usage) - int(not syncing))

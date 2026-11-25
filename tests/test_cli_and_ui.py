@@ -1995,9 +1995,9 @@ def test_provider_model_table_rows_and_widths():
     output = console.export_text()
     assert '▸ Claude · 2 models' in output and 'claude-opus' not in output
     assert table.row_count == provider_model_row_count(stats, 10) == 2
-    # Kind columns follow the Mix bar's order.
+    # Active Total precedes the kind columns, which follow the Mix bar's order.
     head = output.splitlines()[0]
-    assert head.index('Cache hit') < head.index('Cache write') < head.index('Uncached') < head.index('Output') < head.index('Total')
+    assert head.index('Mix') < head.index('Total') < head.index('Cache hit') < head.index('Cache write') < head.index('Uncached') < head.index('Output') < head.index('Hit %')
     table = build_provider_model_table(stats, 'usd', 120, max_rows=2)
     console = Console(width=120, record=True)
     console.print(table)
@@ -2121,21 +2121,23 @@ def test_activity_table_detailed_columns_by_width():
         detail=step2,
     )
 
-    # 1. Width 120 with two models: shows Model column, Mix, Cache hit, New in, Out
+    # 1. Width 120 with two models: shows Model column, Mix, Tokens, Hit, Write, Uncached, Out, Hit %, Time
     table120_two = build_activity_table([e1, e2], interactive=True, detailed=True, width=120)
     col_names_two = [c.header for c in table120_two.columns]
-    assert col_names_two == ["", "Model", "Mix", "Cache hit", "New in", "Out", "Tokens", "Time"]
+    assert col_names_two == ["", "Model", "Mix", "Tokens", "Hit", "Write", "Uncached", "Out", "Hit %", "Time"]
     c120_two = Console(width=120, record=True)
     c120_two.print(table120_two)
     out120_two = c120_two.export_text()
     assert "Model" in out120_two
     assert "claude-3-5-sonnet" in out120_two
     assert "gpt-4o" in out120_two
-    assert "Cache hit" in out120_two
-    assert "New in" in out120_two
+    assert "Hit" in out120_two
+    assert "Write" in out120_two
+    assert "Uncached" in out120_two
     assert "Out" in out120_two
     assert "500" in out120_two  # Cache hit for step 1
-    assert "150" in out120_two  # New in (100 + 50) for step 1
+    assert "100" in out120_two  # Uncached for step 1
+    assert "50" in out120_two   # Cache write for step 1
     assert "25" in out120_two   # Out for step 1
 
     # 2. Width 120 with one model: hides Model column
@@ -2158,13 +2160,13 @@ def test_activity_table_detailed_columns_by_width():
     )
     table120_one = build_activity_table([e1, e3], interactive=True, detailed=True, width=120)
     col_names_one = [c.header for c in table120_one.columns]
-    assert col_names_one == ["", "Mix", "Cache hit", "New in", "Out", "Tokens", "Time"]
+    assert col_names_one == ["", "Mix", "Tokens", "Hit", "Write", "Uncached", "Out", "Hit %", "Time"]
     c120_one = Console(width=120, record=True)
     c120_one.print(table120_one)
     out120_one = c120_one.export_text()
     assert "Model" not in out120_one
-    assert "Cache hit" in out120_one
-    assert "New in" in out120_one
+    assert "Hit" in out120_one
+    assert "Uncached" in out120_one
     assert "Out" in out120_one
 
     # 3. Width 120 with step.model=None falling back to node model: shows Model column when distinct
@@ -2366,24 +2368,22 @@ def test_dedicated_subagents_table_and_tab_body():
     )
     table_tokens = build_subagents_table([c1, c2], selected_id="c1", focused=True, width=100, measure="tokens")
     col_names = [col.header for col in table_tokens.columns]
-    assert col_names == ["", "Model", "Steps", "Thinking", "Response", "Tokens", "Time"]
+    assert col_names == ["", "Model", "Steps", "Tokens", "Time"]
 
     console = Console(width=100, record=True)
     console.print(table_tokens)
     text_tokens = console.export_text()
     assert "▶ Subagent One" in text_tokens
     assert "gemini-3.8-flash" in text_tokens
-    assert "1.5k" in text_tokens  # Thinking tokens for c1
-    assert "600" in text_tokens   # Response tokens for c1
-    assert "-" in text_tokens     # Thinking tokens for c2 (dim -)
-    assert "400" in text_tokens   # Response tokens for c2
+    assert "Thinking" not in text_tokens
+    assert "Response" not in text_tokens
 
     # Verify USD measure switches header to Cost
     table_usd = build_subagents_table([c1, c2], selected_id="c2", focused=False, width=100, measure="usd")
     col_names_usd = [col.header for col in table_usd.columns]
-    assert col_names_usd == ["", "Model", "Steps", "Thinking", "Response", "Cost", "Time"]
+    assert col_names_usd == ["", "Model", "Steps", "Cost", "Time"]
 
-    # Verify narrow width (< 76) drops Thinking and Response columns
+    # Narrow width uses the same clean columns
     table_narrow = build_subagents_table([c1, c2], selected_id="c1", focused=True, width=70, measure="tokens")
     col_names_narrow = [col.header for col in table_narrow.columns]
     assert col_names_narrow == ["", "Model", "Steps", "Tokens", "Time"]
@@ -2413,8 +2413,8 @@ def test_dedicated_subagents_table_and_tab_body():
     assert "Subagents" in out_sub and "1–2 of 2" in out_sub
     assert "Subagent One" in out_sub
     assert "Subagent Two No Think" in out_sub
-    assert "Thinking" in out_sub
-    assert "Response" in out_sub
+    assert "Thinking" not in out_sub
+    assert "Response" not in out_sub
 
     # 3. _browser_frame routing to _subagents_tab_body when focus == 'subagents'
     frame = _browser_frame([parent], node=parent, nav=nav, height=24, width=100)
@@ -2485,32 +2485,22 @@ def test_scopes_summary_and_models_table_thinking_tokens():
     )
     scopes_wide = [line.plain for line in build_scopes_summary(node, width=80)]
     assert len(scopes_wide) == 3
-    assert "Thinking" in scopes_wide[0]
-    assert "2.5k" in scopes_wide[1]  # self thinking tokens
-    assert "6.0k" in scopes_wide[2]  # rollup thinking tokens
+    assert "Thinking" not in scopes_wide[0]
+    assert "4.0k" in scopes_wide[1]
+    assert "9.0k" in scopes_wide[2]
 
-    # Narrow width (< 76) drops Thinking column in scopes summary
     scopes_narrow = [line.plain for line in build_scopes_summary(node, width=60)]
     assert "Thinking" not in scopes_narrow[0]
 
-    # 2. build_provider_model_table includes Thinking column when width >= 76
+    # 2. build_provider_model_table omits Thinking column
     stats = UsageStats()
     stats.add("gemini-3.8-flash", None, 1000, 500, 0, 3000, False, family="Antigravity", thinking=2500)
     table_wide = build_provider_model_table(stats, measure="tokens", width=100, max_rows=5)
     col_names = [col.header for col in table_wide.columns]
-    assert "Thinking" in col_names
+    assert "Thinking" not in col_names
+    assert "Total" in col_names
 
-    c_wide = Console(width=100, record=True)
-    c_wide.print(table_wide)
-    text_pm = c_wide.export_text()
-    assert "2.5k" in text_pm
-
-    # Narrow width (< 76) drops Thinking column in provider model table
-    table_narrow = build_provider_model_table(stats, measure="tokens", width=70, max_rows=5)
-    col_names_narrow = [col.header for col in table_narrow.columns]
-    assert "Thinking" not in col_names_narrow
-
-    # 3. build_activity_table displays thinking tokens badge when thinking_tokens > 0
+    # 3. build_activity_table omits [th ...] badge
     step_think = ModelStep(step_index=1, model="gemini-3.8-flash", input_tokens=1000, output_tokens=3000, thinking_tokens=2500)
     step_nothink = ModelStep(step_index=2, model="gemini-3.8-flash", input_tokens=1000, output_tokens=500, thinking_tokens=0)
     e_think = ActivityEntry(
@@ -2537,8 +2527,7 @@ def test_scopes_summary_and_models_table_thinking_tokens():
     c_act = Console(width=80, record=True)
     c_act.print(act_table)
     text_act = c_act.export_text()
-    assert "[th 2.5k]" in text_act
-    assert "Model step #2 [th" not in text_act
+    assert "[th" not in text_act
 
 
 
@@ -2568,7 +2557,7 @@ def test_home_chats_filtered_by_provider_and_dynamic_height():
     small, _ = render(20)
     large, sections = render(40)
     assert "Claude account" in large and "Codex account" not in large
-    assert "think 10" in large and "120" in large
+    assert "120" in large and "think 10" not in large
     assert "codex-chat" not in large
     assert large.count("claude-chat") > small.count("claude-chat")
     assert nav.selected_id.startswith("claude-")

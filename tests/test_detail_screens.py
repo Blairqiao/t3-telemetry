@@ -398,6 +398,24 @@ def test_activity_detail_scroll_clamping_and_item_follows_scroll():
     assert screen.detail_scroll == screen.max_detail_scroll
 
 
+def test_activity_detail_four_categories_and_active_measure():
+    from t3_telemetry.detail_screens import _activity_detail_body
+    from t3_telemetry.tui import ScreenState
+
+    entry, node = _make_node(prompt="Check detail")
+    for measure in ("tokens", "usd"):
+        lines = build_activity_detail_lines(entry, node, width=110, measure=measure)
+        text = "\n".join(l.plain for l in lines)
+        for label in ("Cache hit", "Cache write", "Uncached", "Output", "Total"):
+            assert label in text
+        assert "Response" not in text
+        assert "Thinking" not in text
+        assert text.index("Cache hit") < text.index("Cache write") < text.index("Uncached") < text.index("Output") < text.index("Total")
+        screen = ScreenState(node_id=node.thread_id)
+        body = _activity_detail_body(node, screen, entry, inner_height=30, inner_width=106, unit=measure)
+        assert len(body) == 30
+
+
 def test_action_detail_note_line_range():
     """Action detail note reflects exact top–bottom lines of total, updating with scroll."""
     from t3_telemetry.detail_screens import _action_detail_body

@@ -79,7 +79,8 @@ def _activity_detail_body(
         focused=True,
     )
     detail_lines = build_activity_detail_lines(
-        entry, node, width=card_width, prompt_expanded=screen.detail_prompt_expanded, actions_view=actions
+        entry, node, width=card_width, prompt_expanded=screen.detail_prompt_expanded,
+        actions_view=actions, measure=unit,
     )
     screen.detail_item_count = actions.count
     screen.action_positions = list(actions.item_line_offsets)
@@ -111,7 +112,8 @@ def _activity_detail_body(
         screen.detail_item = selected_item
         actions.selected = selected_item
         detail_lines = build_activity_detail_lines(
-            entry, node, width=card_width, prompt_expanded=screen.detail_prompt_expanded, actions_view=actions
+            entry, node, width=card_width, prompt_expanded=screen.detail_prompt_expanded,
+            actions_view=actions, measure=unit,
         )
 
     if extra_lines > 0:

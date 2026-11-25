@@ -81,14 +81,14 @@ def _period_body(usage, nav, inner_height, inner_width, now, effort=None) -> lis
     p = usage.period(nav.period, nav.period_offset, nav.home_provider)
     content_width = max(1, inner_width - 4)
     breakdown = period_summary_lines(p.stats, nav.measure, content_width)
-    expanded_rows = period_model_rows(p.stats, expanded=True)
+    expanded_rows = period_model_rows(p.stats, expanded=True, measure=nav.measure)
     nav.sync_period_models([row.key for row in expanded_rows if row.key is not None], p.window)
     models_focused = nav.period_focus == "models"
-    collapsed_rows = period_model_rows(p.stats, expanded=False)
+    collapsed_rows = period_model_rows(p.stats, expanded=False, measure=nav.measure)
     # Reserve the Top threads list even when Models is focused.
     remaining = inner_height - 8 - len(breakdown) - 3
     if remaining >= 2:
-        breakdown.append(kind_bar_line(kind_values(p.stats, nav.measure), content_width))
+        breakdown = [kind_bar_line(kind_values(p.stats, nav.measure), content_width), *breakdown]
         remaining -= 1
 
     if models_focused:
@@ -104,7 +104,7 @@ def _period_body(usage, nav, inner_height, inner_width, now, effort=None) -> lis
         table_room = max(0, remaining - graph_min)
         show_header = table_room > len(collapsed_rows)
         row_budget = max(0, table_room - int(show_header))
-        rows = _provider_model_rows(p.stats, row_budget, expanded=nav.models_expanded) if row_budget else []
+        rows = _provider_model_rows(p.stats, row_budget, expanded=nav.models_expanded, measure=nav.measure) if row_budget else []
     graph_budget = remaining - len(rows) - int(show_header)
     plot_rows = min(8, max(1, graph_budget - 2))
     graph = usage_graph_lines(p, content_width, plot_rows, now, split=nav.graph_split, measure=nav.measure)
@@ -202,7 +202,7 @@ def period_frame(
         date = lambda d: f"{d:%a} {d.day} {d:%b}"
         label = "all time" if nav.period == "lifetime" else (date(start) if nav.period == "today" else (f"{start:%B %Y}" if nav.period == "month" else f"{date(start)} – {date(end)}"))
         total = Text("Total ", style="dim")
-        amount = _period_cost_text(p.stats.cost) if nav.measure == "usd" else magnitude_text(format_measure(p.total_value(nav.measure), nav.measure))
+        amount = _period_cost_text(p.stats.cost, p.stats.tokens) if nav.measure == "usd" else magnitude_text(format_measure(p.total_value(nav.measure), nav.measure))
         total.append_text(amount)
         parts.extend([Text(label), total])
     while True:
