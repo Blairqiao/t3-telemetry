@@ -37,6 +37,9 @@ class LiveActivity:
     total_descendants: int = 0
 
 
+_T3_SYNTHETIC_TURN_PREFIX = "turn:run-attempt:"
+
+
 def _ensure_utc(value: datetime | None) -> datetime:
     if value is None:
         return datetime.now(timezone.utc)
@@ -226,39 +229,40 @@ def _compute_last_step_at(
     return max(candidates) if candidates else None
 
 
-def _has_tool_wait_between(
+def _generation_window_start(
     items: Sequence[sqlite3.Row],
     turn_id: str,
     prev_ts: datetime,
     curr_ts: datetime,
-) -> bool:
+) -> datetime | None:
+    """Return when the model began generating the step at curr_ts, or None if unknown.
+
+    Without tools in between, that is the previous step's time. A tool that finished
+    between the two steps moves the start to its completion, so time spent waiting on
+    the tool is not counted as generation. A tool overlapping curr_ts, or one with no
+    usable timestamps, leaves the window unknown.
+    """
+    window_start = prev_ts
     for item in items:
         if not _is_tool_item(item):
             continue
         item_turn_id = item["turn_id"]
-        if item_turn_id == turn_id:
-            start = _parse_utc(item["started_at"])
-            end = _parse_utc(item["completed_at"])
-            if start is not None and end is not None:
-                if start < curr_ts and end > prev_ts:
-                    return True
-            elif start is not None:
-                if start < curr_ts:
-                    return True
-            elif end is not None:
-                if prev_ts < end <= curr_ts:
-                    return True
-            else:
-                return True
-        elif item_turn_id == "":
-            start = _parse_utc(item["started_at"])
-            end = _parse_utc(item["completed_at"])
-            if start is not None and end is not None:
-                if start < curr_ts and end > prev_ts:
-                    return True
-            elif end is not None and prev_ts < end <= curr_ts:
-                return True
-    return False
+        if item_turn_id not in (turn_id, ""):
+            continue
+        start = _parse_utc(item["started_at"])
+        end = _parse_utc(item["completed_at"])
+        if end is not None:
+            if end <= prev_ts:
+                continue
+            if end > curr_ts:
+                if start is None or start < curr_ts:
+                    return None
+                continue
+            window_start = max(window_start, end)
+        elif item_turn_id == turn_id:
+            if start is None or start < curr_ts:
+                return None
+    return window_start
 
 
 def _compute_output_rate(
@@ -347,7 +351,11 @@ def _compute_output_rate(
         elapsed = (curr_ts - prev_ts).total_seconds()
         if elapsed <= 0.0:
             return None, None
-        if _has_tool_wait_between(items, target_turn_id, prev_ts, curr_ts):
+        window_start = _generation_window_start(items, target_turn_id, prev_ts, curr_ts)
+        if window_start is None:
+            return None, None
+        elapsed = (curr_ts - window_start).total_seconds()
+        if elapsed <= 0.0:
             return None, None
         return output / elapsed, "interval"
 
@@ -538,6 +546,17 @@ def build_live_index(
 
     turns_by_session = store.live_turns_for(needed_keys)
     steps_by_session = store.live_steps_for(needed_keys)
+
+    # T3 can record its own run-attempt ID as the "native" turn (`turn:run-attempt:...`),
+    # which never matches the harness's turn IDs. Treat that as "no preferred turn" so the
+    # latest native turn supplies the current tool and output rate. A real native ID that
+    # is not on disk yet stays preferred, so an older turn's details don't leak through.
+    for tid, (current_key, snap_status, preferred_turn_id) in list(thread_meta.items()):
+        if preferred_turn_id is None or not preferred_turn_id.startswith(_T3_SYNTHETIC_TURN_PREFIX):
+            continue
+        turns = turns_by_session.get(current_key, ()) if current_key is not None else ()
+        if not any(turn["turn_id"] == preferred_turn_id for turn in turns):
+            thread_meta[tid] = (current_key, snap_status, None)
 
     item_keys: list[str] = []
     seen_item_keys: set[str] = set()
