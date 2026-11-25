@@ -77,6 +77,7 @@ from t3_telemetry.tui import (
 )
 from t3_telemetry.ui import (
     SELECTED_ROW_STYLE,
+    TurnSummary,
     format_measure,
     usage_graph_lines,
     breakdown_lines,
@@ -957,6 +958,28 @@ def _chats_panel_title(nav, focused: bool, t3_count: int | None, all_count: int 
     return title
 
 
+def _current_turn_summary(snapshot, thread_id: str) -> TurnSummary | None:
+    """The chat's latest T3 provider turn and its position among all of the chat's turns."""
+    turns = getattr(snapshot, "provider_turns_by_thread", {}).get(thread_id, ()) if snapshot is not None else ()
+    if not turns:
+        return None
+    ordered = sorted(turns, key=lambda t: (getattr(t, "started_at", None) or "", getattr(t, "ordinal", 0) or 0,
+                                           getattr(t, "provider_turn_id", "") or ""))
+    latest = ordered[-1]
+
+    def parse(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    return TurnSummary(len(ordered), getattr(latest, "status", None) or "unknown",
+                       parse(getattr(latest, "started_at", None)), parse(getattr(latest, "completed_at", None)))
+
+
 def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, now=None, node=None,
                 *, t3_count: int | None = None, all_count: int | None = None,
                 live_index: Mapping[str, LiveActivity] | None = None):
@@ -989,6 +1012,7 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
                 last_active=chat.last_active,
                 cache_estimate=estimate_cache(snap, effective_now, running=(status == "running" and not (act is not None and act.current_tool)), ttl_profiles=ttl_profiles) if snap else None,
                 live_activity=act,
+                turn=_current_turn_summary(snapshot, chat.thread_id),
             )
         if stacked:
             list_h = height - len(details)

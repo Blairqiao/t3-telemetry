@@ -3862,3 +3862,32 @@ def test_chat_list_header_names_columns_and_rows_drop_marker_and_source():
     idle_rows = _root_list_rows(roots, NavigationState(), 5, 110, None, False, usage=usage, now=now, header=True)
     assert "Cache" in idle_rows[0].plain and "COLD $" in idle_rows[1].plain
 
+
+def test_inspector_shows_current_turn():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cli import _current_turn_summary
+    from t3_telemetry.models import ProviderTurnRecord
+    from t3_telemetry.ui import inspector_lines
+
+    now = datetime(2026, 11, 20, 14, 0, tzinfo=timezone.utc)
+    iso = lambda s: (now + timedelta(seconds=s)).isoformat().replace("+00:00", "Z")
+    snap = SimpleNamespace(provider_turns_by_thread={"t": [
+        ProviderTurnRecord("p1", "t", "pt", "claude", None, 1, "completed", iso(-600), iso(-500)),
+        ProviderTurnRecord("p2", "t", "pt", "claude", None, 2, "running", iso(-84), None),
+    ]})
+    turn = _current_turn_summary(snap, "t")
+    assert turn.number == 2 and turn.status == "running"
+    text = "\n".join(l.plain for l in inspector_lines(
+        title="T", status="running", model="claude-opus-5-5", family="Claude", reasoning="high",
+        created_at=None, usage=None, measure="tokens", width=60, height=20, now=now, turn=turn))
+    assert "turn 2 · running 1m24s" in text
+    assert "Claude · reasoning: high" in text
+
+    snap.provider_turns_by_thread["t"].pop()
+    done = _current_turn_summary(snap, "t")
+    line = "\n".join(l.plain for l in inspector_lines(
+        title="T", status="completed", model=None, family="Claude", reasoning=None,
+        created_at=None, usage=None, measure="tokens", width=60, height=20, now=now, turn=done))
+    assert "turn 1 · completed in 1m40s · 8m ago" in line
+    assert _current_turn_summary(None, "t") is None
