@@ -72,3 +72,22 @@ def test_antigravity_app_dir_used_for_lookup(tmp_path: Path, monkeypatch):
     (app / "conversations/xyz.db").touch()
     monkeypatch.setenv("ANTIGRAVITY_APP_DIRS", str(app))
     assert find_agy_db_path("xyz", tmp_path / "no-t3") == app / "conversations/xyz.db"
+
+
+def test_t3_rates_path_directory_and_explicit_db(tmp_path: Path, isolated_home: Path):
+    from t3_telemetry.prices import rates_path
+
+    assert paths.t3_rates_path() == isolated_home / ".t3/userdata/usage-model-rates.json"
+    assert rates_path() == isolated_home / ".t3/userdata/usage-model-rates.json"
+
+    userdata = tmp_path / "userdata"
+    assert paths.t3_rates_path(userdata) == userdata / "usage-model-rates.json"
+    assert rates_path(userdata) == userdata / "usage-model-rates.json"
+
+    explicit_db = tmp_path / "custom/statev2.sqlite"
+    assert paths.t3_rates_path(explicit_db) == tmp_path / "custom/usage-model-rates.json"
+    assert rates_path(explicit_db) == tmp_path / "custom/usage-model-rates.json"
+
+    dot_json_dir = tmp_path / "userdata.json"
+    assert paths.t3_rates_path(dot_json_dir) == dot_json_dir / "usage-model-rates.json"
+    assert rates_path(dot_json_dir) == dot_json_dir / "usage-model-rates.json"

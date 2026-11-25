@@ -65,3 +65,8 @@ def t3_state_db(t3_userdata: Path) -> Path:
     """The ``statev2.sqlite`` file inside T3 userdata (or the path itself if it names a file)."""
     path = Path(t3_userdata)
     return path if path.suffix in (".sqlite", ".db") else path / "statev2.sqlite"
+
+
+def t3_rates_path(t3_userdata: Path | None = None) -> Path:
+    """The ``usage-model-rates.json`` file alongside the selected T3 state database."""
+    return t3_state_db(t3_dir(t3_userdata)).parent / "usage-model-rates.json"
