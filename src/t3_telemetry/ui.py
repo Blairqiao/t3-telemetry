@@ -30,6 +30,7 @@ from t3_telemetry.activity import (
 from t3_telemetry.cache_cost import CacheEstimate, format_session_cache_lines
 from t3_telemetry.insights import Kpi, _usd as format_usd, headline, kind_values, kpis, share_label
 from t3_telemetry.limits import FETCHING_NOTE, WINDOW, LimitRow
+from t3_telemetry.live_activity import LiveActivity
 from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary, ToolCallDetail, TurnItem
 from t3_telemetry.prices import KINDS, CostBreakdown
 from t3_telemetry.providers import family_label, provider_key
@@ -2224,6 +2225,36 @@ def format_ago(ts: datetime | None, now: datetime) -> str:
     return f"{ts.astimezone(now.tzinfo):%b %d}"
 
 
+def format_live_age(ts: datetime | None, now: datetime) -> str:
+    """Compact live relative age that ticks seconds: '0s', '42s', '5m', '3h', '2d'."""
+    if ts is None:
+        return ""
+    if ts.tzinfo is None and now.tzinfo is not None:
+        ts = ts.replace(tzinfo=now.tzinfo)
+    elif ts.tzinfo is not None and now.tzinfo is None:
+        now = now.replace(tzinfo=ts.tzinfo)
+    s = max(0, int((now - ts).total_seconds()))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def format_output_rate(output_tps: float | None, rate_basis: str | None = None, label: str = "output tok/s") -> str:
+    """Model output rate, labeled in tokens whatever the active measure.
+
+    An interval estimate (between two recorded requests) is prefixed with ≈.
+    """
+    if output_tps is None or output_tps <= 0:
+        return ""
+    prefix = "≈" if rate_basis == "interval" else ""
+    val = f"{output_tps:.1f}" if output_tps < 10.0 else f"{output_tps:.0f}"
+    return f"{prefix}{val} {label}"
+
+
 def usage_card_lines(
     stats: UsageStats | None,
     measure: str,
@@ -2451,9 +2482,16 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     else:
         total_label = format_measure(node.rollup_metrics.total_tokens, measure)
     total.append_text(magnitude_text(total_label))
+    has_subagents = bool(node.subagents or node.rollup_metrics.total_subagents > 0)
+    total.append(" (rollup)" if has_subagents else " (this agent)", style="dim")
+    running_subs = (
+        Text(f"● {node.rollup_metrics.active_subagents} running", style="bold bright_green")
+        if node.rollup_metrics.active_subagents > 0
+        else Text("")
+    )
     pill = model_pill(node.model, family_label(provider_key(node.driver)))
     prefix = Text("t3-top", style="bold cyan")
-    optional = [status, total, pill]
+    optional = [status] + ([running_subs] if running_subs.plain else []) + [total, pill]
     def size() -> int:
         parts = [prefix] + ([crumb] if crumb.plain else []) + [part for part in optional if part.plain] + [date]
         return sum(part.cell_len for part in parts) + max(0, len(parts) - 1) * 3
@@ -2526,8 +2564,18 @@ def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, wi
     title.truncate(iw, overflow="ellipsis")
     family = family_label(child.provider or provider_key(child.driver, child.provider_instance_id))
     model = model_provider_line(child.model, family)
-    info = Text(child.status or "", style=get_status_style(child.status))
+    info = Text((child.status or "").upper() if child.status else "", style=get_status_style(child.status))
     info.append(f" · steps {child.rollup_metrics.step_count} · {format_duration(child.rollup_metrics.duration_seconds)}", style="dim")
+    if child.rollup_metrics.active_subagents > 0:
+        info.append(" · ", style="dim")
+        info.append(f"{child.rollup_metrics.active_subagents} running", style="bold bright_green")
+    direct_count = len(child.subagents)
+    total_desc = child.rollup_metrics.total_subagents
+    if total_desc > 0:
+        if direct_count != total_desc:
+            info.append(f" · {direct_count} direct, {total_desc} total", style="dim")
+        else:
+            info.append(f" · {direct_count} sub", style="dim")
     stats = stats_for_node(child)
     content = [title, model, info, reasoning_line(child.model, child.thinking_level), Text("")]
     content.extend(_inspector_breakdown_lines(stats.tokens, stats.cost, measure, iw))
@@ -2549,6 +2597,7 @@ def inspector_lines(
     now: datetime,
     last_active: str | None = None,
     cache_estimate: CacheEstimate | None = None,
+    live_activity: LiveActivity | None = None,
 ) -> list[Text]:
     """Render the Inspector at its content height, up to the available rows."""
     iw = max(0, width - 4)
@@ -2586,6 +2635,30 @@ def inspector_lines(
         steps = getattr(usage, "steps", 0) or 0
         metadata.append(f" · steps {steps:,}", style="dim")
     content.append(metadata)
+
+    if live_activity is not None:
+        live_line = Text(no_wrap=True)
+        eff_status = (status or live_activity.status or "idle").upper()
+        live_line.append(eff_status, style=get_status_style(status or live_activity.status) or "dim")
+        if running and live_activity.current_tool:
+            live_line.append(" · ", style="dim")
+            live_line.append(live_activity.current_tool, style="cyan")
+        if running:
+            rate_str = format_output_rate(live_activity.output_tps, live_activity.rate_basis)
+            if rate_str:
+                live_line.append(" · ", style="dim")
+                live_line.append(rate_str)
+        age_str = format_live_age(live_activity.last_step_at, now)
+        if age_str:
+            live_line.append(" · ", style="dim")
+            live_line.append(f"last step {age_str} ago", style="dim")
+        if live_activity.running_descendants > 0:
+            live_line.append(" · ", style="dim")
+            live_line.append(f"{live_activity.running_descendants} running", style="bold bright_green")
+            if live_activity.total_descendants != live_activity.running_descendants:
+                live_line.append(f" of {live_activity.total_descendants} subagents", style="dim")
+        live_line.truncate(iw, overflow="ellipsis")
+        content.append(live_line)
 
     if cache_estimate is not None and cache_estimate.status != "unknown":
         cache_lines = format_session_cache_lines(cache_estimate, iw)

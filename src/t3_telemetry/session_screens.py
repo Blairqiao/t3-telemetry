@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from typing import Any
 
 from rich import box
 from rich.console import Console, Group
@@ -34,6 +35,9 @@ from t3_telemetry.tui import (
 )
 from t3_telemetry.ui import (
     SELECTED_ROW_STYLE,
+    _kind_values_of,
+    _period_metric_cells,
+    kind_bar_line,
     activity_range_label,
     activity_preview_lines,
     subagent_inspector_lines,
@@ -58,7 +62,7 @@ from t3_telemetry.ui import (
     session_header,
     tab_title,
 )
-from t3_telemetry.usage import PERIOD_LABELS, stats_for_node
+from t3_telemetry.usage import PERIOD_LABELS, TokenBreakdown, node_cost, stats_for_node
 
 
 def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens") -> Text:
@@ -71,7 +75,8 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     title = Text(f"{node.title} ({ident[:8]})", style=style or "bold")
     total = _agent_total(node, measure)
     unit = (" est." if total.startswith("$") else "") if measure == "usd" else " tokens"
-    total_text = f"  ·  Total {total}{unit}"
+    scope = "rollup" if (node.subagents or node.rollup_metrics.total_subagents > 0) else "this agent"
+    total_text = f"  ·  Total {total}{unit} ({scope})"
     model = split_model_reasoning(node.model)[0] or "unknown"
     meta = [node.driver, model] if width >= 76 + len(total_text) else [model]
     level = display_reasoning_level(node.model, node.thinking_level)
@@ -84,7 +89,7 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
         tail.append("  ·  ", style="dim")
         tail.append("Total ", style="dim")
         tail.append(total, style="bold")
-        tail.append(unit, style="dim")
+        tail.append(f"{unit} ({scope})", style="dim")
     for m in meta:
         tail.append("  ·  ", style="dim")
         if m.startswith("reasoning: "):
@@ -99,14 +104,82 @@ def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens
     return _fit(title, width)
 
 
+# (metric cell key, compact header) in the shared usage-row order.
+_CHILD_DETAIL_COLUMNS = (("Cache hit", "Hit"), ("Cache write", "Write"), ("Uncached", "Uncached"),
+                         ("Output", "Out"), ("Hit %", "Hit %"))
+_CHILD_MIX_WIDTH = 8
+_CHILD_NAME_MIN = 24
+
+
+def _unit_usage(metrics, cost) -> tuple[TokenBreakdown, Any]:
+    """Token breakdown of one Subagents row (an agent alone, or a child's subtree)."""
+    tokens = TokenBreakdown(
+        metrics.input_tokens,
+        metrics.cache_read_tokens,
+        metrics.cache_creation_tokens,
+        metrics.output_tokens,
+    )
+    return tokens, cost
+
+
+def _child_columns(width: int) -> tuple[bool, bool, bool]:
+    """(model, mix, detail) columns that fit.
+
+    The name, total, steps and time always show. Detail columns go as a group first,
+    then Mix, then the model.
+    """
+    show_detail = width >= 100
+    show_mix = width >= 64
+    show_model = width >= (116 if show_detail else 46)
+    return show_model, show_mix, show_detail
+
+
+def _child_row_cells(title: Text, model_cell, tokens: TokenBreakdown, cost, measure: str, metrics,
+                     columns: tuple[bool, bool, bool]) -> list[Any]:
+    show_model, show_mix, show_detail = columns
+    metric_cells = _period_metric_cells(tokens, cost, measure)
+    cells: list[Any] = [title]
+    if show_model:
+        cells.append(model_cell)
+    if show_mix:
+        cells.append(kind_bar_line(_kind_values_of(tokens, cost, measure), _CHILD_MIX_WIDTH))
+    cells.append(metric_cells["Total"])
+    if show_detail:
+        cells.extend(metric_cells[key] for key, _ in _CHILD_DETAIL_COLUMNS)
+    cells.extend([str(metrics.step_count), format_duration(metrics.duration_seconds)])
+    return cells
+
+
 def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, show_header: bool, focused: bool, width: int, range_label: str, measure: str = "tokens") -> Table:
+    """This agent's own usage, pinned, above one row per immediate child's subtree.
+
+    Every row uses the selected unit, so the pinned row plus all child rows add up
+    to the session header's rollup total. Only child rows are selectable.
+    """
     table = Table(box=None, expand=True, padding=(0, 1), show_header=show_header,
                   pad_edge=False, show_edge=False, header_style="dim")
-    table.add_column("", ratio=2, no_wrap=True, overflow="ellipsis")
-    table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
-    table.add_column("Steps", justify="right", no_wrap=True)
+    columns = _child_columns(width)
+    show_model, show_mix, show_detail = columns
+    table.add_column("", ratio=2, min_width=_CHILD_NAME_MIN if show_detail else None, no_wrap=True, overflow="ellipsis")
+    if show_model:
+        table.add_column("Model", ratio=1, no_wrap=True, overflow="ellipsis")
+    if show_mix:
+        table.add_column("Mix", width=_CHILD_MIX_WIDTH, no_wrap=True)
     table.add_column("Cost" if measure == "usd" else "Tokens", justify="right", no_wrap=True)
+    if show_detail:
+        for _, label in _CHILD_DETAIL_COLUMNS:
+            table.add_column(label, justify="right", no_wrap=True)
+    table.add_column("Steps", justify="right", no_wrap=True)
     table.add_column("Time", justify="right", no_wrap=True)
+
+    # Pinned exclusive usage of this agent (never selectable).
+    self_title = Text("  ")
+    self_title.append("This agent", style="bold")
+    self_title.append(" (own)", style="dim")
+    tokens, cost = _unit_usage(node.self_metrics, node_cost(node, rollup=False))
+    table.add_row(*_child_row_cells(self_title, model_pill(node.model, node.provider), tokens, cost,
+                                    measure, node.self_metrics, columns), style="dim" if not node.self_metrics.total_tokens else "")
+
     selected_id = screen.selected_child_id
     if selected_id not in [child.thread_id for child in node.subagents] and node.subagents:
         selected_id = node.subagents[0].thread_id
@@ -116,14 +189,16 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
         title = Text()
         title.append("▶ " if selected else "  ", style="bold" if highlighted else "bold cyan")
         title.append(child.title or child.thread_id, style="" if highlighted else (get_status_style(child.status) or "bold"))
-        metrics = child.rollup_metrics
-        cells = [
-            title,
-            model_pill(child.model, child.provider),
-            str(metrics.step_count),
-            magnitude_text(_agent_total(child, measure)),
-            format_duration(metrics.duration_seconds),
-        ]
+        # Recursive counts of the child's own descendants; running is distinct from the total.
+        running = child.rollup_metrics.active_subagents
+        total = child.rollup_metrics.total_subagents
+        if running > 0:
+            title.append(f" ● {running} running", style="bold bright_green")
+        if total > 0:
+            title.append(f" (+{total} sub)", style="dim")
+        tokens, cost = _unit_usage(child.rollup_metrics, node_cost(child, rollup=True))
+        cells = _child_row_cells(title, model_pill(child.model, child.provider), tokens, cost,
+                                 measure, child.rollup_metrics, columns)
         table.add_row(*cells, style=SELECTED_ROW_STYLE if highlighted else "")
     return table
 
@@ -181,11 +256,13 @@ def _subagents_tab_body(
     list_w, list_h, inspector_w, inspector_h = inspector_layout(inner_width, inner_height, nav.inspector)
     table_w = max(1, list_w - 4)
     header, rows = table_geometry(max(0, list_h - 2))
+    # Reserve 1 row for the pinned "This agent" exclusive usage row above child rows.
+    child_rows = max(1, rows - 1) if children else rows
     ids = [child.thread_id for child in children]
     selected = ids.index(screen.selected_child_id) if screen.selected_child_id in ids else 0
-    start = window_start(len(children), selected, screen.child_scroll, rows)
+    start = window_start(len(children), selected, screen.child_scroll, child_rows)
     screen.child_scroll = start
-    window = children[start:start + rows]
+    window = children[start:start + child_rows]
     note = activity_range_label(start, len(window), len(children))
     if children:
         # Use the effective selection for both the highlight and inspector.
@@ -193,7 +270,16 @@ def _subagents_tab_body(
         content = renderable_lines(table, table_w)
     else:
         content = [Text("No subagents.", style="dim italic")]
-    listing = boxed(content, list_w, title="Subagents", note=note, focused=True, height=list_h)[:list_h]
+    direct_count = len(children)
+    total_desc = node.rollup_metrics.total_subagents
+    running_desc = node.rollup_metrics.active_subagents
+    box_title = Text("Subagents", style="bold cyan")
+    if total_desc > 0 and direct_count != total_desc:
+        box_title.append(f" ({direct_count} direct · {total_desc} total)", style="dim")
+    if running_desc > 0:
+        box_title.append(" · ", style="dim")
+        box_title.append(f"{running_desc} running", style="bold bright_green")
+    listing = boxed(content, list_w, title=box_title, note=note, focused=True, height=list_h)[:list_h]
     if not inspector_h:
         return listing
     details = subagent_inspector_lines(children[selected] if children else None, nav.measure, inspector_w, inspector_h)
@@ -381,7 +467,16 @@ def session_frame(
         )
     tabs = [("overview", "Overview"), ("activity", f"Activity {len(entries)}")]
     if node.subagents:
-        tabs.append(("subagents", f"Subagents {len(node.subagents)}"))
+        direct_count = len(node.subagents)
+        total_desc = node.rollup_metrics.total_subagents
+        running_desc = node.rollup_metrics.active_subagents
+        if total_desc > 0 and direct_count != total_desc:
+            sub_label = f"Subagents {direct_count} direct/{total_desc} total"
+        else:
+            sub_label = f"Subagents {direct_count}"
+        if running_desc > 0:
+            sub_label += f" · {running_desc} running"
+        tabs.append(("subagents", sub_label))
     active = "activity" if screen.detail_activity_id else screen.focus
     body_panel = Panel(Group(*body), title=tab_title(tabs, active), title_align="left", box=box.ROUNDED, expand=True)
     crumbs = [s.title or s.node_id[:8] for s in nav.stack]

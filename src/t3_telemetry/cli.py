@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 import math
 from pathlib import Path
@@ -10,6 +11,7 @@ import sqlite3
 import sys
 import threading
 import time
+from types import MappingProxyType
 from typing import Any, Callable
 
 from rich import box
@@ -40,6 +42,7 @@ from t3_telemetry.usage import filter_period_stats, period_keys, period_spark, P
 from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
+from t3_telemetry.live_activity import LiveActivity, build_live_index
 from t3_telemetry.quota_log import ingest_quota_files, record_observation
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
 from t3_telemetry.quota_screen import quota_frame
@@ -95,6 +98,8 @@ from t3_telemetry.ui import (
     build_threads_list_table,
     build_sessions_table,
     format_duration,
+    format_live_age,
+    format_output_rate,
     limit_lines,
     boxed, hstack, usage_card_lines, usage_row_line,
     limits_strip,
@@ -384,6 +389,9 @@ def run_live_loop(
     quota_effort = None
     cached_snapshot = None
     cached_roots: list[AppThreadRecord] = []
+    cached_live_index: Mapping[str, LiveActivity] = MappingProxyType({})
+    live_version = 0
+    last_frame_now: datetime = datetime.now().astimezone()
     tree_node_cache: dict[str, ThreadTelemetryNode] = {}
     cached_node: ThreadTelemetryNode | None = None
     cached_frame = None
@@ -394,12 +402,12 @@ def run_live_loop(
     last_size = adapter.size()
     last_signature = None
 
-    def build_node(tid: str, snapshot: T3StateSnapshot) -> ThreadTelemetryNode | None:
+    def build_node(tid: str, snapshot: T3StateSnapshot, now: datetime | None = None) -> ThreadTelemetryNode | None:
         """A T3 thread's tree, or a chat run outside T3 (``session:<key>``)."""
         if tid.startswith(SESSION_PREFIX):
-            return build_session_node(tid, store)
+            return build_session_node(tid, store, now=now, snapshot=snapshot)
         if tid in snapshot.threads:
-            return build_thread_node(tid, snapshot, store)
+            return build_thread_node(tid, snapshot, store, now=now)
         return None
 
     def index_telemetry_tree(n: ThreadTelemetryNode) -> None:
@@ -437,7 +445,7 @@ def run_live_loop(
         scope = quota_effort_scope(nav)
         return effort_cache.get(scope=scope, baseline=nav.reasoning_baseline, force=force) if scope else None
 
-    def compute_signature(roots, node, nav, size):
+    def compute_signature(roots, node, nav, size, frame_now: datetime | None = None):
         roots_sig = tuple(
             (
                 r.thread_id,
@@ -479,8 +487,21 @@ def run_live_loop(
             nav.reasoning_scope, nav.reasoning_detail_scroll, nav.reasoning_unit,
             nav.reasoning_baseline, nav.reasoning_expanded,
         )
+        ref_now = frame_now or last_frame_now
+        on_home = not (nav.stack or nav.period or nav.quota_view or nav.reasoning_view)
+        live_ages = (
+            tuple(
+                (key, format_live_age(act.last_step_at, ref_now))
+                for key, act in sorted(cached_live_index.items())
+                if act.last_step_at is not None
+            )
+            if on_home and cached_live_index
+            else None
+        )
         return (
             roots_sig,
+            live_version,
+            live_ages,
             usage.generated_at if usage else None,
             len(usage.external) if usage is not None else None,
             quota.generated_at if quota else None,
@@ -511,12 +532,24 @@ def run_live_loop(
                 if now >= deadline:
                     polls += 1
                     try:
+                        frame_now = datetime.now().astimezone()
+                        last_frame_now = frame_now
                         snapshot = read_t3_state(t3_dir)
                         if polls == 1 and collector is not None and store.get_meta("last_sync_at") is None:
                             collector.sync(snapshot)
                             last_sync = now
                         start_sync(snapshot, now)
                         usage = usage_cache.get(t3_dir, snapshot)
+                        # One live index per status refresh, published as a read-only mapping.
+                        # A failed build keeps the last complete index on screen.
+                        if snapshot is not None and store is not None:
+                            try:
+                                new_live = build_live_index(store, snapshot, now=frame_now)
+                            except Exception:
+                                new_live = None
+                            if new_live is not None and new_live != dict(cached_live_index):
+                                cached_live_index = MappingProxyType(dict(new_live))
+                                live_version += 1
                         if browser.navigation.quota_view and not browser.navigation.stack:
                             force_q = browser.navigation.quota_refresh_requested
                             browser.navigation.quota_refresh_requested = False
@@ -553,7 +586,7 @@ def run_live_loop(
                                 return None
                             if tid in tree_node_cache:
                                 return tree_node_cache[tid]
-                            n = build_node(tid, snapshot)
+                            n = build_node(tid, snapshot, now=frame_now)
                             if n is not None:
                                 index_telemetry_tree(n)
                             return n
@@ -610,7 +643,7 @@ def run_live_loop(
                         sample_agent_context(cached_node)
 
                         height, width = last_size
-                        sig = compute_signature(roots, node, browser.navigation, last_size)
+                        sig = compute_signature(roots, node, browser.navigation, last_size, frame_now=frame_now)
 
                         if sig != last_signature:
                             last_signature = sig
@@ -622,15 +655,16 @@ def run_live_loop(
                                 width,
                                 args.max_steps,
                                 snapshot,
-                                usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                                usage=usage, now=frame_now, syncing=store.get_meta("last_sync_at") is None, limits=limits,
                                 quota=quota, quota_refreshing=quota_cache.refreshing,
                                 reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
                                 quota_effort=quota_effort,
+                                live_index=cached_live_index,
                             )
                             cached_frame = frame
                             live.update(frame, refresh=True)
                             # The frame may settle list offsets; record the settled state.
-                            last_signature = compute_signature(roots, node, browser.navigation, last_size)
+                            last_signature = compute_signature(roots, node, browser.navigation, last_size, frame_now=frame_now)
                     except (sqlite3.Error, OSError) as e:
                         frame = Panel(f"[yellow]Database unavailable: {e}[/]", title="T3 Telemetry")
                         if str(e) != last_signature:
@@ -672,7 +706,7 @@ def run_live_loop(
                     else:
                         quota_effort = refresh_quota_effort(nav)
                     active_id = browser.navigation.detail_id or browser.navigation.selected_id
-                    built = (build_node(active_id, cached_snapshot)
+                    built = (build_node(active_id, cached_snapshot, now=last_frame_now)
                              if active_id and active_id not in tree_node_cache and cached_snapshot else None)
                     if built is not None:
                         index_telemetry_tree(built)
@@ -722,10 +756,11 @@ def run_live_loop(
                         width,
                         args.max_steps,
                         cached_snapshot,
-                        usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                        usage=usage, now=last_frame_now, syncing=store.get_meta("last_sync_at") is None, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
                         quota_effort=quota_effort,
+                        live_index=cached_live_index,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -734,6 +769,7 @@ def run_live_loop(
                         cached_node,
                         browser.navigation,
                         last_size,
+                        frame_now=last_frame_now,
                     )
                 elif size_changed:
                     height, width = last_size
@@ -745,10 +781,11 @@ def run_live_loop(
                         width,
                         args.max_steps,
                         cached_snapshot,
-                        usage=usage, now=datetime.now().astimezone(), syncing=store.get_meta("last_sync_at") is None, limits=limits,
+                        usage=usage, now=last_frame_now, syncing=store.get_meta("last_sync_at") is None, limits=limits,
                         quota=quota, quota_refreshing=quota_cache.refreshing,
                         reasoning=reasoning, reasoning_refreshing=reasoning_cache.refreshing,
                         quota_effort=quota_effort,
+                        live_index=cached_live_index,
                     )
                     cached_frame = frame
                     live.update(frame, refresh=True)
@@ -757,6 +794,7 @@ def run_live_loop(
                         cached_node,
                         browser.navigation,
                         last_size,
+                        frame_now=last_frame_now,
                     )
     finally:
         try:
@@ -861,10 +899,79 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
     return _fit(foot, width)
 
 
-def _chat_status(snapshot, chat) -> str:
+def _normalized_live_status(status: str | None) -> str:
+    """Display status for a live row. Write recency alone ("recent") is not "running"."""
+    if status in (None, "unknown"):
+        return "idle"
+    return status
+
+
+def _chat_status(snapshot, chat, live_index: Mapping[str, LiveActivity] | None = None) -> str:
+    if live_index is not None:
+        act = live_index.get(chat.thread_id)
+        if act is not None:
+            return _normalized_live_status(act.status)
     if chat.origin == "T3" and snapshot is not None:
         return snapshot_thread_status(snapshot, chat.thread_id)
     return "idle"
+
+
+def _status_marker(status: str) -> tuple[str, str]:
+    if status == "running":
+        return ("● ", "bold bright_green")
+    if status == "failed":
+        return ("✕ ", "bold bright_red")
+    if status == "cancelled":
+        return ("○ ", "bold bright_yellow")
+    if status == "completed":
+        return ("✓ ", "bold bright_blue")
+    if status == "recent":
+        return ("◌ ", "green")
+    return ("○ ", "dim")
+
+
+def _live_summary_parts(
+    act: LiveActivity | None,
+    status: str,
+    now: datetime,
+) -> list[tuple[str, str]]:
+    """Return ordered (text, style) live segments for an Overview row."""
+    if act is None:
+        return []
+    parts: list[tuple[str, str]] = []
+    if act.running_descendants > 0:
+        parts.append((f"{act.running_descendants} running", "bold bright_green"))
+    if status == "running" and act.current_tool:
+        tool_name = act.current_tool.strip()
+        if len(tool_name) > 16:
+            tool_name = tool_name[:15] + "…"
+        parts.append((tool_name, "cyan"))
+    if status == "running":
+        rate_str = format_output_rate(act.output_tps, act.rate_basis, label="out tok/s")
+        if rate_str:
+            parts.append((rate_str, "bright_white"))
+    age_str = format_live_age(act.last_step_at, now)
+    if age_str:
+        parts.append((age_str, "dim"))
+    return parts
+
+
+def _render_live_segment(parts: list[tuple[str, str]], max_width: int) -> Text:
+    """Render as many live parts as fit within max_width."""
+    if not parts or max_width <= 0:
+        return Text("")
+    selected = list(parts)
+    while selected:
+        candidate = Text(no_wrap=True)
+        for i, (label, style) in enumerate(selected):
+            if i > 0:
+                candidate.append(" · ", style="dim")
+            candidate.append(label, style=style)
+        if candidate.cell_len <= max_width:
+            return candidate
+        # Shed lowest-priority detail from the right (age, rate, tool), keeping N running longest.
+        selected.pop()
+    return Text("")
 
 
 def _chats_panel_title(nav, focused: bool, t3_count: int | None, all_count: int | None) -> Text:
@@ -887,7 +994,8 @@ def _chats_panel_title(nav, focused: bool, t3_count: int | None, all_count: int 
 
 
 def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, now=None, node=None,
-                *, t3_count: int | None = None, all_count: int | None = None):
+                *, t3_count: int | None = None, all_count: int | None = None,
+                live_index: Mapping[str, LiveActivity] | None = None):
     if height <= 0:
         return []
     focused = nav.home_focus == "threads"
@@ -900,7 +1008,12 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
             details = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector")
         else:
             selected = node if node is not None and node.thread_id == chat.thread_id else None
-            status = selected.status if selected else _chat_status(snapshot, chat)
+            act = live_index.get(chat.thread_id) if live_index is not None else None
+            # The list row and the Inspector read the same live status; the built node is a fallback.
+            if act is not None:
+                status = _normalized_live_status(act.status)
+            else:
+                status = selected.status if selected else _chat_status(snapshot, chat, live_index=live_index)
             effective_now = now or datetime.now(timezone.utc)
             snap = (getattr(usage, "cache_snapshots", None) or {}).get(chat.thread_id)
             ttl_profiles = getattr(usage, "ttl_profiles", None)
@@ -910,13 +1023,14 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
                 created_at=chat.created_at, usage=usage.all_time.get(chat.thread_id) if usage else None,
                 measure=nav.measure, width=iw, height=ih, now=effective_now,
                 last_active=chat.last_active,
-                cache_estimate=estimate_cache(snap, effective_now, running=(status == "running"), ttl_profiles=ttl_profiles) if snap else None,
+                cache_estimate=estimate_cache(snap, effective_now, running=(status == "running" and not (act is not None and act.current_tool)), ttl_profiles=ttl_profiles) if snap else None,
+                live_activity=act,
             )
         if stacked:
             list_h = height - len(details)
     visible = max(0, list_h - 2)
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
-    rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing, now=now)
+    rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing, now=now, live_index=live_index)
     note = activity_range_label(nav.list_scroll, min(visible, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
     t3_n = t3_count if t3_count is not None else (sum(1 for c in chats if c.origin == "T3") if usage is not None else None)
     all_n = all_count if all_count is not None else (len(chats) if usage is not None else None)
@@ -969,7 +1083,8 @@ def _home_model_label(chat, width: int | None = None) -> Text:
     return leading
 
 
-def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False, now: datetime | None = None):
+def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False, now: datetime | None = None,
+                    live_index: Mapping[str, LiveActivity] | None = None):
     body = []
     ids = [t.thread_id for t in roots]
     sel_idx = ids.index(nav.selected_id) if nav.selected_id in ids else 0
@@ -986,59 +1101,112 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
     window = roots[start : start + visible_rows]
     totals = []
     badges = []
+    statuses = []
+    live_parts_list = []
+    cold_tints: list[bool] = []
     for root in window:
         row = usage.all_time.get(root.thread_id) if usage is not None else None
         totals.append(_usage_label(row, nav.measure) if row is not None else ("syncing…" if syncing or usage is None else "—"))
+        status = _chat_status(snapshot, root, live_index=live_index)
+        statuses.append(status)
+        act = live_index.get(root.thread_id) if live_index is not None else None
+        live_parts_list.append(_live_summary_parts(act, status, effective_now))
         if root.thread_id in snapshots and not getattr(root, "settled", False):
-            is_running = _chat_status(snapshot, root) == "running"
-            badges.append(format_cache_badge(estimate_cache(snapshots[root.thread_id], effective_now, running=is_running, ttl_profiles=ttl_profiles)))
+            # While the agent waits on a tool or subagent its own cache keeps aging, so a
+            # running row can still read cold; only an agent mid-inference counts as warm.
+            generating = status == "running" and not (act is not None and act.current_tool)
+            est = estimate_cache(snapshots[root.thread_id], effective_now, running=generating, ttl_profiles=ttl_profiles)
+            badges.append(format_cache_badge(est))
+            cold_tints.append(est.status == "cold" and bool(badges[-1].plain))
         else:
             badges.append(Text(""))
+            cold_tints.append(False)
     token_w = max((len(x) for x in totals), default=0)
     cache_w = max((b.cell_len for b in badges), default=0)
+    live_w = max(
+        (sum(Text(p).cell_len for p, _ in parts) + max(0, len(parts) - 1) * 3 for parts in live_parts_list),
+        default=0,
+    )
 
-    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - token_w - 20))
+    marker_w = 2
+    prefix_w = 2
+    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - prefix_w - marker_w - token_w - 20))
     origin_w = 5
-    if inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + cache_w if cache_w else 0) - (2 + token_w) < 14:
-        origin_w = 0
-    if inner_width - 2 - (2 + model_w if model_w else 0) - (2 + cache_w if cache_w else 0) - (2 + token_w) < 14:
-        cache_w = 0
-    if inner_width - 2 - (2 + model_w) - (2 + token_w) < 14:
-        model_w = 0
-    title_w = max(1, inner_width - 2 - origin_w - (2 + model_w if model_w else 0) - (2 + cache_w if cache_w else 0) - (2 + token_w))
 
-    for root, total_str, badge in zip(window, totals, badges):
+    def _title_space() -> int:
+        return (
+            inner_width
+            - prefix_w
+            - marker_w
+            - origin_w
+            - (2 + model_w if model_w else 0)
+            - (2 + live_w if live_w else 0)
+            - (2 + cache_w if cache_w else 0)
+            - (2 + token_w)
+        )
+
+    if _title_space() < 14:
+        origin_w = 0
+    if _title_space() < 14:
+        model_w = 0
+    if _title_space() < 14 and live_w:
+        # Narrow: tool, rate and age move to the selected Inspector. The list keeps the
+        # status marker, the running-descendant count and the total.
+        live_parts_list = [
+            [part for part in parts if part[0].endswith(" running")] for parts in live_parts_list
+        ]
+        live_w = max((sum(Text(p).cell_len for p, _ in parts) for parts in live_parts_list), default=0)
+        if _title_space() < 14:
+            live_w = 0
+    if _title_space() < 14:
+        cache_w = 0
+    title_w = max(1, _title_space())
+
+    for root, total_str, badge, status, live_parts, cold in zip(window, totals, badges, statuses, live_parts_list, cold_tints):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
-        status = _chat_status(snapshot, root)
+        marker_glyph, marker_style = _status_marker(status)
 
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
-        # Cold-cache rows share the badge's red/yellow on the title so they stand out.
-        title_style = badge.style if badge.plain.startswith("COLD") else (get_status_style(status) or "bold")
-        title = _fit(Text(root.title or root.thread_id, style="" if is_selected else title_style), title_w)
+        # Cold-cache rows share the badge's red/yellow on the title so they stand out. The tint,
+        # the status marker and the badge keep their colors on the selected row; the
+        # selection style sits underneath (stylize_before) instead of replacing them.
+        if cold:
+            title_style = badge.style
+        elif is_selected:
+            title_style = ""
+        else:
+            title_style = get_status_style(status) or "bold"
+        title = _fit(Text(root.title or root.thread_id, style=title_style), title_w)
         line.append_text(title)
         line.append(" " * (title_w - title.cell_len))
+        line.append(" ")
+        line.append(marker_glyph.strip(), style=marker_style)
         if origin_w:
-            line.append(f"  {root.origin if root.origin in ('T3', 'CLI', 'SDK') else '?':<3}", style="dim")
+            line.append(f"  {root.origin if root.origin in ('T3', 'CLI', 'SDK') else '?':<3}", style="" if is_selected else "dim")
         if model_w:
             model_label = _home_model_label(root, model_w)
             line.append("  ")
             fitted_model = _fit(Text(model_label.plain) if is_selected else model_label, model_w)
             line.append_text(fitted_model)
-            # Pad to the column width so cache badges line up across rows.
+            # Pad to the column width so live info and cache badges line up across rows.
             line.append(" " * max(0, model_w - fitted_model.cell_len))
+        if live_w:
+            live_seg = _render_live_segment(live_parts, live_w)
+            line.append("  ")
+            line.append_text(live_seg)
+            line.append(" " * max(0, live_w - live_seg.cell_len))
         if cache_w:
             line.append("  ")
-            badge_text = Text(badge.plain) if is_selected else badge
             line.append(" " * max(0, cache_w - badge.cell_len))
-            line.append_text(badge_text)
+            line.append_text(badge)
         line.append(" " * max(0, inner_width - token_w - line.cell_len))
         line.append(" " * (token_w - len(total_str)))
         line.append_text(magnitude_text(total_str))
         if is_selected:
-            line.stylize(SELECTED_ROW_STYLE)
+            line.stylize_before(SELECTED_ROW_STYLE)
         body.append(_fit(line, inner_width))
     return body
 
@@ -1046,7 +1214,8 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
 
 
 
-def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing: bool = False) -> Text:
+def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing: bool = False,
+                 live_index: Mapping[str, LiveActivity] | None = None) -> Text:
     if width <= 0:
         return Text("", no_wrap=True)
 
@@ -1077,7 +1246,7 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     running_count = 0
     visible = home_roots(home_chats(roots, usage.external if usage else (), getattr(usage, "chat_history", None)), nav.home_provider)
     for root in visible:
-        if _chat_status(snapshot, root) == "running":
+        if _chat_status(snapshot, root, live_index=live_index) == "running":
             running_count += 1
 
     if running_count > 0:
@@ -1094,8 +1263,9 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     if syncing:
         candidates.append([t3_top, today_seg, this_hour_seg, running_seg, syncing_seg])
     candidates.append([t3_top, today_seg, this_hour_seg, running_seg])
-    candidates.append([t3_top, today_seg, this_hour_seg])
-    candidates.append([t3_top, today_seg])
+    candidates.append([t3_top, today_seg, running_seg])
+    # The running count outranks today's total once only one segment fits.
+    candidates.append([t3_top, running_seg] if running_count else [t3_top, today_seg])
 
     def _assemble(parts: list[Text]) -> Text:
         t = Text()
@@ -1134,7 +1304,8 @@ CARDS_MIN_WIDTH = 96
 CHATS_MIN_LINES = 8
 
 
-def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None, node=None):
+def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None, node=None,
+               live_index: Mapping[str, LiveActivity] | None = None):
     external = usage.external if usage is not None else []
     history = getattr(usage, "chat_history", None)
     nav.reconcile_roots(roots, external, history)
@@ -1203,7 +1374,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
 
     snapshots = getattr(usage, "cache_snapshots", None) or {}
     ttl_profiles = getattr(usage, "ttl_profiles", None)
-    running_ids = {c.thread_id for c in chats if _chat_status(snapshot, c) == "running"}
+    running_ids = {c.thread_id for c in chats if _chat_status(snapshot, c, live_index=live_index) == "running"}
     alerts = cache_alert_items(chats, snapshots, now, running_ids, ttl_profiles=ttl_profiles)
     if alerts and inner_height - len(top) >= CHATS_MIN_LINES + 1:
         alert_line = format_cache_alert_line(alerts, inner_width)
@@ -1215,6 +1386,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
         chats, nav, chats_height, inner_width, snapshot, usage, syncing, now, node,
         t3_count=len(t3_provider_chats) if usage is not None else None,
         all_count=len(all_provider_chats) if usage is not None else None,
+        live_index=live_index,
     )
     result = top + list(chats[:chats_height])
     result.extend(Text() for _ in range(max(0, inner_height - len(result))))
@@ -1235,6 +1407,7 @@ def _browser_frame(
     reasoning: ReasoningReport | None = None, reasoning_refreshing: bool = False,
     quota_effort: ReasoningReport | None = None,
     period_effort: ReasoningReport | None = None,
+    live_index: Mapping[str, LiveActivity] | None = None,
     **extra: Any,
 ) -> Layout:
     """Construct Rich Layout bounded strictly to (height, width).
@@ -1267,13 +1440,13 @@ def _browser_frame(
         )
     else:
         body_panel = Panel(
-            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits, node)),
+            Group(*_home_body(roots, usage, nav, snapshot, inner_height, inner_width, today, syncing, limits, node, live_index=live_index)),
             title=_provider_tabs_title(nav),
             title_align="left",
             box=box.ROUNDED,
             expand=True,
         )
-        header = _home_header(roots, usage, nav, snapshot, today, width, syncing)
+        header = _home_header(roots, usage, nav, snapshot, today, width, syncing, live_index=live_index)
 
     return _assemble_frame(header, body_panel, _footer_line(nav, node, width))
 
