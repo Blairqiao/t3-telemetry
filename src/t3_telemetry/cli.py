@@ -54,7 +54,13 @@ from t3_telemetry.context_history import ContextHistoryStore, make_agent_key
 from t3_telemetry.models import AppThreadRecord, ContextSample, ThreadTelemetryNode
 from t3_telemetry.providers import family_label
 from t3_telemetry import paths
-from t3_telemetry.prices import PRICES_CHECKED
+from t3_telemetry.prices import (
+    RateCatalog,
+    catalog_checked_date,
+    configure_rate_catalog,
+    get_active_catalog,
+    set_active_catalog,
+)
 from t3_telemetry.tui import (
     HOME_PROVIDERS, home_chats, home_roots,
     NavigationState,
@@ -275,6 +281,7 @@ def run_live_loop(
     _agy_poller: AgyQuotaPoller | None = None,
     _quota_cache: QuotaCache | None = None,
     _reasoning_cache: ReasoningCache | None = None,
+    _rate_catalog: RateCatalog | None = None,
 ) -> int:
     """Run live watch TUI loop with graceful refresh and error handling."""
     console = console or Console()
@@ -282,10 +289,16 @@ def run_live_loop(
     if not math.isfinite(args.interval) or args.interval <= 0:
         raise argparse.ArgumentTypeError("--interval must be a finite positive number")
 
+    t3_dir = paths.t3_dir(args.t3_dir)
+    if _rate_catalog is None:
+        configure_rate_catalog(t3_dir)
+    else:
+        set_active_catalog(_rate_catalog)
+
     # Noninteractive fallback
     if _adapter is None and _max_iterations is None:
         if not console.is_terminal or not sys.stdin.isatty():
-            store, snapshot = _synced_store(args, paths.t3_dir(args.t3_dir))
+            store, snapshot = _synced_store(args, t3_dir)
             try:
                 node = resolve_thread_node(snapshot, store, args.thread_query)
                 if node is not None:
@@ -294,7 +307,6 @@ def run_live_loop(
             finally:
                 store.close()
 
-    t3_dir = paths.t3_dir(args.t3_dir)
     if _adapter is None:
         # termios/tty are POSIX-only; importing here keeps --once/--json usable elsewhere.
         from t3_telemetry.terminal import PosixTerminalAdapter
@@ -768,6 +780,15 @@ def run_live_loop(
     return 0
 
 
+def _cost_footer_note(catalog: RateCatalog) -> str:
+    if catalog.is_empty:
+        return "  · no T3 rate cache"
+    checked = catalog_checked_date(catalog)
+    if checked is not None:
+        return f"  · est. at list prices checked {checked}"
+    return "  · est. at list prices"
+
+
 def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: int) -> Text:
     """The only place key help appears; the keys match the current focus."""
     screen = nav.current_screen
@@ -831,7 +852,7 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
 
     if nav.measure == "usd":
         # Costs are list-price estimates; say how fresh the price table is when there's room.
-        note = f"  · est. at list prices checked {PRICES_CHECKED}"
+        note = _cost_footer_note(get_active_catalog())
         if foot.cell_len + len(note) <= width:
             foot.append(note, style="dim")
     return _fit(foot, width)
@@ -1299,6 +1320,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     t3_dir = paths.t3_dir(args.t3_dir)
+    rate_catalog = configure_rate_catalog(t3_dir)
     if args.quota_poll:
         if offline_mode(args.offline):
             print("t3-top: --quota-poll needs network access (drop --offline)", file=sys.stderr)
@@ -1432,7 +1454,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Mode 4: Live TUI mode
     try:
-        return run_live_loop(args, console=console)
+        return run_live_loop(args, console=console, _rate_catalog=rate_catalog)
     except KeyboardInterrupt:
         return 0
 
