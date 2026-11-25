@@ -188,6 +188,7 @@ CREATE TABLE IF NOT EXISTS steps (
   PRIMARY KEY (session_key, event_id)
 );
 CREATE INDEX IF NOT EXISTS steps_ts ON steps(ts);
+CREATE INDEX IF NOT EXISTS steps_session_ts ON steps(session_key, ts);
 CREATE TABLE IF NOT EXISTS turns (
   session_key TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'provider_turn',
   started_at TEXT, completed_at TEXT, prompt TEXT, prompt_truncated INTEGER NOT NULL DEFAULT 0,
@@ -195,6 +196,7 @@ CREATE TABLE IF NOT EXISTS turns (
   status TEXT,
   PRIMARY KEY (session_key, turn_id)
 );
+CREATE INDEX IF NOT EXISTS turns_session_started ON turns(session_key, started_at, turn_id);
 CREATE TABLE IF NOT EXISTS turn_items (
   session_key TEXT NOT NULL, item_id TEXT NOT NULL, turn_id TEXT NOT NULL, seq INTEGER NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', truncated INTEGER NOT NULL DEFAULT 0,
@@ -203,6 +205,8 @@ CREATE TABLE IF NOT EXISTS turn_items (
   PRIMARY KEY (session_key, item_id)
 );
 CREATE INDEX IF NOT EXISTS turn_items_turn ON turn_items(session_key, turn_id, seq);
+CREATE INDEX IF NOT EXISTS turn_items_session_status_started ON turn_items(session_key, status, started_at, item_id);
+CREATE INDEX IF NOT EXISTS turn_items_turn_status_started ON turn_items(session_key, turn_id, status, started_at, item_id);
 CREATE TABLE IF NOT EXISTS t3_threads (
   thread_id TEXT PRIMARY KEY, title TEXT, parent_thread_id TEXT, root_thread_id TEXT,
   driver TEXT, provider_instance_id TEXT, created_at TEXT, updated_at TEXT
@@ -549,6 +553,151 @@ class TelemetryStore:
                                   row["seq"],
                                   row["item_id"],
                               )))
+
+    def live_turns_for(
+        self, session_keys: list[str], *, limit_per_session: int = 4,
+    ) -> dict[str, list[sqlite3.Row]]:
+        """Return latest turn lifecycle rows per session without reading prompt/reply text."""
+        grouped: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        if not session_keys or limit_per_session <= 0:
+            return dict(grouped)
+        unique_keys = list(dict.fromkeys(session_keys))
+        branch = (
+            "SELECT * FROM ("
+            "SELECT session_key, turn_id, kind, started_at, completed_at, status "
+            "FROM turns WHERE session_key = ? "
+            "ORDER BY started_at DESC, turn_id DESC LIMIT ?"
+            ")"
+        )
+        with self.lock:
+            for start in range(0, len(unique_keys), 200):
+                chunk = unique_keys[start:start + 200]
+                sql = " UNION ALL ".join(branch for _ in chunk)
+                params: list[object] = []
+                for key in chunk:
+                    params.append(key)
+                    params.append(limit_per_session)
+                for row in self.conn.execute(sql, params).fetchall():
+                    grouped[row["session_key"]].append(row)
+        for rows in grouped.values():
+            rows.reverse()
+        return dict(grouped)
+
+    def live_steps_for(
+        self, session_keys: list[str], *, limit_per_session: int = 8,
+    ) -> dict[str, list[sqlite3.Row]]:
+        """Return latest usage observation rows per session in insertion order."""
+        grouped: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        if not session_keys or limit_per_session <= 0:
+            return dict(grouped)
+        unique_keys = list(dict.fromkeys(session_keys))
+        branch = (
+            "SELECT * FROM ("
+            "SELECT session_key, event_id, ts, model, output_tokens, "
+            "thinking_tokens, turn_id, user_turn_id, rowid AS row_ord "
+            "FROM steps WHERE session_key = ? "
+            "ORDER BY ts DESC, rowid DESC LIMIT ?"
+            ")"
+        )
+        with self.lock:
+            for start in range(0, len(unique_keys), 200):
+                chunk = unique_keys[start:start + 200]
+                sql = " UNION ALL ".join(branch for _ in chunk)
+                params: list[object] = []
+                for key in chunk:
+                    params.append(key)
+                    params.append(limit_per_session)
+                for row in self.conn.execute(sql, params).fetchall():
+                    grouped[row["session_key"]].append(row)
+        for rows in grouped.values():
+            rows.sort(key=lambda row: row["row_ord"])
+        return dict(grouped)
+
+    def live_items_for(
+        self,
+        session_keys: list[str],
+        *,
+        turn_ids_by_session: dict[str, str] | None = None,
+        limit_per_session: int = 20,
+    ) -> dict[str, list[sqlite3.Row]]:
+        """Return bounded running and current-turn item metadata per session without payload text."""
+        grouped: dict[str, list[sqlite3.Row]] = defaultdict(list)
+        if not session_keys or limit_per_session <= 0:
+            return dict(grouped)
+        unique_keys = list(dict.fromkeys(session_keys))
+        running_branch = (
+            "SELECT * FROM ("
+            "SELECT session_key, item_id, turn_id, seq, kind, status, "
+            "started_at, completed_at, tool_name "
+            "FROM turn_items WHERE session_key = ? AND status = 'running' "
+            "ORDER BY started_at DESC, item_id DESC LIMIT ?"
+            ")"
+        )
+        running_turn_branch = running_branch.replace(
+            "AND status = 'running'", "AND turn_id = ? AND status = 'running'",
+        )
+        turn_branch = (
+            "SELECT * FROM ("
+            "SELECT session_key, item_id, turn_id, seq, kind, status, "
+            "started_at, completed_at, tool_name "
+            "FROM turn_items WHERE session_key = ? AND turn_id = ? "
+            "ORDER BY seq DESC LIMIT ?"
+            ")"
+        )
+        latest_turn_branch = (
+            "SELECT * FROM ("
+            "SELECT session_key, item_id, turn_id, seq, kind, status, "
+            "started_at, completed_at, tool_name "
+            "FROM turn_items WHERE session_key = ? AND turn_id = ("
+            "SELECT turn_id FROM turns WHERE session_key = ? "
+            "ORDER BY started_at DESC, turn_id DESC LIMIT 1"
+            ") ORDER BY seq DESC LIMIT ?"
+            ")"
+        )
+        seen_by_session: dict[str, set[str]] = defaultdict(set)
+        with self.lock:
+            for start in range(0, len(unique_keys), 100):
+                chunk = unique_keys[start:start + 100]
+                branches: list[str] = []
+                params: list[object] = []
+                for key in chunk:
+                    turn_id = turn_ids_by_session.get(key) if turn_ids_by_session is not None else None
+                    if turn_id:
+                        branches.append(running_turn_branch)
+                        params.extend((key, turn_id))
+                    else:
+                        branches.append(running_branch)
+                        params.append(key)
+                    params.append(limit_per_session)
+                    if turn_ids_by_session is None:
+                        branches.append(latest_turn_branch)
+                        params.append(key)
+                        params.append(key)
+                        params.append(limit_per_session)
+                    else:
+                        if turn_id:
+                            branches.append(turn_branch)
+                            params.append(key)
+                            params.append(turn_id)
+                            params.append(limit_per_session)
+                sql = " UNION ALL ".join(branches)
+                for row in self.conn.execute(sql, params).fetchall():
+                    key = row["session_key"]
+                    item_id = row["item_id"]
+                    if item_id in seen_by_session[key]:
+                        continue
+                    seen_by_session[key].add(item_id)
+                    grouped[key].append(row)
+        for rows in grouped.values():
+            rows.sort(
+                key=lambda row: (
+                    row["turn_id"],
+                    row["started_at"] or row["completed_at"] or "",
+                    row["seq"],
+                    row["item_id"],
+                )
+            )
+        return dict(grouped)
 
     def sessions_by_key(self) -> dict[str, SessionRecord]:
         return {session.session_key: session for session in self.sessions()}
