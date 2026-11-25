@@ -927,28 +927,15 @@ def _chat_status(snapshot, chat, live_index: Mapping[str, LiveActivity] | None =
     return "idle"
 
 
-def _status_marker(status: str) -> tuple[str, str]:
-    if status == "running":
-        return ("● ", "bold bright_green")
-    if status == "failed":
-        return ("✕ ", "bold bright_red")
-    if status == "cancelled":
-        return ("○ ", "bold bright_yellow")
-    if status == "completed":
-        return ("✓ ", "bold bright_blue")
-    if status == "recent":
-        return ("◌ ", "green")
-    return ("○ ", "dim")
-
-
 def _live_rate_label(act: LiveActivity | None, status: str) -> str:
     """The chat list's only live figure: output tokens per second while running.
 
-    What the agent is doing (tool, last step, running subagents) lives in the Inspector.
+    The column header names the unit. What the agent is doing (tool, last step,
+    running subagents) lives in the Inspector.
     """
     if act is None or status != "running":
         return ""
-    return format_output_rate(act.output_tps, act.rate_basis, label="tok/s")
+    return format_output_rate(act.output_tps, act.rate_basis, label="")
 
 
 def _chats_panel_title(nav, focused: bool, t3_count: int | None, all_count: int | None) -> Text:
@@ -1007,8 +994,9 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
             list_h = height - len(details)
     visible = max(0, list_h - 2)
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
-    rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing, now=now, live_index=live_index)
-    note = activity_range_label(nav.list_scroll, min(visible, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
+    rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing, now=now, live_index=live_index, header=True)
+    shown = max(1, visible - 1) if chats else visible  # the column header takes a row
+    note = activity_range_label(nav.list_scroll, min(shown, max(0, len(chats) - nav.list_scroll)), len(chats)) + " · " + unit
     t3_n = t3_count if t3_count is not None else (sum(1 for c in chats if c.origin == "T3") if usage is not None else None)
     all_n = all_count if all_count is not None else (len(chats) if usage is not None else None)
     title = _chats_panel_title(nav, focused, t3_n, all_n)
@@ -1060,9 +1048,15 @@ def _home_model_label(chat, width: int | None = None) -> Text:
     return leading
 
 
+LIST_HEADER_STYLE = "dim"
+
+
 def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False, now: datetime | None = None,
-                    live_index: Mapping[str, LiveActivity] | None = None):
+                    live_index: Mapping[str, LiveActivity] | None = None, *, header: bool = False):
+    """Chat list rows; with ``header`` the first row names the columns and takes one of ``visible_rows``."""
     body = []
+    if header and roots:
+        visible_rows = max(1, visible_rows - 1)
     ids = [t.thread_id for t in roots]
     sel_idx = ids.index(nav.selected_id) if nav.selected_id in ids else 0
     start = window_start(len(roots), sel_idx, nav.list_scroll, max(1, visible_rows))
@@ -1098,29 +1092,34 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         else:
             badges.append(Text(""))
             cold_tints.append(False)
-    token_w = max((len(x) for x in totals), default=0)
+    total_head = "Cost" if nav.measure == "usd" else "Tokens"
+    token_w = max([len(x) for x in totals] + [len(total_head)])
     cache_w = max((b.cell_len for b in badges), default=0)
-    live_w = max((len(rate) for rate in rates), default=0)
+    if cache_w:
+        cache_w = max(cache_w, len("Cache"))
+    # The rate column stays on screen even when nothing is running, so it reads as a column.
+    live_w = max([len(rate) for rate in rates] + [len("tok/s")])
 
-    marker_w = 2
     prefix_w = 2
-    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - prefix_w - marker_w - token_w - 20))
-    origin_w = 5
+    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - prefix_w - token_w - 20))
+    if model_w:
+        model_w = max(model_w, len("Model"))
 
     def _title_space() -> int:
         return (
             inner_width
             - prefix_w
-            - marker_w
-            - origin_w
             - (2 + model_w if model_w else 0)
             - (2 + live_w if live_w else 0)
             - (2 + cache_w if cache_w else 0)
             - (2 + token_w)
         )
 
-    if _title_space() < 14:
-        origin_w = 0
+    title_floor = max(14, inner_width // 3)
+    if _title_space() < title_floor and model_w:
+        # Titles keep a third of the row: the model column shrinks first, and its labels
+        # shorten to fit (``+Antig.``, then dropped providers).
+        model_w = max(10, model_w - (title_floor - _title_space()))
     if _title_space() < 14:
         model_w = 0
     if _title_space() < 14:
@@ -1130,17 +1129,30 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         cache_w = 0
     title_w = max(1, _title_space())
 
+    if header:
+        head = Text(style=LIST_HEADER_STYLE)
+        head.append(" " * prefix_w)
+        head.append("Chat".ljust(title_w))
+        if model_w:
+            head.append("  " + "Model".ljust(model_w))
+        if live_w:
+            head.append("  " + "tok/s".rjust(live_w))
+        if cache_w:
+            head.append("  " + "Cache".rjust(cache_w))
+        head.append(" " * max(0, inner_width - token_w - head.cell_len))
+        head.append(total_head.rjust(token_w))
+        body.append(_fit(head, inner_width))
+
     for root, total_str, badge, status, rate, cold in zip(window, totals, badges, statuses, rates, cold_tints):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
-        marker_glyph, marker_style = _status_marker(status)
 
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
-        # Cold-cache rows share the badge's red/yellow on the title so they stand out. The tint,
-        # the status marker and the badge keep their colors on the selected row; the
-        # selection style sits underneath (stylize_before) instead of replacing them.
+        # The title's color carries the status. Cold-cache rows share the badge's red/yellow
+        # instead so they stand out. The tint and the badge keep their colors on the selected
+        # row; the selection style sits underneath (stylize_before) instead of replacing them.
         if cold:
             title_style = badge.style
         elif is_selected:
@@ -1150,10 +1162,6 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         title = _fit(Text(root.title or root.thread_id, style=title_style), title_w)
         line.append_text(title)
         line.append(" " * (title_w - title.cell_len))
-        line.append(" ")
-        line.append(marker_glyph.strip(), style=marker_style)
-        if origin_w:
-            line.append(f"  {root.origin if root.origin in ('T3', 'CLI', 'SDK') else '?':<3}", style="" if is_selected else "dim")
         if model_w:
             model_label = _home_model_label(root, model_w)
             line.append("  ")

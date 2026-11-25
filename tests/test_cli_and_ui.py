@@ -3227,7 +3227,7 @@ def test_home_chats_column_shedding_with_cache():
     )
     nav = NavigationState()
     wide = _root_list_rows([root], nav, 5, 80, None, False, usage=usage, now=now)[0].plain
-    assert "T3" in wide
+    assert "T3" not in wide  # the source column is gone
     assert "opus-5.5" in wide
     assert "5m → $" in wide
 
@@ -3578,6 +3578,10 @@ def _live_home_fixture():
     return now, roots, usage
 
 
+def _list_line(text: str, title: str) -> str:
+    return next(line for line in text.splitlines() if title in line)
+
+
 def _span_styles_at(text, index):
     return {str(span.style) for span in text.spans if span.start <= index < span.end}
 
@@ -3601,11 +3605,10 @@ def test_running_row_shows_cold_title_and_rate_and_leaves_activity_to_inspector(
             # The list carries only the rate; tool, subagents and age belong to the Inspector.
             assert "Bash" not in plain and "running" not in plain and "42s" not in plain
             # Interval estimates carry ≈ and the rate stays in tokens in cost mode.
-            assert "≈38 tok/s" in plain
+            # The column header names the unit, so the cell carries only the figure.
+            assert "≈38  " in plain and "tok/s" not in plain
             title_at = plain.index("Busy [bold]chat[/]")
             assert "bold bright_red" in _span_styles_at(row, title_at)
-            marker_at = plain.index("●")
-            assert "bold bright_green" in _span_styles_at(row, marker_at)
             badge_at = plain.index("COLD $")
             assert "bold bright_red" in _span_styles_at(row, badge_at)
             # Selection sits underneath the cues rather than erasing them.
@@ -3627,10 +3630,10 @@ def test_narrow_row_keeps_marker_and_total_and_inspector_holds_detail():
     for width in (70, 45):
         row = _root_list_rows(roots, nav, 5, width, None, True, usage=usage, now=now, live_index={"t-busy": act})[0]
         assert row.cell_len <= width
-        assert "●" in row.plain and row.plain.rstrip().endswith("10.0k")
+        assert row.plain.rstrip().endswith("10.0k")
         assert "Bash" not in row.plain
-        # The short rate column survives at 70; at 45 it moves to the Inspector too.
-        assert ("≈38 tok/s" in row.plain) == (width == 70)
+        # Without the marker and source columns the rate column still fits at 45.
+        assert "≈38" in row.plain
 
     lines = inspector_lines(
         title="Busy", status="running", model="claude-opus-5-5", family="Claude", reasoning=None,
@@ -3660,9 +3663,9 @@ def test_stopped_and_untimed_rows_show_no_tool_rate_or_age():
         "t-done": LiveActivity("running", None, None, None, None),
     }
     rows = _root_list_rows(roots, NavigationState(), 5, 110, None, False, usage=usage, now=now, live_index=live)
-    assert "Bash" not in rows[0].plain and "tok/s" not in rows[0].plain
-    assert "✓" in rows[0].plain
-    assert "●" in rows[1].plain and "tok/s" not in rows[1].plain
+    assert "Bash" not in rows[0].plain and "50" not in rows[0].plain
+    # The title's color carries the status now that the marker column is gone.
+    assert "bold bright_green" in _span_styles_at(rows[1], rows[1].plain.index("Done"))
 
 
 def test_recent_external_session_reads_as_recent_not_running():
@@ -3679,7 +3682,7 @@ def test_recent_external_session_reads_as_recent_not_running():
     assert _chat_status(None, roots[2], live_index=live) == "recent"
     assert _chat_status(None, roots[1], live_index=live) == "idle"
     row = _root_list_rows(roots, NavigationState(), 5, 110, None, False, usage=usage, now=now, live_index=live)[2]
-    assert "◌" in row.plain and "●" not in row.plain.replace("● codex", "")
+    assert "bold bright_green" not in _span_styles_at(row, row.plain.index("External run"))
     header = _home_header(roots[:2], usage, NavigationState(), None, now, 110, live_index=live)
     assert "running" not in header.plain
 
@@ -3747,7 +3750,8 @@ def test_live_loop_builds_live_index_once_per_poll_and_reuses_it_on_key_and_resi
     assert len(capture.updates) >= 4
     for frame in capture.updates:
         # The list's rate follows every redraw; the selected Inspector holds the activity.
-        assert "22 tok/s" in _frame_text(frame)
+        assert any("Alpha Implementation" in line and " 22 " in line and "output tok/s" not in line
+                   for line in _frame_text(frame).splitlines())
     first = _frame_text(capture.updates[0])
     assert "Bash" in first and "● 1 running of 2 subs" in first
 
@@ -3786,10 +3790,10 @@ def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
     run_live_loop(_live_loop_args(synthetic_t3_dir), _adapter=Watch([], initial_size=(61, 110)),
                   _clock=lambda: t, _max_iterations=3, _live_cls=lambda **kw: capture)
     final = _frame_text(capture.updates[-1])
-    assert "Bash" in texts[0] and "22 output tok/s" in texts[0] and "22 tok/s" in texts[0]
+    assert "Bash" in texts[0] and "22 output tok/s" in texts[0] and " 22 " in _list_line(texts[0], "▶ Alpha Implementation")
     # The failed second build leaves the first index on screen.
     assert "Bash" in texts[1]
-    assert "Bash" not in final and "tok/s" not in final
+    assert "Bash" not in final and "output tok/s" not in final and " 22 " not in _list_line(final, "▶ Alpha Implementation")
 
 
 def test_live_loop_redraws_when_visible_age_ticks(synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch):
@@ -3827,3 +3831,34 @@ def test_live_loop_redraws_when_visible_age_ticks(synthetic_t3_dir: Path, monkey
     later = [line for line in _frame_text(capture.updates[1]).splitlines() if "last step" in line]
     assert ages
     assert ages != later
+
+
+def test_chat_list_header_names_columns_and_rows_drop_marker_and_source():
+    from datetime import timedelta
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.tui import NavigationState
+
+    now, roots, usage = _live_home_fixture()
+    live = {"t-busy": LiveActivity("running", None, now - timedelta(seconds=3), 38.2, "interval")}
+    for measure, total_head in (("tokens", "Tokens"), ("usd", "Cost")):
+        rows = _root_list_rows(roots, NavigationState(measure=measure), 5, 110, None, False,
+                               usage=usage, now=now, live_index=live, header=True)
+        head = rows[0].plain
+        for name in ("Chat", "Model", "tok/s", total_head):
+            assert name in head
+        # A generating agent's cache counts as warm, so no row has a badge and no Cache column shows.
+        assert "Cache" not in head
+        # Header and rows share column edges: the rate right-aligns under "tok/s".
+        busy = rows[1].plain
+        from rich.cells import cell_len
+        end_at = lambda line, part: cell_len(line[:line.index(part) + len(part)])
+        assert end_at(busy, "≈38") == end_at(head, "tok/s")
+        assert head.rstrip().endswith(total_head) and rows[0].cell_len == rows[1].cell_len
+        assert "T3" not in busy and "CLI" not in rows[3].plain and "✓" not in rows[2].plain
+        # The header takes one of the visible rows.
+        assert len(rows) == min(5, len(roots) + 1)
+    # Idle, Busy's cache has gone cold, so the Cache column appears with its header.
+    idle_rows = _root_list_rows(roots, NavigationState(), 5, 110, None, False, usage=usage, now=now, header=True)
+    assert "Cache" in idle_rows[0].plain and "COLD $" in idle_rows[1].plain
+

@@ -2245,7 +2245,7 @@ def format_output_rate(output_tps: float | None, rate_basis: str | None = None, 
         return ""
     prefix = "≈" if rate_basis == "interval" else ""
     val = f"{output_tps:.1f}" if output_tps < 10.0 else f"{output_tps:.0f}"
-    return f"{prefix}{val} {label}"
+    return f"{prefix}{val} {label}" if label else f"{prefix}{val}"
 
 
 def usage_card_lines(
