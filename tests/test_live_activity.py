@@ -334,14 +334,14 @@ def test_interval_estimate_suppression_cases(tmp_path):
         StepRecord(keys["model-change"], "r2", _ts(-2), model="claude-opus-4-6", output_tokens=120, turn_id="t1"),
     ])
 
-    # 5. Known tool wait overlapping the interval between r1 and r2.
+    # 5. Tool still running across the latest step, so its generation start is unknown.
     store.upsert_steps([
         StepRecord(keys["tool-wait"], "r1", _ts(-10), model="claude-opus-4-6", output_tokens=60, turn_id="t1"),
         StepRecord(keys["tool-wait"], "r2", _ts(-2), model="claude-opus-4-6", output_tokens=120, turn_id="t1"),
     ])
     store.upsert_items([
-        ItemRecord(keys["tool-wait"], "call-1", "t1", 1, "run", status="completed",
-                   started_at=_ts(-9), completed_at=_ts(-4), tool_name="Bash"),
+        ItemRecord(keys["tool-wait"], "call-1", "t1", 1, "run", status="running",
+                   started_at=_ts(-9), tool_name="Bash"),
     ])
 
     # 6. Zero/missing output count on latest step.
@@ -354,6 +354,56 @@ def test_interval_estimate_suppression_cases(tmp_path):
     for name in cases:
         assert live[name].output_tps is None, f"{name} should suppress output_tps"
         assert live[name].rate_basis is None, f"{name} should suppress rate_basis"
+    store.close()
+
+
+def test_interval_rate_excludes_completed_tool_wait(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    snapshot = T3StateSnapshot()
+    key = _make_thread(snapshot, "tool-done", "claude", status="running")
+    store.upsert_sessions([SessionRecord(key, "claude", "nat-tool-done", model="claude-opus-4-6", last_ts=_ts(-2))])
+    store.replace_t3_graph([], [{"session_key": key, "thread_id": "tool-done", "provider_thread_id": "pt-tool-done"}])
+    store.upsert_turns([TurnRecord(key, "t1", started_at=_ts(-20))])
+    store.upsert_steps([
+        StepRecord(key, "r1", _ts(-10), model="claude-opus-4-6", output_tokens=60, turn_id="t1"),
+        StepRecord(key, "r2", _ts(-2), model="claude-opus-4-6", output_tokens=120, turn_id="t1"),
+    ])
+    store.upsert_items([
+        ItemRecord(key, "call-1", "t1", 1, "run", status="completed",
+                   started_at=_ts(-9), completed_at=_ts(-4), tool_name="Bash"),
+    ])
+
+    live = build_live_index(store, snapshot, NOW)["tool-done"]
+    # 120 output tokens over the 2s between the tool finishing and the step landing.
+    assert live.output_tps == pytest.approx(60.0)
+    assert live.rate_basis == "interval"
+    store.close()
+
+
+def test_t3_run_attempt_turn_id_falls_back_to_latest_native_turn(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    snapshot = T3StateSnapshot()
+    key = _make_thread(snapshot, "t3-claude", "claude", status="running")
+    snapshot.provider_turns_by_thread["t3-claude"] = [
+        ProviderTurnRecord("pturn-1", "t3-claude", "pt-t3-claude", "claude",
+                           "turn:run-attempt:run:abc:attempt:1", 1, "running", _ts(-20), None),
+    ]
+    store.upsert_sessions([SessionRecord(key, "claude", "nat-t3-claude", model="claude-opus-4-6", last_ts=_ts(-2))])
+    store.replace_t3_graph([], [{"session_key": key, "thread_id": "t3-claude", "provider_thread_id": "pt-t3-claude"}])
+    store.upsert_turns([TurnRecord(key, "native-uuid", started_at=_ts(-20))])
+    store.upsert_steps([
+        StepRecord(key, "r1", _ts(-4), model="claude-opus-4-6", output_tokens=60, turn_id="native-uuid"),
+        StepRecord(key, "r2", _ts(-2), model="claude-opus-4-6", output_tokens=120, turn_id="native-uuid"),
+    ])
+    store.upsert_items([
+        ItemRecord(key, "call-1", "native-uuid", 1, "run", status="running",
+                   started_at=_ts(-1), tool_name="Bash"),
+    ])
+
+    live = build_live_index(store, snapshot, NOW)["t3-claude"]
+    assert live.status == "running"
+    assert live.current_tool == "Bash"
+    assert live.output_tps == pytest.approx(60.0)
     store.close()
 
 

@@ -363,7 +363,7 @@ Each Home chat row and the Inspector carry live information about that row's own
 
 - **`N running`**: how many distinct descendants of this agent are running right now, not counting the agent itself.
 - **Current tool**, for example `Bash`: the newest tool call that has started but not finished in the agent's current turn. Shown only while the agent is running.
-- **Output rate**, for example `≈50 out tok/s`: output tokens per second of the agent's current native session. Shown only while it is running. Always measured in tokens, even in cost mode.
+- **Output rate**, for example `≈50 out tok/s`: output tokens per second of the agent's current native session, measured from the previous model step (or from when the last tool finished, if one ran in between) to the newest one. Shown only while it is running. Always measured in tokens, even in cost mode.
 - **Age**, for example `10s`: time since the agent's last recorded model step.
 
 Status comes from T3 when T3 knows the thread: its provider thread and latest provider turn. For a session T3 doesn't know, status comes from the native files. A turn or tool call marked as running means running, unless nothing new has been recorded for 30 minutes. A write in the last two minutes with no running marker shows `◌` (recent).
