@@ -3305,3 +3305,217 @@ def test_home_cache_badges_share_one_column():
     assert badges[0] != badges[1] and all(badges)
     ends = [row.index(badge) + len(badge) for row, badge in zip(rows, badges)]
     assert ends[0] == ends[1], rows
+
+
+def test_cli_two_userdata_dirs_and_explicit_db_path(tmp_path: Path, capsys: pytest.CaptureFixture):
+    from t3_telemetry.prices import RATES_FILENAME, get_active_catalog
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore
+
+    def make_userdata(name: str, input_per_m: float, fetched_ms: int) -> Path:
+        root = tmp_path / name
+        root.mkdir(parents=True)
+        conn = sqlite3.connect(root / "statev2.sqlite")
+        create_schema(conn)
+        conn.execute(
+            """
+            INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+             active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json, provider_instance_id)
+            VALUES ('th-1', 'proj-1', 'Rate Check', 'claude', 'full-access', 'default',
+                    'pt-1', '2026-11-03T10:00:00Z', '2026-11-03T10:30:00Z', NULL, NULL, ?, 'claude')
+            """,
+            (json.dumps({"modelSelection": {"model": "claude-opus-5-5"}}),),
+        )
+        conn.commit()
+        conn.close()
+        (root / RATES_FILENAME).write_text(
+            json.dumps({
+                "fetchedAtMs": fetched_ms,
+                "document": {
+                    "claude-opus-5-5": {
+                        "input_cost_per_token": input_per_m / 1_000_000.0,
+                        "output_cost_per_token": 0.0,
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        return root
+
+    dir_a = make_userdata("t3_a", 2.0, 1_794_873_600_000)  # 2026-11-17 UTC
+    dir_b = make_userdata("t3_b", 10.0, 1_794_960_000_000)  # 2026-11-18 UTC
+
+    store_path = tmp_path / "store.sqlite"
+    store = TelemetryStore(store_path)
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1")])
+    store.upsert_steps([
+        StepRecord("claude:s1", "e1", "2026-11-03T10:00:00Z", model="claude-opus-5-5",
+                   input_tokens=1_000_000, reasoning_level="medium"),
+    ])
+    store.replace_t3_graph([], [{"session_key": "claude:s1", "thread_id": "th-1"}])
+    store.set_meta("last_sync_at", "2026-11-03T10:30:00Z")
+    store.close()
+
+    assert main(["--reasoning", "--json", "--days", "3650", "--no-store", "--store", str(store_path), "--t3-dir", str(dir_a)]) == 0
+    out_a = json.loads(capsys.readouterr().out)
+    assert out_a["per_step"][0]["levels"][0]["sum_cost"] == pytest.approx(2.0)
+
+    assert main(["--reasoning", "--json", "--days", "3650", "--no-store", "--store", str(store_path), "--t3-dir", str(dir_b)]) == 0
+    out_b = json.loads(capsys.readouterr().out)
+    assert out_b["per_step"][0]["levels"][0]["sum_cost"] == pytest.approx(10.0)
+
+    # Explicit DB path resolves usage-model-rates.json alongside the DB.
+    assert main(["--reasoning", "--json", "--days", "3650", "--no-store", "--store", str(store_path), "--t3-dir", str(dir_b / "statev2.sqlite")]) == 0
+    out_db = json.loads(capsys.readouterr().out)
+    assert out_db["per_step"][0]["levels"][0]["sum_cost"] == pytest.approx(10.0)
+
+    # Injected run_live_loop initializes the process catalog for args.t3_dir.
+    args = build_parser().parse_args(["--no-store", "--store", str(store_path), "--t3-dir", str(dir_a), "--interval", "0.01"])
+    buf = io.StringIO()
+    assert run_live_loop(args, console=Console(file=buf, width=120, color_system=None), _max_iterations=1) == 0
+    assert get_active_catalog().source_path == dir_a / RATES_FILENAME
+
+
+def test_footer_reflects_fetched_at_ms_and_handles_invalid_and_missing(tmp_path: Path, capsys: pytest.CaptureFixture):
+    from t3_telemetry.cli import _footer_line
+    from t3_telemetry.prices import RATES_FILENAME, RateCatalog, configure_rate_catalog, step_cost
+    from t3_telemetry.tui import NavigationState
+
+    nav_usd = NavigationState(home_focus="usage", measure="usd")
+
+    # 1. Valid fetchedAtMs + valid rates
+    valid_dir = tmp_path / "valid"
+    valid_dir.mkdir()
+    (valid_dir / RATES_FILENAME).write_text(
+        json.dumps({
+            "fetchedAtMs": 1_794_873_600_000,  # 2026-11-17 UTC
+            "document": {"claude-opus-5-5": {"input_cost_per_token": 4e-6, "output_cost_per_token": 20e-6}},
+        }),
+        encoding="utf-8",
+    )
+    configure_rate_catalog(valid_dir)
+    assert "est. at list prices checked 2026-11-17" in _footer_line(nav_usd, None, 160).plain
+
+    # 2. Invalid fetchedAtMs + valid rates -> rates still price, footer omits invalid date
+    for bad_ts in (-1, "not-a-ts", 10**20):
+        bad_ts_dir = tmp_path / f"bad_ts_{type(bad_ts).__name__}"
+        bad_ts_dir.mkdir(exist_ok=True)
+        (bad_ts_dir / RATES_FILENAME).write_text(
+            json.dumps({
+                "fetchedAtMs": bad_ts,
+                "document": {"claude-opus-5-5": {"input_cost_per_token": 4e-6, "output_cost_per_token": 20e-6}},
+            }),
+            encoding="utf-8",
+        )
+        configure_rate_catalog(bad_ts_dir)
+        assert step_cost("claude-opus-5-5", None, 1_000_000, 0, 0, 0).total == pytest.approx(4.0)
+        foot = _footer_line(nav_usd, None, 160).plain
+        assert "est. at list prices" in foot
+        assert "checked" not in foot
+
+    # 3. Missing rates file -> empty catalog, unobtrusive cost-mode status, offline token browsing works
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    conn = sqlite3.connect(missing_dir / "statev2.sqlite")
+    create_schema(conn)
+    conn.close()
+    assert isinstance(configure_rate_catalog(missing_dir), RateCatalog)
+    assert "no T3 rate cache" in _footer_line(nav_usd, None, 160).plain
+    assert main(["--list", "--offline", "--no-store", "--store", str(tmp_path / "s.sqlite"), "--t3-dir", str(missing_dir)]) == 0
+    capsys.readouterr()
+
+
+def test_main_live_mode_reads_rates_once_without_reread(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+):
+    from t3_telemetry import cli
+    from t3_telemetry.prices import RATES_FILENAME, RateCatalog, get_active_catalog
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore
+
+    t3_dir = tmp_path / "t3"
+    t3_dir.mkdir()
+    conn = sqlite3.connect(t3_dir / "statev2.sqlite")
+    create_schema(conn)
+    conn.execute(
+        """
+        INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+         active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json, provider_instance_id)
+        VALUES ('th-live', 'proj-1', 'Live Rate Check', 'claude', 'full-access', 'default',
+                'pt-live', '2026-11-03T10:00:00Z', '2026-11-03T10:30:00Z', NULL, NULL, ?, 'claude')
+        """,
+        (json.dumps({"modelSelection": {"model": "claude-opus-5-5"}}),),
+    )
+    conn.commit()
+    conn.close()
+    (t3_dir / RATES_FILENAME).write_text(
+        json.dumps({
+            "fetchedAtMs": 1_794_873_600_000,  # 2026-11-17 UTC
+            "document": {
+                "claude-opus-5-5": {
+                    "input_cost_per_token": 2e-6,
+                    "output_cost_per_token": 0.0,
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    from datetime import datetime, timezone
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    store_path = tmp_path / "store.sqlite"
+    store = TelemetryStore(store_path)
+    store.upsert_sessions([SessionRecord("claude:s-live", "claude", "s-live")])
+    store.upsert_steps([
+        StepRecord("claude:s-live", "e1", now_iso, model="claude-opus-5-5", input_tokens=1_000_000),
+    ])
+    store.replace_t3_graph([], [{"session_key": "claude:s-live", "thread_id": "th-live"}])
+    store.set_meta("last_sync_at", now_iso)
+    store.close()
+
+    read_paths: list[Path] = []
+    orig_from_file = RateCatalog.from_file
+
+    def spy_from_file(cls, path: Path) -> RateCatalog:
+        read_paths.append(path)
+        return orig_from_file(path)
+
+    monkeypatch.setattr(RateCatalog, "from_file", classmethod(spy_from_file))
+
+    # 1. main -> run_live_loop (noninteractive fallback): single read, rate pinned.
+    assert main(["--no-store", "--store", str(store_path), "--t3-dir", str(t3_dir), "--interval", "0.01"]) == 0
+    out = capsys.readouterr().out
+    assert read_paths == [t3_dir / RATES_FILENAME]
+    assert "Live Rate Check" in out
+    assert get_active_catalog().rate_for("claude-opus-5-5").input == pytest.approx(2.0)
+
+    # 2. main -> run_live_loop (TUI iteration): single read, live price rendered, rate pinned.
+    read_paths.clear()
+    orig_run_live_loop = cli.run_live_loop
+    capture = CaptureLive()
+
+    class SettlingAdapter(ScriptedAdapter):
+        def read_key(self, timeout_seconds: float):
+            if self.actions and self.actions[0] == "WAIT":
+                import time
+
+                self.actions.pop(0)
+                time.sleep(0.05)
+                return None
+            return super().read_key(timeout_seconds)
+
+    def bounded_live_loop(args, **kwargs):
+        kwargs["_adapter"] = SettlingAdapter(["$", "WAIT", "q"], initial_size=(40, 120))
+        kwargs["_live_cls"] = lambda **kw: capture
+        return orig_run_live_loop(args, **kwargs)
+
+    monkeypatch.setattr(cli, "run_live_loop", bounded_live_loop)
+    assert main(["--no-store", "--store", str(store_path), "--t3-dir", str(t3_dir), "--interval", "0.01"]) == 0
+    assert read_paths == [t3_dir / RATES_FILENAME]
+    assert get_active_catalog().rate_for("claude-opus-5-5").input == pytest.approx(2.0)
+    tui_buf = io.StringIO()
+    Console(file=tui_buf, width=120, color_system=None).print(capture.updates[-1])
+    assert "$2.00" in tui_buf.getvalue()
