@@ -228,10 +228,14 @@ CREATE TABLE IF NOT EXISTS quota_files (
 
 
 class TelemetryStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, read_only: bool = False):
         path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = Lock()
+        if read_only:
+            self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            self.conn.row_factory = sqlite3.Row
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self.lock:
