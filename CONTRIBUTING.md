@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. Bug reports, harness parsers and price corrections are all welcome.
+Thanks for helping. Bug reports, harness parsers and model-name fixes are all welcome.
 
 ## Development setup
 
@@ -44,9 +44,13 @@ Return a `ParseResult` from `t3_telemetry.store`:
 | `cache_read_tokens` | Input served from cache. |
 | `cache_creation_tokens` | Input written to cache. |
 | `output_tokens` | Everything the model generated, **including** thinking. |
-| `thinking_tokens` | The thinking/reasoning part of `output_tokens`. Don't add it to the total again. |
+| `thinking_tokens` | The thinking/reasoning part of `output_tokens`. Don't add it to the total again. It is kept for `--json` and isn't shown as its own column. |
+| `cache_write_1h` | The part of `cache_creation_tokens` written with a one-hour lifetime, priced at its own rate. `0` when the harness doesn't say. |
+| `speed` | `standard`, `fast` or `ultrafast`, passed through `models.normalize_speed`. Leave it `None` when the file doesn't record a tier: `None` is priced as Standard. Only set Fast or Ultrafast when the file says so. |
 
 Total = `input_tokens + cache_read_tokens + cache_creation_tokens + output_tokens`.
+
+**Live activity.** Home's current tool, output rate and step age are computed from what the parser stores, so they are only as good as its records ([`src/t3_telemetry/live_activity.py`](/src/t3_telemetry/live_activity.py)). Give each step a real timestamp (`ts`) and a `turn_id`. Store tool calls as items with `status` `running` until their result arrives, with `started_at` and `completed_at` when the file has them. The output rate is computed per provider in `_compute_output_rate`, so a new provider shows no rate until you add a case there. Claude and Codex divide a step's output by the time since the previous step of the same turn, and Antigravity divides a step's output by its own duration.
 
 ### 2. Register it
 
@@ -58,7 +62,7 @@ There are five touch points:
 4. **`usage.py`**: add the label to `PROVIDER_ORDER`, before `"Other"`.
 5. **`ui.py`**: add a colour to `PROVIDER_STYLES` and a bar glyph to `PROVIDER_GLYPHS`.
 
-Also add the harness's default context window to `context_limits.py` and its models to `prices.py` if they're missing.
+Also add the harness's default context window to `context_limits.py`. Rates come from T3's `usage-model-rates.json` (see below), so there's no price to add. If the harness reports model names that don't match the catalog, map them in `prices.py` instead.
 
 ### 3. Test it
 
@@ -70,15 +74,11 @@ Add `tests/test_source_<name>.py` with small hand-written session files, followi
 
 Then update the "Supported harnesses" and "Where data comes from" tables in the README.
 
-## Updating prices
+## Model names and prices
 
-Rates live in `src/t3_telemetry/prices.py`, in US dollars per million tokens.
+`t3-top` doesn't keep a price table. Each run loads the rate cache T3 writes beside `statev2.sqlite`, `usage-model-rates.json`, and keeps it until it exits ([`src/t3_telemetry/prices.py`](/src/t3_telemetry/prices.py)). Wrong or missing rates belong upstream in that catalog, not here.
 
-- `_TABLE` maps a model key to a list of `(effective_date, Rate(input, output, cache_read, cache_write))`. Use `None` for the first entry and a `date` for later price changes. Model names match on prefix, and a trailing `-YYYYMMDD` is ignored.
-- `_LONG` holds long-context rates: `(prompt_token_threshold, Rate)`.
-- When you change rates, update `PRICES_CHECKED` and the comment at the top of the file, and list your sources. Mark any third-party source with `# third-party, verify`.
-
-Add a case to `tests/test_prices.py` for any new model.
+What does belong here is matching. When a recorded model shows as `unpriced` although the catalog has it under another name, fix the lookup in `prices.py`. Add a shorthand to `_MODEL_ALIASES`, or for Antigravity names, a case to `antigravity_rate_model`. Then add a case to `tests/test_prices.py` that uses the authored catalog in `tests/conftest.py`. Tests never read a developer's real rate cache.
 
 ## Pull requests
 
