@@ -435,3 +435,38 @@ def test_native_only_bound_children_below_thread_and_unbound_sessions(tmp_path):
     assert session_node.self_metrics.total_tokens == 20
     assert session_node.rollup_metrics.total_tokens == 95
     assert session_node.rollup_metrics.total_subagents == 3
+
+
+def test_running_unbound_native_child_and_explicit_terminal_session_turn(tmp_path):
+    from datetime import datetime, timezone
+
+    store, p_key, snapshot = setup_thread(tmp_path, provider="antigravity", status="running")
+    child_key = "antigravity:native-live"
+    store.upsert_sessions([
+        SessionRecord(child_key, "antigravity", "native-live", parent_session_key=p_key,
+                      title="Live Native", model="gemini-4-neon", first_ts="2026-01-01T00:00:01Z",
+                      last_ts="2026-01-01T00:00:05Z"),
+    ])
+    store.upsert_turns([
+        TurnRecord(child_key, "step:1", kind="model_step", started_at="2026-01-01T00:00:01Z", status="running"),
+    ])
+    node = build_thread_node("thread", snapshot, store)
+    assert len(node.subagents) == 1
+    assert node.subagents[0].status == "running"
+    assert node.rollup_metrics.active_subagents == 1
+
+    # Explicit terminal turn on an external session wins even when last_ts is recent.
+    ext_key = "codex:done-recent"
+    store.upsert_sessions([
+        SessionRecord(ext_key, "codex", "done-recent", last_ts="2026-01-01T00:00:10Z"),
+    ])
+    store.upsert_turns([
+        TurnRecord(ext_key, "t1", started_at="2026-01-01T00:00:05Z", completed_at="2026-01-01T00:00:10Z", status="completed"),
+    ])
+    ext_node = build_session_node(
+        f"session:{ext_key}",
+        store,
+        now=datetime(2026, 1, 1, 0, 0, 15, tzinfo=timezone.utc),
+    )
+    assert ext_node is not None
+    assert ext_node.status == "completed"
