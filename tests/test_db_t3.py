@@ -529,3 +529,96 @@ def test_read_t3_state_run_levels_in_ordinal_order(tmp_path):
     assert third.requested_at == "2026-11-03T22:11:00Z"
     assert fourth.model == "gpt-y"
     assert runs["second-thread"][0].thinking_level is None
+
+
+def test_read_t3_state_extracts_speed_options_and_detects_conflicts(tmp_path):
+    conn = sqlite3.connect(tmp_path / "statev2.sqlite")
+    create_schema(conn)
+    with conn:
+        conn.execute("""
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT, ordinal INTEGER,
+                requested_at TEXT, completed_at TEXT, payload_json TEXT
+            )
+        """)
+        conn.executemany("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            ("r1", "t", "pt", 1, "2026-11-03T10:00:00Z", "2026-11-03T10:01:00Z", json.dumps({
+                "modelSelection": {"model": "gpt-5.4", "options": {"serviceTier": "priority"}},
+            })),
+            ("r2", "t", "pt", 2, "2026-11-03T10:02:00Z", "2026-11-03T10:03:00Z", json.dumps({
+                "modelSelection": {"model": "gpt-5.4", "options": [{"id": "fastMode", "value": True}]},
+            })),
+            ("r3", "t", "pt", 3, "2026-11-03T10:04:00Z", "2026-11-03T10:05:00Z", json.dumps({
+                "modelSelection": {"model": "gpt-5.4", "options": {"serviceTier": "standard", "fastMode": True}},
+            })),
+        ])
+        conn.execute("""
+            INSERT INTO orchestration_v2_projection_provider_turns
+            (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, started_at, completed_at, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            "turn-1", "t", "pt", "n1", 1, "completed",
+            "2026-11-03T10:00:00Z", "2026-11-03T10:01:00Z",
+            json.dumps({
+                "nativeTurnRef": {"driver": "codex", "nativeId": "native-turn-1"},
+                "runId": "r1",
+                "modelSelection": {"model": "gpt-5.4", "options": {"serviceTier": "ultrafast"}},
+            }),
+        ))
+    conn.close()
+
+    snap = read_t3_state(tmp_path)
+    runs = snap.runs_by_thread["t"]
+    assert [(r.run_id, r.speed, r.speed_conflict) for r in runs] == [
+        ("r1", "fast", False), ("r2", "fast", False), ("r3", None, True),
+    ]
+    turn = snap.provider_turns_by_thread["t"][0]
+    assert (turn.model, turn.speed, turn.run_id, turn.speed_conflict) == ("gpt-5.4", "ultrafast", "r1", False)
+
+
+def test_read_t3_state_links_turns_to_runs_via_attempts_and_nodes(tmp_path):
+    conn = sqlite3.connect(tmp_path / "statev2.sqlite")
+    create_schema(conn)
+    with conn:
+        conn.executescript("""
+            CREATE TABLE orchestration_v2_projection_runs (
+                run_id TEXT PRIMARY KEY, thread_id TEXT, provider_thread_id TEXT, ordinal INTEGER,
+                requested_at TEXT, completed_at TEXT, payload_json TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_run_attempts (
+                attempt_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT
+            );
+            CREATE TABLE orchestration_v2_projection_nodes (
+                node_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT
+            );
+        """)
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("r-att", "t", "pt", 1, "2026-11-03T10:00:00Z", "2026-11-03T10:01:00Z", json.dumps({
+                "rootNodeId": "node:att", "activeAttemptId": "att:1",
+                "modelSelection": {"model": "gpt-5.4", "options": [{"id": "serviceTier", "value": "fast"}]},
+            })),
+        )
+        conn.execute("INSERT INTO orchestration_v2_projection_run_attempts VALUES (?, ?, ?)", ("att:1", "t", "r-att"))
+        conn.execute("INSERT INTO orchestration_v2_projection_nodes VALUES (?, ?, ?)", ("node:only", "t", "r-node"))
+        conn.executemany(
+            """INSERT INTO orchestration_v2_projection_provider_turns
+            (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, started_at, completed_at, payload_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ("t1", "t", "pt", "node:att", "att:1", 1, "completed", "2026-11-03T10:00:00Z", "2026-11-03T10:01:00Z",
+                 json.dumps({"nativeTurnRef": {"driver": "codex", "nativeId": "nt-1"}, "model": "gpt-5.4"})),
+                ("t2", "t", "pt", "node:only", None, 2, "completed", "2026-11-03T10:02:00Z", "2026-11-03T10:03:00Z",
+                 json.dumps({"nativeTurnRef": {"driver": "codex", "nativeId": "nt-2"}, "model": "gpt-5.4"})),
+            ],
+        )
+    conn.close()
+
+    snap = read_t3_state(tmp_path)
+    run = snap.runs_by_thread["t"][0]
+    assert (run.root_node_id, run.active_attempt_id) == ("node:att", "att:1")
+    turns = snap.provider_turns_by_thread["t"]
+    assert [(t.provider_turn_id, t.run_id, t.run_attempt_id, t.node_id) for t in turns] == [
+        ("t1", "r-att", "att:1", "node:att"),
+        ("t2", "r-node", None, "node:only"),
+    ]

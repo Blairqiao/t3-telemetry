@@ -253,3 +253,21 @@ def test_reasoning_level_and_user_turns_keep_step_turn_ids(tmp_path):
     conv.steps = []
     empty_result = parse_antigravity_conversation("native", tmp_path, reader=lambda *_: conv)
     assert empty_result.sessions[0].reasoning_level == "high"
+
+
+def test_antigravity_uses_standard_speed_and_model_step_usage_parts_default(tmp_path):
+    from t3_telemetry.models import RequestUsage
+
+    native_step = ModelStep(step_index=1, started_at="2026-11-03T22:08:01Z", input_tokens=50, output_tokens=10)
+    assert native_step.usage_parts is None
+    assert "usage_parts" not in native_step.to_dict()
+    part = RequestUsage("gemini-4-neon", "2026-11-03T22:08:01Z", 50, 0, 0, 10, "standard", 0)
+    assert (part.model, part.speed, part.cache_write_1h) == ("gemini-4-neon", "standard", 0)
+    native_step_with_parts = ModelStep(step_index=1, started_at="2026-11-03T22:08:01Z", usage_parts=(part,))
+    assert "usage_parts" not in native_step_with_parts.to_dict()
+
+    conv = ConversationTelemetry("native", steps=[native_step], model_name="gemini-4-neon")
+    result = parse_antigravity_conversation("native", tmp_path, reader=lambda *_: conv)
+    assert result.steps[0].speed == "standard"
+    assert result.steps[0].cache_write_1h == 0
+    assert result.sessions[0].speed == "standard"

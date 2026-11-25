@@ -152,3 +152,32 @@ def test_reasoning_switch_and_resume(tmp_path):
     resumed = parse_codex_file(path, result.offset, "session-id", reasoning_level=result.sessions[0].reasoning_level)
     assert [(s.event_id, s.reasoning_level) for s in resumed.steps] == [("resumed", "xhigh")]
     assert resumed.sessions[0].reasoning_level == "xhigh"
+
+
+def test_thread_settings_applied_service_tier_without_turn_id_and_resume(tmp_path):
+    path = tmp_path / "rollout-tier.jsonl"
+
+    def usage(event_id):
+        return line("token_usage_record", {"response_id": event_id, "usage": {"input_tokens": 7}})
+
+    path.write_bytes(
+        line("session_meta", {"id": "session-id"})
+        + usage("before-setting")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}})
+        + usage("fast-1")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "ultrafast"}})
+        + usage("ultra-1")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "default"}})
+        + usage("std-1")
+    )
+    result = parse_codex_file(path)
+    assert [(s.event_id, s.speed) for s in result.steps] == [
+        ("before-setting", None), ("fast-1", "fast"), ("ultra-1", "ultrafast"), ("std-1", "standard"),
+    ]
+    assert result.sessions[0].speed == "standard"
+
+    with path.open("ab") as stream:
+        stream.write(usage("resumed-std"))
+    resumed = parse_codex_file(path, result.offset, "session-id", speed=result.sessions[0].speed)
+    assert [(s.event_id, s.speed) for s in resumed.steps] == [("resumed-std", "standard")]
+    assert resumed.sessions[0].speed == "standard"

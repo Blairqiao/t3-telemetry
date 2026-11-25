@@ -549,3 +549,106 @@ def test_backfill_falls_back_to_thread_level_outside_unambiguous_runs(tmp_path):
         "before": "medium", "unknown-run": None, "invalid-bound": "medium",
     }
     store.close()
+
+
+def test_codex_speed_backfill_agreement_conflicts_ambiguity_and_native_precedence(tmp_path):
+    from t3_telemetry.models import ProviderTurnRecord
+
+    store = TelemetryStore(tmp_path / "store.db")
+    key = "codex:sess-1"
+    store.upsert_sessions([SessionRecord(key, "codex", "sess-1", model="gpt-5.4")])
+    store.upsert_steps([
+        # Exact binding + turn + model agreement -> fast
+        StepRecord(key, "ok-fast", "2026-11-03T11:00:30Z", model="gpt-5.4", turn_id="nt-1"),
+        # Explicit native standard must NOT be overwritten by T3 fast
+        StepRecord(key, "native-std", "2026-11-03T11:00:35Z", model="gpt-5.4", turn_id="nt-1", speed="standard"),
+        # Model mismatch -> stays NULL
+        StepRecord(key, "wrong-model", "2026-11-03T11:00:40Z", model="gpt-5.3-codex", turn_id="nt-1"),
+        # T3 conflicting tier (turn fast vs run standard) -> stays NULL
+        StepRecord(key, "conflict-tier", "2026-11-03T11:02:30Z", model="gpt-5.4", turn_id="nt-2"),
+        # T3 option conflict flag on run -> stays NULL
+        StepRecord(key, "option-conflict", "2026-11-03T11:04:30Z", model="gpt-5.4", turn_id="nt-3"),
+        # Ambiguous turn (missing turn_id overlapping two turns) -> stays NULL
+        StepRecord(key, "ambiguous-turn", "2026-11-03T11:06:30Z", model="gpt-5.4", turn_id=None),
+        # No matching turn/run (must NOT inherit from app thread) -> stays NULL
+        StepRecord(key, "no-evidence", "2026-11-03T11:10:00Z", model="gpt-5.4", turn_id="nt-missing"),
+    ])
+
+    snap = T3StateSnapshot()
+    snap.threads["t"] = _make_app_thread("t", default_provider="codex")
+    snap.provider_threads["pt"] = _make_provider_thread("pt", "t", "codex", "codex", "sess-1")
+    snap.provider_turns_by_thread["t"] = [
+        ProviderTurnRecord("pturn-1", "t", "pt", "codex", "nt-1", 1, "completed",
+                           "2026-11-03T11:00:00Z", "2026-11-03T11:01:00Z", model="gpt-5.4", run_id="r1"),
+        ProviderTurnRecord("pturn-2", "t", "pt", "codex", "nt-2", 2, "completed",
+                           "2026-11-03T11:02:00Z", "2026-11-03T11:03:00Z", model="gpt-5.4", speed="fast", run_id="r2"),
+        ProviderTurnRecord("pturn-3", "t", "pt", "codex", "nt-3", 3, "completed",
+                           "2026-11-03T11:04:00Z", "2026-11-03T11:05:00Z", model="gpt-5.4", run_id="r3"),
+        ProviderTurnRecord("pturn-4a", "t", "pt", "codex", "nt-4a", 4, "completed",
+                           "2026-11-03T11:06:00Z", "2026-11-03T11:07:00Z", model="gpt-5.4", speed="fast"),
+        ProviderTurnRecord("pturn-4b", "t", "pt", "codex", "nt-4b", 5, "completed",
+                           "2026-11-03T11:06:00Z", "2026-11-03T11:07:00Z", model="gpt-5.4", speed="fast"),
+    ]
+    snap.runs_by_thread["t"] = [
+        ProviderRunRecord("r1", "t", "pt", 1, "2026-11-03T11:00:00Z", "2026-11-03T11:01:00Z", model="gpt-5.4", speed="fast"),
+        ProviderRunRecord("r2", "t", "pt", 2, "2026-11-03T11:02:00Z", "2026-11-03T11:03:00Z", model="gpt-5.4", speed="standard"),
+        ProviderRunRecord("r3", "t", "pt", 3, "2026-11-03T11:04:00Z", "2026-11-03T11:05:00Z", model="gpt-5.4", speed=None, speed_conflict=True),
+    ]
+
+    mirror_t3_graph(store, snap)
+    assert {row["event_id"]: row["speed"] for row in store.all_steps()} == {
+        "ok-fast": "fast",
+        "native-std": "standard",
+        "wrong-model": None,
+        "conflict-tier": None,
+        "option-conflict": None,
+        "ambiguous-turn": None,
+        "no-evidence": None,
+    }
+    store.close()
+
+
+def test_codex_speed_backfill_rejects_time_only_and_unrelated_overlapping_runs(tmp_path):
+    from t3_telemetry.models import ProviderTurnRecord
+
+    store = TelemetryStore(tmp_path / "store.db")
+    key = "codex:sess-2"
+    store.upsert_sessions([SessionRecord(key, "codex", "sess-2", model="gpt-5.4")])
+    store.upsert_steps([
+        # No matching native provider turn, even though a run overlaps in time -> stays NULL
+        StepRecord(key, "no-turn-time-overlap", "2026-11-03T12:00:30Z", model="gpt-5.4", turn_id="nt-missing"),
+        # Missing native turn_id on step, even though a single turn and run overlap in time -> stays NULL
+        StepRecord(key, "missing-turn-id", "2026-11-03T12:00:30Z", model="gpt-5.4", turn_id=None),
+        # Exact turn without run link, overlapping an unrelated run in time -> stays NULL
+        StepRecord(key, "exact-turn-unlinked-run", "2026-11-03T12:00:30Z", model="gpt-5.4", turn_id="nt-unlinked"),
+        # Exact turn linked via root_node_id / active_attempt_id while an unrelated run overlaps -> resolves linked run only
+        StepRecord(key, "exact-turn-node-linked", "2026-11-03T12:00:30Z", model="gpt-5.4", turn_id="nt-linked"),
+    ])
+
+    snap = T3StateSnapshot()
+    snap.threads["t"] = _make_app_thread("t", default_provider="codex")
+    snap.provider_threads["pt"] = _make_provider_thread("pt", "t", "codex", "codex", "sess-2")
+    snap.provider_turns_by_thread["t"] = [
+        ProviderTurnRecord("pturn-unlinked", "t", "pt", "codex", "nt-unlinked", 1, "completed",
+                           "2026-11-03T12:00:00Z", "2026-11-03T12:01:00Z", model="gpt-5.4", node_id="node:other"),
+        ProviderTurnRecord("pturn-linked", "t", "pt", "codex", "nt-linked", 2, "completed",
+                           "2026-11-03T12:00:00Z", "2026-11-03T12:01:00Z", model="gpt-5.4",
+                           node_id="node:run:r-linked:root", run_attempt_id="att:r-linked:1"),
+    ]
+    snap.runs_by_thread["t"] = [
+        ProviderRunRecord("r-unrelated", "t", "pt", 1, "2026-11-03T12:00:00Z", "2026-11-03T12:01:00Z",
+                          model="gpt-5.4", speed="fast", root_node_id="node:run:r-unrelated:root",
+                          active_attempt_id="att:r-unrelated:1"),
+        ProviderRunRecord("r-linked", "t", "pt", 2, "2026-11-03T12:00:00Z", "2026-11-03T12:01:00Z",
+                          model="gpt-5.4", speed="ultrafast", root_node_id="node:run:r-linked:root",
+                          active_attempt_id="att:r-linked:1"),
+    ]
+
+    mirror_t3_graph(store, snap)
+    assert {row["event_id"]: row["speed"] for row in store.all_steps()} == {
+        "no-turn-time-overlap": None,
+        "missing-turn-id": None,
+        "exact-turn-unlinked-run": None,
+        "exact-turn-node-linked": "ultrafast",
+    }
+    store.close()

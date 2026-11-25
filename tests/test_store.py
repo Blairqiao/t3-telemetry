@@ -170,7 +170,7 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store = TelemetryStore(path)
     assert "turn_id" in {row[1] for row in store.conn.execute("PRAGMA table_info(steps)")}
     assert store.conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
-    assert store.get_meta("schema_version") == "7"
+    assert store.get_meta("schema_version") == "8"
     store.set_file(tmp_path / "new", "claude", 1, 2, 3, None)
     store.close()
     store = TelemetryStore(path)
@@ -200,7 +200,7 @@ def test_v3_migration_through_v7_clears_file_checkpoints(tmp_path):
     store = TelemetryStore(path)
     assert store.get_file(tmp_path / "agy.db") is None
     assert store.get_file(tmp_path / "codex.jsonl") is None
-    assert store.get_meta("schema_version") == "7"
+    assert store.get_meta("schema_version") == "8"
     store.close()
 
 
@@ -227,7 +227,7 @@ def test_v4_migration_cleans_claude_and_synthetic(tmp_path):
     remaining_steps = store.steps_for(["claude:s1"])
     assert len(remaining_steps) == 1
     assert remaining_steps[0]["model"] == "claude-opus-5-5"
-    assert store.get_meta("schema_version") == "7"
+    assert store.get_meta("schema_version") == "8"
     store.close()
 
 
@@ -362,7 +362,7 @@ def test_v6_migration_backfills_suffixes_and_preserves_history(tmp_path):
     store.close()
 
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "7"
+    assert store.get_meta("schema_version") == "8"
     assert store.get_file(source) is None
     session, = store.sessions()
     assert (session.session_key, session.reasoning_level) == (key, None)
@@ -402,4 +402,73 @@ def test_reasoning_fields_merge_and_backfill(tmp_path):
     assert [(row["reasoning_level"], row["user_turn_id"]) for row in store.all_steps()] == [
         ("high", "turn:2"), ("medium", None),
     ]
+    store.close()
+
+
+def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
+    from t3_telemetry.quota_log import QuotaReading
+
+    path = tmp_path / "v7.sqlite"
+    source = tmp_path / "rollout.jsonl"
+    quota_file = tmp_path / "events.log"
+    store = TelemetryStore(path)
+    store.upsert_sessions([SessionRecord("codex:old", "codex", "old", model="gpt-5.4")])
+    store.upsert_steps([
+        StepRecord("codex:old", "r1", "2026-11-01T00:00:00Z", model="gpt-5.4", input_tokens=42, output_tokens=7),
+    ])
+    store.set_file(source, "codex", 100, 200, 100, "codex:old")
+    store.set_quota_file(quota_file, 50, 60, 50)
+    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
+    store.insert_quota_readings([QuotaReading("codex", "all", "5h", 0.25, now + timedelta(hours=5), now, "live")])
+    with store.conn:
+        store.conn.execute("ALTER TABLE sessions DROP COLUMN speed")
+        store.conn.execute("ALTER TABLE steps DROP COLUMN speed")
+        store.conn.execute("ALTER TABLE steps DROP COLUMN cache_write_1h")
+        store.conn.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
+    store.close()
+
+    # First migration open: adds columns, invalidates file cursors, preserves usage and quota.
+    store = TelemetryStore(path)
+    assert store.get_meta("schema_version") == "8"
+    assert store.get_file(source) is None
+    assert store.get_quota_file(quota_file) == (50, 60, 50)
+    assert len(store.quota_readings()) == 1
+    row, = store.all_steps()
+    assert (row["event_id"], row["input_tokens"], row["output_tokens"], row["speed"], row["cache_write_1h"]) == (
+        "r1", 42, 7, None, 0,
+    )
+    store.set_file(source, "codex", 100, 200, 100, "codex:old")
+    store.close()
+
+    # Second open: already v8, idempotent and keeps new file cursor intact.
+    store = TelemetryStore(path)
+    assert store.get_meta("schema_version") == "8"
+    assert store.get_file(source) == (100, 200, 100)
+    assert len(store.all_steps()) == 1
+    store.close()
+
+
+def test_speed_and_cache_write_1h_merge_and_backfill_precedence(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    store.upsert_sessions([SessionRecord("codex:s", "codex", "s"), SessionRecord("claude:c", "claude", "c")])
+    store.upsert_steps([
+        StepRecord("codex:s", "native-std", "2026-11-01T00:00:00Z", speed="standard"),
+        StepRecord("codex:s", "unlabeled", "2026-11-01T00:01:00Z"),
+        StepRecord("claude:c", "m1", "2026-11-01T00:02:00Z", cache_creation_tokens=500, speed="fast", cache_write_1h=300),
+    ])
+    store.replace_t3_graph([], [{"session_key": "codex:s", "thread_id": "t1", "provider_thread_id": "pt1"}])
+
+    # Backfill only touches NULL speed rows; explicit native standard is never overwritten.
+    assert [row["event_id"] for row in store.null_speed_steps()] == ["unlabeled"]
+    assert store.backfill_step_speed([("fast", "codex:s", "unlabeled"), ("fast", "codex:s", "native-std")]) == 1
+
+    # Re-reading native standard overrides previously backfilled fast; omitting speed/1h preserves them.
+    store.upsert_steps([
+        StepRecord("codex:s", "unlabeled", "2026-11-01T00:01:00Z", speed="standard"),
+        StepRecord("claude:c", "m1", "2026-11-01T00:02:00Z", cache_creation_tokens=500, speed=None, cache_write_1h=0),
+    ])
+    by_id = {row["event_id"]: row for row in store.all_steps()}
+    assert by_id["native-std"]["speed"] == "standard"
+    assert by_id["unlabeled"]["speed"] == "standard"
+    assert (by_id["m1"]["speed"], by_id["m1"]["cache_write_1h"]) == ("fast", 300)
     store.close()

@@ -14,6 +14,7 @@ from t3_telemetry.models import (
     ProviderThreadRecord,
     ProviderTurnRecord,
     SubagentLinkRecord,
+    normalize_speed,
 )
 from t3_telemetry.reasoning import normalize_reasoning_level
 
@@ -88,6 +89,49 @@ def _extract_thinking_level(options: object) -> str | None:
         if level is not None:
             return level
     return None
+
+
+def _normalize_fast_mode(value: object) -> str | None:
+    if isinstance(value, bool):
+        return "fast" if value else "standard"
+    if isinstance(value, str):
+        lower = value.strip().lower()
+        if lower == "true":
+            return "fast"
+        if lower == "false":
+            return "standard"
+    return None
+
+
+def _extract_speed(options: object) -> tuple[str | None, bool]:
+    """Return (speed, conflicted) from T3 modelSelection.options."""
+    tiers: set[str] = set()
+    if isinstance(options, dict):
+        items = list(options.items())
+    elif isinstance(options, list):
+        items = [
+            (opt.get("id"), opt.get("value"))
+            for opt in options
+            if isinstance(opt, dict)
+        ]
+    else:
+        return None, False
+
+    for key, value in items:
+        if key in ("serviceTier", "service_tier"):
+            tier = normalize_speed(value)
+            if tier is not None:
+                tiers.add(tier)
+        elif key in ("fastMode", "fast_mode"):
+            tier = _normalize_fast_mode(value)
+            if tier is not None:
+                tiers.add(tier)
+
+    if len(tiers) > 1:
+        return None, True
+    if len(tiers) == 1:
+        return next(iter(tiers)), False
+    return None, False
 
 
 def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
@@ -178,6 +222,11 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                 model_selection = payload.get("modelSelection")
                 if not isinstance(model_selection, dict):
                     model_selection = {}
+                run_speed, run_speed_conflict = _extract_speed(model_selection.get("options"))
+                raw_root_node = payload.get("rootNodeId")
+                root_node_id = raw_root_node if isinstance(raw_root_node, str) and raw_root_node else None
+                raw_active_attempt = payload.get("activeAttemptId")
+                active_attempt_id = raw_active_attempt if isinstance(raw_active_attempt, str) and raw_active_attempt else None
                 run = ProviderRunRecord(
                     run_id=row["run_id"],
                     thread_id=row["thread_id"],
@@ -187,8 +236,32 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                     completed_at=row["completed_at"] or payload.get("completedAt"),
                     model=model_selection.get("model"),
                     thinking_level=_extract_thinking_level(model_selection.get("options")),
+                    speed=run_speed,
+                    speed_conflict=run_speed_conflict,
+                    root_node_id=root_node_id,
+                    active_attempt_id=active_attempt_id,
                 )
                 snapshot.runs_by_thread.setdefault(run.thread_id, []).append(run)
+
+        attempt_to_run: dict[str, str] = {}
+        if "orchestration_v2_projection_run_attempts" in tables:
+            attempt_cols = {info[1] for info in cur.execute("PRAGMA table_info(orchestration_v2_projection_run_attempts)")}
+            if {"attempt_id", "run_id"} <= attempt_cols:
+                for row in cur.execute(
+                    "SELECT attempt_id, run_id FROM orchestration_v2_projection_run_attempts WHERE run_id IS NOT NULL"
+                ):
+                    if row["attempt_id"] and row["run_id"]:
+                        attempt_to_run[row["attempt_id"]] = row["run_id"]
+
+        node_to_run: dict[str, str] = {}
+        if "orchestration_v2_projection_nodes" in tables:
+            node_cols = {info[1] for info in cur.execute("PRAGMA table_info(orchestration_v2_projection_nodes)")}
+            if {"node_id", "run_id"} <= node_cols:
+                for row in cur.execute(
+                    "SELECT node_id, run_id FROM orchestration_v2_projection_nodes WHERE run_id IS NOT NULL"
+                ):
+                    if row["node_id"] and row["run_id"]:
+                        node_to_run[row["node_id"]] = row["run_id"]
 
         # 2. orchestration_v2_projection_provider_threads
         if "orchestration_v2_projection_provider_threads" in tables:
@@ -231,8 +304,10 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
 
         # 3. orchestration_v2_projection_provider_turns
         if "orchestration_v2_projection_provider_turns" in tables:
-            cur.execute("""
-                SELECT provider_turn_id, thread_id, provider_thread_id, node_id, ordinal,
+            turn_cols = {info[1] for info in cur.execute("PRAGMA table_info(orchestration_v2_projection_provider_turns)")}
+            attempt_select = "run_attempt_id" if "run_attempt_id" in turn_cols else "NULL AS run_attempt_id"
+            cur.execute(f"""
+                SELECT provider_turn_id, thread_id, provider_thread_id, node_id, {attempt_select}, ordinal,
                        status, started_at, completed_at, payload_json
                 FROM orchestration_v2_projection_provider_turns
                 ORDER BY ordinal ASC
@@ -251,6 +326,21 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                 native_ref = payload.get("nativeTurnRef") or {}
                 driver = native_ref.get("driver") or ""
                 native_turn_id = native_ref.get("nativeId")
+
+                model_selection = payload.get("modelSelection")
+                if not isinstance(model_selection, dict):
+                    model_selection = {}
+                raw_turn_model = model_selection.get("model") or payload.get("model")
+                turn_model = raw_turn_model if isinstance(raw_turn_model, str) and raw_turn_model.strip() else None
+                turn_speed, turn_speed_conflict = _extract_speed(model_selection.get("options"))
+                raw_attempt_id = row["run_attempt_id"] or payload.get("runAttemptId")
+                turn_run_attempt_id = raw_attempt_id if isinstance(raw_attempt_id, str) and raw_attempt_id else None
+                raw_run_id = payload.get("runId")
+                turn_run_id = raw_run_id if isinstance(raw_run_id, str) and raw_run_id else None
+                if turn_run_id is None and turn_run_attempt_id:
+                    turn_run_id = attempt_to_run.get(turn_run_attempt_id)
+                if turn_run_id is None and row["node_id"]:
+                    turn_run_id = node_to_run.get(row["node_id"])
 
                 token_usage = payload.get("tokenUsage") or {}
                 used_tokens = token_usage.get("usedTokens")
@@ -316,6 +406,11 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                     usage_status=usage_status,
                     usage_provenance=usage_provenance,
                     node_id=row["node_id"],
+                    model=turn_model,
+                    speed=turn_speed,
+                    run_id=turn_run_id,
+                    speed_conflict=turn_speed_conflict,
+                    run_attempt_id=turn_run_attempt_id,
                 )
                 snapshot.provider_turns_by_thread.setdefault(th_id, []).append(turn_record)
 
