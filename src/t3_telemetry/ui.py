@@ -3206,7 +3206,7 @@ def build_activity_detail_lines(
 
     # 1. Step title above boxes:
     title = Text(clean(step.row_label if step is not None else entry.title), style="bold")
-    title.append(f"  {clean(entry.status)}", style=get_status_style(entry.status) or "dim")
+    title.append(f"  {clean(entry.status).upper()}", style=get_status_style(entry.status) or "dim")
     if title.cell_len < width:
         title.pad_right(width - title.cell_len)
     elif title.cell_len > width:
@@ -3368,32 +3368,36 @@ def _key_value_lines(pairs: list[tuple[str, str | Text]], dim: bool = False) -> 
 
 
 def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, width: int, *, measure: str = "tokens") -> list[Text]:
-    """Per-kind breakdown in canonical order: Cache hit, Cache write, Uncached, Output, Total."""
+    """Exact per-kind breakdown in the shared order: Total first, then Cache hit, Cache write, Uncached, Output.
+
+    Shares are of all four kinds, as in every legend. ``total_input`` is kept for
+    call compatibility.
+    """
+    del total_input
     overall_state = pricing_state(step.total_tokens, cost.unpriced_tokens)
     priced = overall_state != "all_unpriced"
-
-    def share(value: int) -> str:
-        return f"{value / total_input * 100:.1f}%" if total_input else "—"
-
-    rows: list[tuple[str, str, str, str, str, str, str]] = []
     kind_counts = {
         "cache_read": step.cache_read_tokens,
         "cache_write": step.cache_creation_tokens,
         "input": step.input_tokens,
         "output": step.output_tokens,
     }
-    for kind in KINDS:
-        tok = kind_counts[kind]
-        sh = "" if kind == "output" else share(tok)
-        usd_str = format_cost_value(getattr(cost, kind), tok, cost.unpriced_for(kind), zero_as_dash=not priced)
-        rows.append((kind, KIND_LABELS[kind], f"{tok:,}", sh, usd_str, "", ""))
+    share_base = cost.total if measure == "usd" else step.total_tokens
+
+    def share(kind: str) -> str:
+        value = getattr(cost, kind) if measure == "usd" else kind_counts[kind]
+        return f"{value / share_base * 100:.1f}%" if share_base else "—"
 
     total_usd = format_cost_value(cost.total, step.total_tokens, cost.unpriced_tokens)
     total_note = "" if priced else "no list price for this model"
-    if measure == "usd":
-        rows.append(("", "Total", "", "", total_usd, total_note, "bold"))
-    else:
-        rows.append(("", "Total", f"{step.total_tokens:,}", "", total_usd if (priced and cost.total > 0) else "", total_note, "bold"))
+    rows: list[tuple[str, str, str, str, str, str, str]] = [
+        ("", "Total", f"{step.total_tokens:,}", "",
+         total_usd if (measure == "usd" or (priced and cost.total > 0)) else "", total_note, "bold"),
+    ]
+    for kind in KINDS:
+        tok = kind_counts[kind]
+        usd_str = format_cost_value(getattr(cost, kind), tok, cost.unpriced_for(kind), zero_as_dash=not priced)
+        rows.append((kind, KIND_LABELS[kind], f"{tok:,}", share(kind), usd_str, "", ""))
 
     label_w = max(len(r[1]) for r in rows) + 2
     tok_w = max(len("Tokens"), *(len(r[2]) for r in rows))
@@ -3405,8 +3409,9 @@ def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, w
         line = Text("  ")
         line.append(LEGEND_GLYPH if glyph_kind else " ", style=KIND_STYLES.get(glyph_kind, ""))
         line.append(" " + label.ljust(label_w), style=style)
-        line.append(tokens.rjust(tok_w), style=style)
-        line.append("  " + pct.rjust(share_w), style="dim" if style != "dim" else style)
+        tok_style = style if style else KIND_STYLES.get(glyph_kind, "")
+        line.append(tokens.rjust(tok_w), style=tok_style if style != "dim" else "dim")
+        line.append("  " + pct.rjust(share_w), style="dim")
         line.append("  " + usd.rjust(usd_w), style=style)
         if note:
             line.append("   " + note, style="dim")
@@ -3414,10 +3419,10 @@ def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, w
         return line
 
     out = [row_line("", "Kind", "Tokens", "Share", "Est. $", "", style="dim")]
-    for kind, label, tokens, pct, usd, note, style in rows:
-        if label == "Total":
-            out.append(Text("  " + "─" * max(1, min(width - 2, fixed - 2)), style="dim"))
+    for i, (kind, label, tokens, pct, usd, note, style) in enumerate(rows):
         out.append(row_line(kind, label, tokens, pct, usd, note, style))
+        if i == 0:
+            out.append(Text("  " + "─" * max(1, min(width - 2, fixed - 2)), style="dim"))
     return out
 
 
@@ -3488,7 +3493,7 @@ def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: st
     if node.store_state == "syncing":
         rows = [(label, "syncing…", "") for label, *_ in rows]
 
-    header = ("Scope", "Est. $" if usd else "Tokens", "Time")
+    header = ("Scope", "Total", "Time")
     amt_w = max(len(r[1]) for r in [header, *rows])
     time_w = max(len(r[2]) for r in [header, *rows])
     label_w = max(len(r[0]) for r in rows)

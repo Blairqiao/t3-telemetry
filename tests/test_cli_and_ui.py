@@ -1322,12 +1322,12 @@ def test_scope_grid_has_two_scopes_and_no_step_counts():
     )
     lines = [line.plain for line in build_scopes_summary(node, width=60)]
     assert len(lines) == 3
-    assert lines[0].split() == ["Scope", "Tokens", "Time"]
+    assert lines[0].split() == ["Scope", "Total", "Time"]
     assert lines[1].startswith("Whole chat · this agent") and "1.2k" in lines[1]
     assert lines[2].startswith("Chat + subagents")
     assert not any("turn" in line or "step" in line for line in lines)
     # Numbers right-align in one column.
-    assert lines[1].index("1.2k") + 4 == lines[2].index("1.2k") + 4 == lines[0].index("Tokens") + 6
+    assert lines[1].index("1.2k") + 4 == lines[2].index("1.2k") + 4 == lines[0].index("Total") + 5
 
 
 def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_activity_visible():
