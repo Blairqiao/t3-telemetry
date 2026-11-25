@@ -713,3 +713,41 @@ def test_diamond_and_cycle_descendant_parity_with_detail_tree(tmp_path, monkeypa
     assert live["root"].total_descendants == 3
     assert live["root"].running_descendants == 2
     store.close()
+
+
+def test_t3_antigravity_user_turn_id_matches_model_steps(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    snapshot = T3StateSnapshot()
+    key = _make_thread(snapshot, "agy-t3", "antigravity", status="running")
+    snapshot.provider_turns_by_thread["agy-t3"] = [
+        ProviderTurnRecord("pturn-6", "agy-t3", "pt-agy-t3", "antigravity",
+                           "nat-agy-t3:turn:6", 6, "running", _ts(-30), None),
+    ]
+    store.upsert_sessions([SessionRecord(key, "antigravity", "nat-agy-t3", model="gemini-4-neon", last_ts=_ts(-1))])
+    store.replace_t3_graph([], [{"session_key": key, "thread_id": "agy-t3", "provider_thread_id": "pt-agy-t3"}])
+    store.upsert_turns([
+        TurnRecord(key, "step:10", kind="model_step", started_at=_ts(-20), completed_at=_ts(-15), status="completed"),
+        TurnRecord(key, "step:12", kind="model_step", started_at=_ts(-14), completed_at=_ts(-12), status="completed"),
+    ])
+    store.upsert_steps([
+        StepRecord(key, "step:10", _ts(-20), model="gemini-4-neon", output_tokens=300, turn_id="step:10", user_turn_id="turn:6"),
+        # The newest step finished without output yet, so the rate comes from step:10.
+        StepRecord(key, "step:12", _ts(-14), model="gemini-4-neon", output_tokens=0, turn_id="step:12", user_turn_id="turn:6"),
+    ])
+
+    live = build_live_index(store, snapshot, NOW)["agy-t3"]
+    assert live.status == "running"
+    assert live.output_tps == pytest.approx(60.0)
+    assert live.rate_basis == "step"
+
+    # A new user turn with no model steps yet does not inherit the previous turn's rate.
+    snapshot.provider_turns_by_thread["agy-t3"].append(
+        ProviderTurnRecord("pturn-7", "agy-t3", "pt-agy-t3", "antigravity",
+                           "nat-agy-t3:turn:7", 7, "running", _ts(-2), None),
+    )
+    snapshot.provider_turns_by_thread["agy-t3"][0] = ProviderTurnRecord(
+        "pturn-6", "agy-t3", "pt-agy-t3", "antigravity", "nat-agy-t3:turn:6", 6, "completed", _ts(-30), _ts(-3),
+    )
+    assert build_live_index(store, snapshot, NOW)["agy-t3"].output_tps is None
+    store.close()
+
