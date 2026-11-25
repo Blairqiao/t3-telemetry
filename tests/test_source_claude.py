@@ -216,3 +216,187 @@ def test_api_request_reasoning_and_resume(tmp_path, params, level):
     resumed = parse_claude_file(path, first.offset, reasoning_level=level)
     assert full.steps == resumed.steps
     assert resumed.steps[0].reasoning_level == resumed.sessions[0].reasoning_level == level
+
+
+def test_duplicate_claude_message_preserves_speed_and_cache_write_1h(tmp_path):
+    path = tmp_path / "session.jsonl"
+    ts = "2026-11-03T22:08:01Z"
+    path.write_bytes(b"".join(line(entry) for entry in [
+        assistant("m1", ts, {
+            "input_tokens": 10, "cache_creation_input_tokens": 500, "output_tokens": 1,
+            "speed": "priority",
+            "cache_creation": {"ephemeral_5m_input_tokens": 100, "ephemeral_1h_input_tokens": 400},
+        }, []),
+        assistant("m1", ts, {
+            "input_tokens": 10, "cache_creation_input_tokens": 500, "output_tokens": 25,
+        }, []),
+        assistant("m2", ts, {"input_tokens": 5, "speed": "ultrafast"}, []),
+        assistant("m3", ts, {"input_tokens": 5, "speed": "default"}, []),
+        assistant("m4", ts, {"input_tokens": 5}, []),
+    ]))
+    result = parse_claude_file(path)
+    by_id = {step.event_id: step for step in result.steps}
+    assert (by_id["m1"].speed, by_id["m1"].cache_creation_tokens, by_id["m1"].cache_write_1h, by_id["m1"].output_tokens) == (
+        "fast", 500, 400, 25,
+    )
+    assert by_id["m2"].speed == "ultrafast"
+    assert by_id["m3"].speed == "standard"
+    assert by_id["m4"].speed is None
+
+
+def test_synthetic_claude_one_hour_cache_write_subset(tmp_path):
+    path = tmp_path / "session.jsonl"
+    ts = "2026-11-03T22:08:01Z"
+    path.write_bytes(b"".join(line(entry) for entry in [
+        {"type": "api-request", "timestamp": ts, "params": {"model": "claude-opus-4-6"}},
+        assistant("syn-subset", ts, {
+            "cache_creation_input_tokens": 600,
+            "cache_creation": {"ephemeral_1h_input_tokens": 450, "ephemeral_5m_input_tokens": 150},
+            "speed": "fast",
+        }, [], model="<synthetic>"),
+        assistant("syn-clamped", ts, {
+            "cache_creation_input_tokens": 200,
+            "cache_creation": {"ephemeral_1h_input_tokens": 500},
+        }, [], model="<synthetic>"),
+        assistant("syn-derived", ts, {
+            "cache_creation": {"ephemeral_1h_input_tokens": 300, "ephemeral_5m_input_tokens": 100},
+        }, [], model="<synthetic>"),
+    ]))
+    result = parse_claude_file(path)
+    by_id = {step.event_id: step for step in result.steps}
+    assert (by_id["syn-subset"].model, by_id["syn-subset"].cache_creation_tokens, by_id["syn-subset"].cache_write_1h, by_id["syn-subset"].speed) == (
+        "claude-opus-4-6", 600, 450, "fast",
+    )
+    assert (by_id["syn-clamped"].cache_creation_tokens, by_id["syn-clamped"].cache_write_1h) == (200, 200)
+    assert (by_id["syn-derived"].cache_creation_tokens, by_id["syn-derived"].cache_write_1h) == (400, 300)
+
+
+def test_claude_tool_use_result_pairing_parallel_and_finish_first(tmp_path):
+    from t3_telemetry.store import TelemetryStore
+
+    path = tmp_path / "session.jsonl"
+    chunk1 = b"".join(line(e) for e in [
+        {"type": "user", "timestamp": "2026-11-03T22:08:00Z", "promptId": "p1", "message": {"content": "go"}},
+        assistant("m1", "2026-11-03T22:08:01Z", {}, [
+            {"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "echo hi"}},
+            {"type": "tool_use", "id": "tu-2", "name": "Read", "input": {"file_path": "f.py"}},
+        ]),
+    ])
+    chunk2 = b"".join(line(e) for e in [
+        {"type": "user", "timestamp": "2026-11-03T22:08:02Z", "promptId": "p1",
+         "message": {"content": [
+             {"type": "tool_result", "tool_use_id": "tu-1"},
+             {"type": "tool_result", "tool_use_id": "tu-2", "is_error": True},
+         ]}},
+    ])
+
+    path.write_bytes(chunk1)
+    first = parse_claude_file(path)
+    assert [(i.item_id, i.kind, i.tool_name, i.status) for i in first.items] == [
+        ("tu-1", "run", "Bash", "running"),
+        ("tu-2", "tool", "Read", "running"),
+    ]
+    assert first.turns[0].status is None
+
+    with path.open("ab") as stream:
+        stream.write(chunk2)
+    second = parse_claude_file(path, first.offset, turn_id="p1")
+    assert [(i.item_id, i.status) for i in second.items] == [
+        ("tu-1", "completed"),
+        ("tu-2", "failed"),
+    ]
+
+    store_normal = TelemetryStore(tmp_path / "normal.db")
+    for res in (first, second):
+        store_normal.upsert_sessions(res.sessions)
+        store_normal.upsert_turns(res.turns)
+        store_normal.upsert_items(res.items)
+
+    store_reverse = TelemetryStore(tmp_path / "reverse.db")
+    for res in (second, first):
+        store_reverse.upsert_sessions(res.sessions)
+        store_reverse.upsert_turns(res.turns)
+        store_reverse.upsert_items(res.items)
+
+    cols = lambda r: (r["item_id"], r["kind"], r["text"], r["tool_name"], r["status"], r["started_at"], r["completed_at"])
+    normal_rows = [cols(r) for r in store_normal.items_for(["claude:session"])]
+    reverse_rows = [cols(r) for r in store_reverse.items_for(["claude:session"])]
+    assert normal_rows == reverse_rows == [
+        ("tu-1", "run", "echo hi", "Bash", "completed", "2026-11-03T22:08:01.000000Z", "2026-11-03T22:08:02.000000Z"),
+        ("tu-2", "tool", "Read f.py", "Read", "failed", "2026-11-03T22:08:01.000000Z", "2026-11-03T22:08:02.000000Z"),
+    ]
+    assert store_normal.turns_for(["claude:session"])[0]["status"] is None
+    store_normal.close()
+    store_reverse.close()
+
+
+def test_claude_result_first_without_seeded_turn_and_cross_prompt_reassociation(tmp_path):
+    from t3_telemetry.store import TelemetryStore
+
+    # Genuine result-first sequence parsed without a seeded turn_id.
+    (tmp_path / "r1").mkdir()
+    (tmp_path / "u1").mkdir()
+    result_only = tmp_path / "r1" / "session-a.jsonl"
+    result_only.write_bytes(b"".join(line(e) for e in [
+        {"type": "user", "timestamp": "2026-11-03T22:08:02Z",
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-1"}]}},
+    ]))
+    parsed_result = parse_claude_file(result_only)
+    assert [(i.item_id, i.turn_id, i.status, i.completed_at) for i in parsed_result.items] == [
+        ("tu-1", "", "completed", "2026-11-03T22:08:02.000000Z"),
+    ]
+
+    use_only = tmp_path / "u1" / "session-a.jsonl"
+    use_only.write_bytes(b"".join(line(e) for e in [
+        {"type": "user", "timestamp": "2026-11-03T22:08:00Z", "promptId": "p1", "message": {"content": "go"}},
+        assistant("m1", "2026-11-03T22:08:01Z", {}, [
+            {"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "echo hi"}},
+        ]),
+    ]))
+    parsed_use = parse_claude_file(use_only)
+
+    store = TelemetryStore(tmp_path / "no-seed.db")
+    for res in (parsed_result, parsed_use):
+        store.upsert_sessions(res.sessions)
+        store.upsert_turns(res.turns)
+        store.upsert_items(res.items)
+    row, = store.items_for(["claude:session-a"])
+    assert (row["turn_id"], row["kind"], row["text"], row["tool_name"], row["status"],
+            row["started_at"], row["completed_at"]) == (
+        "p1", "run", "echo hi", "Bash", "completed",
+        "2026-11-03T22:08:01.000000Z", "2026-11-03T22:08:02.000000Z",
+    )
+    store.close()
+
+    # Result seen under a different prompt p2 must not pin the tool away from its tool_use turn p1.
+    (tmp_path / "r2").mkdir()
+    (tmp_path / "u2").mkdir()
+    cross_prompt = tmp_path / "r2" / "session-b.jsonl"
+    cross_prompt.write_bytes(b"".join(line(e) for e in [
+        {"type": "user", "timestamp": "2026-11-03T22:08:02Z", "promptId": "p2", "message": {"content": "next"}},
+        {"type": "user", "timestamp": "2026-11-03T22:08:03Z",
+         "message": {"content": [{"type": "tool_result", "tool_use_id": "tu-x", "is_error": True}]}},
+    ]))
+    res_p2 = parse_claude_file(cross_prompt)
+    assert res_p2.items[0].turn_id == "p2"
+
+    use_p1 = tmp_path / "u2" / "session-b.jsonl"
+    use_p1.write_bytes(b"".join(line(e) for e in [
+        {"type": "user", "timestamp": "2026-11-03T22:08:00Z", "promptId": "p1", "message": {"content": "first"}},
+        assistant("m1", "2026-11-03T22:08:01Z", {}, [
+            {"type": "tool_use", "id": "tu-x", "name": "Read", "input": {"file_path": "a.py"}},
+        ]),
+    ]))
+    res_p1 = parse_claude_file(use_p1)
+
+    for order in ((res_p2, res_p1), (res_p1, res_p2)):
+        db = TelemetryStore(tmp_path / f"cross-{id(order)}.db")
+        for res in order:
+            db.upsert_sessions(res.sessions)
+            db.upsert_turns(res.turns)
+            db.upsert_items(res.items)
+        item, = db.items_for(["claude:session-b"])
+        assert (item["turn_id"], item["kind"], item["text"], item["tool_name"], item["status"]) == (
+            "p1", "tool", "Read a.py", "Read", "failed",
+        )
+        db.close()

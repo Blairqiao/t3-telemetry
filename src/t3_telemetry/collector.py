@@ -82,6 +82,7 @@ class Collector:
         sessions = self.store.sessions()
         models = {s.session_key: s.model for s in sessions}
         reasoning_levels = {s.session_key: s.reasoning_level for s in sessions}
+        speeds = {s.session_key: s.speed for s in sessions}
         files = [(p, "claude") for p in self.roots.claude_projects.glob("*/*.jsonl")]
         files.extend((p, "claude") for p in self.roots.claude_projects.glob("*/*/subagents/agent-*.jsonl"))
         for root in self.roots.codex_dirs:
@@ -119,20 +120,17 @@ class Collector:
                     key = self.store.get_file_session_key(path) if offset else None
                     session_id = key.removeprefix("codex:") if key and key.startswith("codex:") else None
                     result = parse_codex_file(
-                        path, offset, session_id, model=models.get(key), reasoning_level=reasoning_levels.get(key),
+                        path, offset, session_id, model=models.get(key),
+                        reasoning_level=reasoning_levels.get(key), speed=speeds.get(key),
                     )
                 else:
                     result = parse_antigravity_conversation(path.stem, self.roots.t3_dir, reader=self.reader)
-                self.store.upsert_sessions(result.sessions)
-                self.store.upsert_steps(result.steps)
-                self.store.upsert_turns(result.turns)
-                self.store.upsert_items(result.items)
-                key = result.sessions[0].session_key if result.sessions else None
-                self.store.set_file(path, provider, size, mtime, result.offset, key)
+                self.store.commit_file_batch(path, provider, size, mtime, result)
                 models.update((s.session_key, s.model) for s in result.sessions if s.model is not None)
                 reasoning_levels.update(
                     (s.session_key, s.reasoning_level) for s in result.sessions if s.reasoning_level is not None
                 )
+                speeds.update((s.session_key, s.speed) for s in result.sessions if s.speed is not None)
                 stats.files_read += 1
                 stats.steps_written += len(result.steps)
             except (OSError, sqlite3.Error, ValueError, json.JSONDecodeError):

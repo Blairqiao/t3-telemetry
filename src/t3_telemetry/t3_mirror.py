@@ -7,6 +7,7 @@ import re
 from typing import TYPE_CHECKING
 from urllib.parse import unquote
 
+from t3_telemetry.models import normalize_speed
 from t3_telemetry.providers import provider_key
 from t3_telemetry.reasoning import normalize_reasoning_level
 from t3_telemetry.store import SessionRecord, StepRecord, utc_iso
@@ -61,6 +62,100 @@ def _resolve_t3_reasoning(ts_utc: str, thread_id: str, snapshot: T3StateSnapshot
         (thread for thread in threads if thread.thread_id == thread_id), None,
     )
     return normalize_reasoning_level(getattr(app, "thinking_level", None))
+
+
+def _norm_model(model: object) -> str | None:
+    if not isinstance(model, str):
+        return None
+    cleaned = model.strip().lower()
+    return cleaned or None
+
+
+def _resolve_t3_codex_speed(row, snapshot: T3StateSnapshot) -> str | None:
+    """Resolve a Codex step's service tier from exact T3 turn/run evidence when binding, turn, and model agree."""
+    step_model = _norm_model(row["model"])
+    step_turn_id = row["turn_id"]
+    if step_model is None or not step_turn_id:
+        return None
+
+    thread_id = row["thread_id"]
+    session_key = row["session_key"]
+    native_id = session_key.removeprefix("codex:") if session_key.startswith("codex:") else session_key
+    binding_pt_id = row["provider_thread_id"]
+
+    provider_threads = snapshot.provider_threads if isinstance(snapshot.provider_threads, dict) else {}
+    if binding_pt_id:
+        pt = provider_threads.get(binding_pt_id)
+        if pt is None:
+            return None
+        if pt.thread_id != thread_id or provider_key(pt.driver, pt.provider_instance_id) != "codex":
+            return None
+        if pt.native_id and pt.native_id != native_id:
+            return None
+    else:
+        candidates = [
+            pt for pt in provider_threads.values()
+            if pt.thread_id == thread_id
+            and pt.native_id == native_id
+            and provider_key(pt.driver, pt.provider_instance_id) == "codex"
+        ]
+        if len(candidates) != 1:
+            return None
+        binding_pt_id = candidates[0].provider_thread_id
+
+    exact_turns = [
+        turn for turn in getattr(snapshot, "provider_turns_by_thread", {}).get(thread_id, [])
+        if turn.provider_thread_id == binding_pt_id and turn.native_turn_id == step_turn_id
+    ]
+    if len(exact_turns) != 1:
+        return None
+    matched_turn = exact_turns[0]
+
+    all_runs = [
+        run for run in getattr(snapshot, "runs_by_thread", {}).get(thread_id, [])
+        if run.provider_thread_id is None or run.provider_thread_id == binding_pt_id
+    ]
+    turn_run_id = getattr(matched_turn, "run_id", None)
+    turn_attempt_id = getattr(matched_turn, "run_attempt_id", None)
+    turn_node_id = getattr(matched_turn, "node_id", None)
+    if turn_run_id:
+        matched_runs = [run for run in all_runs if run.run_id == turn_run_id]
+    else:
+        matched_runs = [
+            run for run in all_runs
+            if (turn_attempt_id and getattr(run, "active_attempt_id", None) == turn_attempt_id)
+            or (turn_node_id and getattr(run, "root_node_id", None) == turn_node_id)
+        ]
+
+    if len(matched_runs) > 1:
+        return None
+    matched_run = matched_runs[0] if len(matched_runs) == 1 else None
+
+    cand_models = [
+        m for m in (
+            _norm_model(getattr(matched_turn, "model", None)),
+            _norm_model(getattr(matched_run, "model", None)) if matched_run is not None else None,
+        )
+        if m is not None
+    ]
+    if not cand_models or any(m != step_model for m in cand_models):
+        return None
+
+    if getattr(matched_turn, "speed_conflict", False) or (
+        matched_run is not None and getattr(matched_run, "speed_conflict", False)
+    ):
+        return None
+
+    speeds = {
+        s for s in (
+            normalize_speed(getattr(matched_turn, "speed", None)),
+            normalize_speed(getattr(matched_run, "speed", None)) if matched_run is not None else None,
+        )
+        if s is not None
+    }
+    if len(speeds) != 1:
+        return None
+    return next(iter(speeds))
 
 
 def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
@@ -160,6 +255,14 @@ def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
             updates.append((level, row["session_key"], row["event_id"]))
     if updates:
         store.backfill_step_reasoning(updates)
+
+    speed_updates = []
+    for row in store.null_speed_steps():
+        speed = _resolve_t3_codex_speed(row, snapshot)
+        if speed is not None:
+            speed_updates.append((speed, row["session_key"], row["event_id"]))
+    if speed_updates:
+        store.backfill_step_speed(speed_updates)
 
 
 FALLBACK_PROVIDER = "other"

@@ -152,3 +152,169 @@ def test_reasoning_switch_and_resume(tmp_path):
     resumed = parse_codex_file(path, result.offset, "session-id", reasoning_level=result.sessions[0].reasoning_level)
     assert [(s.event_id, s.reasoning_level) for s in resumed.steps] == [("resumed", "xhigh")]
     assert resumed.sessions[0].reasoning_level == "xhigh"
+
+
+def test_thread_settings_applied_service_tier_without_turn_id_and_resume(tmp_path):
+    path = tmp_path / "rollout-tier.jsonl"
+
+    def usage(event_id):
+        return line("token_usage_record", {"response_id": event_id, "usage": {"input_tokens": 7}})
+
+    path.write_bytes(
+        line("session_meta", {"id": "session-id"})
+        + usage("before-setting")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}})
+        + usage("fast-1")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "ultrafast"}})
+        + usage("ultra-1")
+        + line("event_msg", {"type": "thread_settings_applied", "thread_settings": {"service_tier": "default"}})
+        + usage("std-1")
+    )
+    result = parse_codex_file(path)
+    assert [(s.event_id, s.speed) for s in result.steps] == [
+        ("before-setting", None), ("fast-1", "fast"), ("ultra-1", "ultrafast"), ("std-1", "standard"),
+    ]
+    assert result.sessions[0].speed == "standard"
+
+    with path.open("ab") as stream:
+        stream.write(usage("resumed-std"))
+    resumed = parse_codex_file(path, result.offset, "session-id", speed=result.sessions[0].speed)
+    assert [(s.event_id, s.speed) for s in resumed.steps] == [("resumed-std", "standard")]
+    assert resumed.sessions[0].speed == "standard"
+
+
+def test_codex_item_started_completed_parallel_error_and_replay_convergence(tmp_path):
+    from t3_telemetry.store import TelemetryStore
+
+    path = tmp_path / "rollout-tools.jsonl"
+    chunk1 = (
+        line("session_meta", {"id": "s-tools"})
+        + line("event_msg", {"type": "task_started", "turn_id": "t1", "started_at": 10}, timestamp="2026-11-03T22:08:01Z")
+        + line("event_msg", {"type": "item_started", "turn_id": "t1", "started_at_ms": 11000,
+                             "item": {"id": "c1", "type": "CommandExecution", "command": ["sh", "pytest"]}},
+               timestamp="2026-11-03T22:08:02Z")
+        + line("event_msg", {"type": "item_started", "turn_id": "t1", "started_at_ms": 12000,
+                             "item": {"id": "c2", "type": "FileChange", "changes": [{"path": "a.py"}]}},
+               timestamp="2026-11-03T22:08:03Z")
+    )
+    chunk2 = (
+        line("event_msg", {"type": "item_completed", "turn_id": "t1", "started_at_ms": 11000, "completed_at_ms": 15000,
+                             "item": {"id": "c1", "type": "CommandExecution", "command": ["sh", "pytest"], "status": "failed"}},
+               timestamp="2026-11-03T22:08:04Z")
+        + line("event_msg", {"type": "item_completed", "turn_id": "t1", "started_at_ms": 12000, "completed_at_ms": 16000,
+                             "item": {"id": "c2", "type": "FileChange", "changes": [{"path": "a.py"}]}},
+               timestamp="2026-11-03T22:08:05Z")
+        + line("event_msg", {"type": "item_completed", "turn_id": "t1", "completed_at_ms": 17000,
+                             "item": {"id": "c3", "type": "McpToolCall", "server": "srv", "tool": "ping"}},
+               timestamp="2026-11-03T22:08:06Z")
+        + line("event_msg", {"type": "task_complete", "turn_id": "t1", "completed_at": 18},
+               timestamp="2026-11-03T22:08:07Z")
+    )
+    path.write_bytes(chunk1)
+    first = parse_codex_file(path)
+    assert [(i.item_id, i.kind, i.text, i.status) for i in first.items] == [
+        ("c1", "run", "pytest", "running"),
+        ("c2", "edit", "a.py", "running"),
+    ]
+    assert first.turns[0].status == "running"
+
+    with path.open("ab") as stream:
+        stream.write(chunk2)
+    second = parse_codex_file(path, first.offset, "s-tools")
+    assert [(i.item_id, i.kind, i.status) for i in second.items] == [
+        ("c1", "run", "failed"),
+        ("c2", "edit", "completed"),
+        ("c3", "tool", "completed"),
+    ]
+    assert second.turns[0].status == "completed"
+
+    # Incremental store vs reverse-chunk (finish-first, then replayed start) converge to same state.
+    store_normal = TelemetryStore(tmp_path / "normal.db")
+    for res in (first, second):
+        store_normal.upsert_sessions(res.sessions)
+        store_normal.upsert_turns(res.turns)
+        store_normal.upsert_items(res.items)
+
+    store_reverse = TelemetryStore(tmp_path / "reverse.db")
+    for res in (second, first):
+        store_reverse.upsert_sessions(res.sessions)
+        store_reverse.upsert_turns(res.turns)
+        store_reverse.upsert_items(res.items)
+
+    normal_items = [(r["item_id"], r["kind"], r["text"], r["status"], r["started_at"], r["completed_at"])
+                    for r in store_normal.items_for(["codex:s-tools"])]
+    reverse_items = [(r["item_id"], r["kind"], r["text"], r["status"], r["started_at"], r["completed_at"])
+                     for r in store_reverse.items_for(["codex:s-tools"])]
+    assert normal_items == reverse_items == [
+        ("c1", "run", "pytest", "failed", "1970-01-01T00:00:11.000000Z", "1970-01-01T00:00:15.000000Z"),
+        ("c2", "edit", "a.py", "completed", "1970-01-01T00:00:12.000000Z", "1970-01-01T00:00:16.000000Z"),
+        ("c3", "tool", "srv.ping", "completed", None, "1970-01-01T00:00:17.000000Z"),
+    ]
+    assert store_normal.turns_for(["codex:s-tools"])[0]["status"] == "completed"
+    assert store_reverse.turns_for(["codex:s-tools"])[0]["status"] == "completed"
+    store_normal.close()
+    store_reverse.close()
+
+
+def test_codex_synthesized_turn_has_no_explicit_status(tmp_path):
+    path = tmp_path / "rollout-synth.jsonl"
+    path.write_bytes(
+        line("session_meta", {"id": "s-synth"})
+        + line("token_usage_record", {"turn_id": "t-synth", "response_id": "r1", "usage": {"input_tokens": 5}})
+    )
+    result = parse_codex_file(path)
+    assert len(result.turns) == 1
+    assert result.turns[0].status is None
+    assert result.turns[0].started_at == result.turns[0].completed_at == "2026-11-03T22:08:01.000000Z"
+
+
+def test_codex_differing_metadata_replay_precedence_and_supported_started_types(tmp_path):
+    from t3_telemetry.store import TelemetryStore
+
+    start_chunk = tmp_path / "rollout-start.jsonl"
+    start_chunk.write_bytes(
+        line("session_meta", {"id": "s-diff"})
+        + line("event_msg", {"type": "task_started", "turn_id": "t1", "started_at": 10})
+        + line("event_msg", {"type": "item_started", "turn_id": "t1", "started_at_ms": 11000,
+                             "item": {"id": "c1", "type": "CommandExecution", "command": ["sh", "pytest"]}})
+        # Unsupported/non-tool item types must not become active via item_started.
+        + line("event_msg", {"type": "item_started", "turn_id": "t1", "started_at_ms": 11500,
+                             "item": {"id": "r1", "type": "Reasoning"}})
+        + line("event_msg", {"type": "item_started", "turn_id": "t1", "started_at_ms": 11600,
+                             "item": {"id": "u1", "type": "UnknownFutureTool"}})
+    )
+    finish_chunk = tmp_path / "rollout-finish.jsonl"
+    finish_chunk.write_bytes(
+        line("session_meta", {"id": "s-diff"})
+        + line("event_msg", {"type": "item_completed", "turn_id": "t1", "completed_at_ms": 12000,
+                             "item": {"id": "m1", "type": "McpToolCall", "server": "srv", "tool": "ping"}})
+        + line("event_msg", {"type": "item_completed", "turn_id": "t1", "completed_at_ms": 15000,
+                             "item": {"id": "c1", "type": "CommandExecution", "command": ["sh", "pytest -q"]}})
+        # Historical completed-only non-tool / unknown items remain preserved.
+        + line("event_msg", {"type": "item_completed", "turn_id": "t1", "completed_at_ms": 16000,
+                             "item": {"id": "u1", "type": "UnknownFutureTool"}})
+    )
+
+    started = parse_codex_file(start_chunk)
+    assert [(i.item_id, i.status) for i in started.items] == [("c1", "running")]
+
+    finished = parse_codex_file(finish_chunk)
+
+    def run_order(name, batches):
+        store = TelemetryStore(tmp_path / f"{name}.db")
+        for batch in batches:
+            store.upsert_sessions(batch.sessions)
+            store.upsert_turns(batch.turns)
+            store.upsert_items(batch.items)
+        rows = [(r["item_id"], r["kind"], r["text"], r["tool_name"], r["status"], r["started_at"], r["completed_at"])
+                for r in store.items_for(["codex:s-diff"])]
+        store.close()
+        return rows
+
+    start_first = run_order("start-first", (started, finished))
+    finish_first = run_order("finish-first", (finished, started))
+    assert start_first == finish_first == [
+        ("c1", "run", "pytest -q", None, "completed", "1970-01-01T00:00:11.000000Z", "1970-01-01T00:00:15.000000Z"),
+        ("m1", "tool", "srv.ping", "srv.ping", "completed", None, "1970-01-01T00:00:12.000000Z"),
+        ("u1", "tool", "UnknownFutureTool", None, "completed", None, "1970-01-01T00:00:16.000000Z"),
+    ]

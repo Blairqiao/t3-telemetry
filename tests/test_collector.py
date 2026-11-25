@@ -287,3 +287,162 @@ def test_sync_resumes_claude_and_codex_reasoning_context(tmp_path):
         "claude-first": "high", "claude-appended": "high", "codex-appended": "medium",
     }
     store.close()
+
+
+def test_codex_split_transcript_fast_then_standard_and_interrupted_replay(tmp_path):
+    codex_dir = tmp_path / "codex"
+    codex_dir.mkdir(parents=True)
+    rollout = codex_dir / "rollout-split.jsonl"
+
+    lines = [
+        line({"type": "session_meta", "payload": {"id": "sess-1"}}),
+        line({"type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+        line({"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}}}),
+        line({"type": "token_usage_record", "timestamp": "2026-11-03T12:00:01Z",
+              "payload": {"response_id": "r1", "turn_id": "t1", "usage": {"input_tokens": 100, "output_tokens": 10}}}),
+        line({"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {"service_tier": "default"}}}),
+        line({"type": "token_usage_record", "timestamp": "2026-11-03T12:00:02Z",
+              "payload": {"response_id": "r2", "turn_id": "t2", "usage": {"input_tokens": 200, "output_tokens": 20}}}),
+    ]
+
+    # Fresh full import
+    rollout.write_text("".join(lines))
+    full_store = TelemetryStore(tmp_path / "full.db")
+    roots = SourceRoots(tmp_path / "claude", [codex_dir], [], tmp_path)
+    Collector(full_store, roots).sync()
+    full_rows = [
+        (r["event_id"], r["model"], r["input_tokens"], r["output_tokens"], r["turn_id"], r["speed"])
+        for r in full_store.all_steps()
+    ]
+    full_store.close()
+
+    # Split import with interrupted partial line and store restarts between chunks
+    split_path = tmp_path / "split.db"
+    rollout.write_text("".join(lines[:3]) + lines[3][:20])
+    s = TelemetryStore(split_path)
+    Collector(s, roots).sync()
+    s.close()
+
+    rollout.write_text("".join(lines[:5]))
+    s = TelemetryStore(split_path)
+    Collector(s, roots).sync()
+    s.close()
+
+    rollout.write_text("".join(lines))
+    s = TelemetryStore(split_path)
+    Collector(s, roots).sync()
+    split_rows = [
+        (r["event_id"], r["model"], r["input_tokens"], r["output_tokens"], r["turn_id"], r["speed"])
+        for r in s.all_steps()
+    ]
+    assert s.sessions_by_key()["codex:sess-1"].speed == "standard"
+    s.close()
+
+    assert split_rows == full_rows == [
+        ("r1", "gpt-5.4", 100, 10, "t1", "fast"),
+        ("r2", "gpt-5.4", 200, 20, "t2", "standard"),
+    ]
+
+
+def test_v7_migration_rereads_local_files_and_preserves_historical_session_without_source_file(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord
+
+    projects = tmp_path / "projects"
+    claude_file = projects / "proj" / "live.jsonl"
+    claude_file.parent.mkdir(parents=True)
+    claude_file.write_text(line({
+        "type": "assistant", "timestamp": "2026-11-03T12:00:00Z",
+        "message": {
+            "id": "m1", "model": "claude-opus-4-6",
+            "usage": {
+                "input_tokens": 10, "cache_creation_input_tokens": 500, "output_tokens": 5,
+                "speed": "fast", "cache_creation": {"ephemeral_1h_input_tokens": 400},
+            },
+        },
+    }))
+
+    store_path = tmp_path / "store.db"
+    roots = SourceRoots(projects, [], [], tmp_path)
+    store = TelemetryStore(store_path)
+    Collector(store, roots).sync()
+    # Add a historical session whose source file no longer exists on disk, then downgrade to v7.
+    store.upsert_sessions([SessionRecord("claude:gone", "claude", "gone", model="claude-opus-4-6")])
+    store.upsert_steps([StepRecord("claude:gone", "old1", "2026-10-01T00:00:00Z", model="claude-opus-4-6", input_tokens=99)])
+    with store.conn:
+        store.conn.execute("ALTER TABLE sessions DROP COLUMN speed")
+        store.conn.execute("ALTER TABLE steps DROP COLUMN speed")
+        store.conn.execute("ALTER TABLE steps DROP COLUMN cache_write_1h")
+        store.conn.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
+    store.close()
+
+    store = TelemetryStore(store_path)
+    first = Collector(store, roots).sync()
+    assert first.files_read == 1
+    second = Collector(store, roots).sync()
+    assert second.files_read == 0
+    by_id = {row["event_id"]: row for row in store.all_steps()}
+    assert (by_id["m1"]["speed"], by_id["m1"]["cache_write_1h"]) == ("fast", 400)
+    assert (by_id["old1"]["input_tokens"], by_id["old1"]["speed"], by_id["old1"]["cache_write_1h"]) == (99, None, 0)
+    store.close()
+
+
+def test_codex_interrupted_sync_after_tier_change_preserves_cursor_and_prior_tier(tmp_path, monkeypatch):
+    import sqlite3
+
+    codex_dir = tmp_path / "codex"
+    codex_dir.mkdir(parents=True)
+    rollout = codex_dir / "rollout-atomic.jsonl"
+
+    chunk1 = [
+        line({"type": "session_meta", "payload": {"id": "sess-atomic"}}),
+        line({"type": "turn_context", "payload": {"model": "gpt-5.4"}}),
+        line({"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {"service_tier": "priority"}}}),
+        line({"type": "token_usage_record", "timestamp": "2026-11-03T12:00:01Z",
+              "payload": {"response_id": "r1", "turn_id": "t1", "usage": {"input_tokens": 100, "output_tokens": 10}}}),
+    ]
+    chunk2 = [
+        # Intervening usage row before the tier change — must remain fast when resumed from chunk1's offset.
+        line({"type": "token_usage_record", "timestamp": "2026-11-03T12:00:02Z",
+              "payload": {"response_id": "r2", "turn_id": "t1", "usage": {"input_tokens": 150, "output_tokens": 15}}}),
+        line({"type": "event_msg", "payload": {"type": "thread_settings_applied", "thread_settings": {"service_tier": "default"}}}),
+        line({"type": "token_usage_record", "timestamp": "2026-11-03T12:00:03Z",
+              "payload": {"response_id": "r3", "turn_id": "t2", "usage": {"input_tokens": 200, "output_tokens": 20}}}),
+    ]
+
+    store_path = tmp_path / "atomic.db"
+    roots = SourceRoots(tmp_path / "claude", [codex_dir], [], tmp_path)
+
+    # First sync commits chunk1 with nonzero cursor and saved tier = "fast".
+    rollout.write_text("".join(chunk1))
+    store = TelemetryStore(store_path)
+    assert Collector(store, roots).sync().errors == 0
+    old_cursor = store.get_file(rollout)
+    assert old_cursor is not None and old_cursor[2] > 0
+    assert store.sessions_by_key()["codex:sess-atomic"].speed == "fast"
+
+    # Append chunk2 and fail immediately after _upsert_sessions inside commit_file_batch.
+    rollout.write_text("".join(chunk1 + chunk2))
+    real_upsert_steps = store._upsert_steps
+
+    def fail_once(records):
+        raise sqlite3.OperationalError("simulated interruption after session upsert")
+
+    monkeypatch.setattr(store, "_upsert_steps", fail_once)
+    failed = Collector(store, roots).sync()
+    assert failed.errors == 1
+    assert store.get_file(rollout) == old_cursor
+    assert store.sessions_by_key()["codex:sess-atomic"].speed == "fast"
+    assert [r["event_id"] for r in store.all_steps()] == ["r1"]
+    store.close()
+
+    # Reopen and resume from old nonzero cursor: r2 must still get "fast", r3 gets "standard".
+    store = TelemetryStore(store_path)
+    resumed = Collector(store, roots).sync()
+    assert resumed.errors == 0
+    assert [(r["event_id"], r["speed"]) for r in store.all_steps()] == [
+        ("r1", "fast"),
+        ("r2", "fast"),
+        ("r3", "standard"),
+    ]
+    assert store.sessions_by_key()["codex:sess-atomic"].speed == "standard"
+    store.close()

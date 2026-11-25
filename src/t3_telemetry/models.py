@@ -6,6 +6,40 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+SPEED_TIERS: tuple[str, ...] = ("standard", "fast", "ultrafast")
+
+_SPEED_ALIASES: dict[str, str] = {
+    "default": "standard",
+    "standard": "standard",
+    "fast": "fast",
+    "priority": "fast",
+    "ultrafast": "ultrafast",
+    "ultra_fast": "ultrafast",
+    "ultra-fast": "ultrafast",
+}
+
+
+def normalize_speed(raw: object) -> str | None:
+    """Return a normalized service tier (standard, fast, ultrafast), or None."""
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip().lower()
+    return _SPEED_ALIASES.get(key) if key else None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestUsage:
+    """One native request's token usage and billing tier before grouping."""
+
+    model: str | None = None
+    timestamp: str | None = None
+    input: int = 0
+    cache_read: int = 0
+    cache_write: int = 0
+    output: int = 0
+    speed: str | None = None
+    cache_write_1h: int = 0
+
 
 @dataclass(slots=True)
 class ToolCallDetail:
@@ -77,6 +111,7 @@ class ModelStep:
     turn_key: str | None = None
     user_turn_index: int | None = None
     reasoning_level: str | None = None
+    usage_parts: tuple[RequestUsage, ...] | None = None
 
     @property
     def kind(self) -> str:
@@ -114,6 +149,7 @@ class ModelStep:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        data.pop("usage_parts", None)
         data["kind"] = self.activity_kind
         data["total_tokens"] = self.total_tokens
         data["new_input_tokens"] = self.new_input_tokens
@@ -198,6 +234,10 @@ class ProviderRunRecord:
     completed_at: str | None
     model: str | None = None
     thinking_level: str | None = None
+    speed: str | None = None
+    speed_conflict: bool = False
+    root_node_id: str | None = None
+    active_attempt_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -225,6 +265,11 @@ class ProviderTurnRecord:
     usage_status: str = "unavailable"
     usage_provenance: str = "unavailable"
     node_id: str | None = None
+    model: str | None = None
+    speed: str | None = None
+    run_id: str | None = None
+    speed_conflict: bool = False
+    run_attempt_id: str | None = None
 
 
 @dataclass(slots=True)

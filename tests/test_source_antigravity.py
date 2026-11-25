@@ -253,3 +253,47 @@ def test_reasoning_level_and_user_turns_keep_step_turn_ids(tmp_path):
     conv.steps = []
     empty_result = parse_antigravity_conversation("native", tmp_path, reader=lambda *_: conv)
     assert empty_result.sessions[0].reasoning_level == "high"
+
+
+def test_antigravity_uses_standard_speed_and_model_step_usage_parts_default(tmp_path):
+    from t3_telemetry.models import RequestUsage
+
+    native_step = ModelStep(step_index=1, started_at="2026-11-03T22:08:01Z", input_tokens=50, output_tokens=10)
+    assert native_step.usage_parts is None
+    assert "usage_parts" not in native_step.to_dict()
+    part = RequestUsage("gemini-4-neon", "2026-11-03T22:08:01Z", 50, 0, 0, 10, "standard", 0)
+    assert (part.model, part.speed, part.cache_write_1h) == ("gemini-4-neon", "standard", 0)
+    native_step_with_parts = ModelStep(step_index=1, started_at="2026-11-03T22:08:01Z", usage_parts=(part,))
+    assert "usage_parts" not in native_step_with_parts.to_dict()
+
+    conv = ConversationTelemetry("native", steps=[native_step], model_name="gemini-4-neon")
+    result = parse_antigravity_conversation("native", tmp_path, reader=lambda *_: conv)
+    assert result.steps[0].speed == "standard"
+    assert result.steps[0].cache_write_1h == 0
+    assert result.sessions[0].speed == "standard"
+
+
+def test_antigravity_persists_turn_status_and_keeps_tool_details_completed_only(tmp_path):
+    steps = [
+        ModelStep(
+            step_index=1,
+            status="completed",
+            started_at="2026-11-03T22:08:01Z",
+            completed_at="2026-11-03T22:08:02Z",
+            tool_details=[ToolCallDetail(name="run_command", fields={"command": "pytest"})],
+        ),
+        ModelStep(
+            step_index=2,
+            status="failed",
+            started_at="2026-11-03T22:08:03Z",
+            completed_at="2026-11-03T22:08:04Z",
+        ),
+    ]
+    conv = ConversationTelemetry("native-status", steps=steps, model_name="gemini-4-neon")
+    result = parse_antigravity_conversation("native-status", tmp_path, reader=lambda *_: conv)
+    assert [(t.turn_id, t.status, t.started_at, t.completed_at) for t in result.turns] == [
+        ("step:1", "completed", "2026-11-03T22:08:01.000000Z", "2026-11-03T22:08:02.000000Z"),
+        ("step:2", "failed", "2026-11-03T22:08:03.000000Z", "2026-11-03T22:08:04.000000Z"),
+    ]
+    assert len(result.items) == 1
+    assert (result.items[0].status, result.items[0].started_at, result.items[0].completed_at) == ("completed", None, None)
