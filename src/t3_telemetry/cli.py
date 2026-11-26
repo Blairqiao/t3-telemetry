@@ -444,6 +444,7 @@ def run_live_loop(
     cached_live_index: Mapping[str, LiveActivity] = MappingProxyType({})
     live_version = 0
     live_index_valid = False
+    live_index_expiry: datetime | None = None
     last_t3_stamp: tuple[int, int, int, int] | None = None
     last_store_stamp: tuple[int, int, int, int] | None = None
     last_frame_now: datetime = datetime.now().astimezone()
@@ -493,18 +494,33 @@ def run_live_loop(
             collector.sync(snapshot)
             store_stamp = sqlite_file_stamp(store_path)
         store_changed = store_stamp != last_store_stamp
-        if (not t3_changed and not store_changed and store_stamp is not None and live_index_valid
+        live_index_expired = (
+            frame_now < last_frame_now
+            or (live_index_expiry is not None and frame_now >= live_index_expiry)
+        )
+        next_expiry = live_index_expiry
+
+        def note_expiry(expiry: datetime) -> None:
+            nonlocal next_expiry
+            if next_expiry is None or expiry < next_expiry:
+                next_expiry = expiry
+
+        if (not t3_changed and not store_changed and store_stamp is not None
+                and live_index_valid and not live_index_expired
                 and build_live_index is _DEFAULT_BUILD_LIVE_INDEX):
             live_index, is_syncing = cached_live_index, syncing
         else:
+            next_expiry = None
             with live_reader() as reader:
                 try:
-                    live_index = build_live_index(reader, snapshot, now=frame_now)
+                    expiry_callback = {"expires_at": note_expiry} if build_live_index is _DEFAULT_BUILD_LIVE_INDEX else {}
+                    live_index = build_live_index(reader, snapshot, now=frame_now, **expiry_callback)
                 except Exception:
                     live_index = None  # Keep the last complete index on screen and retry.
                 is_syncing = reader.get_meta("last_sync_at") is None
         limit_rows = limits_reader.read() if refresh_limits else None
-        return frame_now, snapshot, live_index, limit_rows, is_syncing, t3_stamp, store_stamp, t3_changed, store_changed
+        return (frame_now, snapshot, live_index, limit_rows, is_syncing, t3_stamp, store_stamp,
+                t3_changed, store_changed, live_index_expired, next_expiry)
 
     def sync_period_selection(nav):
         nonlocal pending_period, period_usage, displayed_period_key
@@ -679,10 +695,13 @@ def run_live_loop(
                             completed, pending_refresh = pending_refresh, None
                             poller_version, data = completed.result()
                         (frame_now, snapshot, new_live, new_limits, syncing,
-                         t3_stamp, store_stamp, t3_changed, store_changed) = data
+                         t3_stamp, store_stamp, t3_changed, store_changed,
+                         live_index_expired, next_expiry) = data
                         last_t3_stamp, last_store_stamp = t3_stamp, store_stamp
                         last_frame_now = frame_now
                         live_index_valid = new_live is not None
+                        if live_index_valid:
+                            live_index_expiry = next_expiry
                         if new_live is not None and new_live != cached_live_index:
                             cached_live_index = MappingProxyType(new_live)
                             live_version += 1
@@ -694,7 +713,12 @@ def run_live_loop(
                             if _usage_cache is None or (
                                 t3_stamp is not None and store_stamp is not None and isinstance(usage_cache, UsageCache)
                             ):
-                                usage = usage_cache.get(t3_dir, snapshot, version=(t3_stamp, store_stamp))
+                                # Calendar totals change at midnight. A visible rolling window
+                                # moves each minute even while the databases stay unchanged.
+                                nav = browser.navigation
+                                rolling_minute = int(frame_now.timestamp() // 60) if nav.window_mode == "rolling" else None
+                                usage_version = (t3_stamp, store_stamp, frame_now.date(), frame_now.tzinfo, rolling_minute)
+                                usage = usage_cache.get(t3_dir, snapshot, version=usage_version)
                             else:
                                 usage = usage_cache.get(t3_dir, snapshot)
                             if browser.navigation.quota_view and not browser.navigation.stack:
@@ -704,12 +728,12 @@ def run_live_loop(
                             reasoning = refresh_reasoning(browser.navigation)
                             sync_period_selection(browser.navigation)
                             quota_effort = refresh_quota_effort(browser.navigation)
+                        rebuild_tree = t3_changed or store_changed or live_index_expired or cached_snapshot is None
                         cached_snapshot = snapshot
                         if new_limits is not None:
                             limits_version = poller_version
                             limits = new_limits
                             last_limits_read = now
-                        rebuild_tree = t3_changed or store_changed or cached_node is None
                         if rebuild_tree:
                             tree_node_cache.clear()
                             cached_roots = [
