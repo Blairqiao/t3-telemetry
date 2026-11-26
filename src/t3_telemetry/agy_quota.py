@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import tomllib
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -68,6 +69,32 @@ def is_display_asleep() -> bool:
         return False
     try:
         return bool(_cg_lib.CGDisplayIsAsleep(_cg_lib.CGMainDisplayID()))
+    except Exception:
+        return False
+
+
+_iokit_lib: object | None = None
+_iokit_loaded = False
+
+
+def is_on_battery() -> bool:
+    """Return whether macOS reports a battery power estimate."""
+    if sys.platform != "darwin":
+        return False
+    global _iokit_lib, _iokit_loaded
+    if not _iokit_loaded:
+        _iokit_loaded = True
+        try:
+            path = ctypes.util.find_library("IOKit")
+            if path:
+                lib = ctypes.cdll.LoadLibrary(path)
+                lib.IOPSGetTimeRemainingEstimate.restype = ctypes.c_double
+                lib.IOPSGetTimeRemainingEstimate.argtypes = []
+                _iokit_lib = lib
+        except Exception:
+            _iokit_lib = None
+    try:
+        return _iokit_lib is not None and bool(_iokit_lib.IOPSGetTimeRemainingEstimate() != -2.0)
     except Exception:
         return False
 
@@ -337,7 +364,9 @@ class AgyQuotaPoller:
                  live: dict | None = None,
                  on_result: Callable[[str, Observation], None] | None = None,
                  display_asleep: Callable[[], bool] | None = None,
-                 sleep_check_interval: float | None = None):
+                 sleep_check_interval: float | None = None,
+                 unfocused_interval: float = 300.0, idle_interval: float = 300.0,
+                 battery_multiplier: float = 2.0, on_battery: Callable[[], bool] | None = None):
         self.t3_dir = Path(t3_dir)
         self.client = client if client is not None else AgyQuotaClient(self.t3_dir)
         self.live = dict(live or {})
@@ -348,7 +377,15 @@ class AgyQuotaPoller:
             sleep_check_interval if sleep_check_interval is not None
             else min(SLEEP_CHECK_INTERVAL, interval)
         )
-        self._lock = threading.Lock()
+        self.unfocused_interval = unfocused_interval
+        self.idle_interval = idle_interval
+        self.battery_multiplier = battery_multiplier
+        self._on_battery = on_battery
+        self._focused = True
+        self._active = True
+        self._last_poll_at: float | None = None
+        self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._results: dict[str, AgyResult] = {}
         self._version = 0
         self._stop = threading.Event()
@@ -401,6 +438,37 @@ class AgyQuotaPoller:
         except Exception:
             return False
 
+    def _is_on_battery(self) -> bool:
+        try:
+            return bool((self._on_battery or is_on_battery)())
+        except Exception:
+            return False
+
+    def effective_interval(self) -> float:
+        with self._lock:
+            base = self.interval
+            if not self._focused:
+                base = max(base, self.unfocused_interval)
+            if not self._active:
+                base = max(base, self.idle_interval)
+            if self._is_on_battery():
+                base *= max(1.0, self.battery_multiplier)
+            return max(self.interval, base)
+
+    def set_focused(self, focused: bool) -> None:
+        with self._condition:
+            was_focused = self._focused
+            self._focused = focused
+            if focused and not was_focused:
+                self._condition.notify_all()
+
+    def set_active(self, active: bool) -> None:
+        with self._condition:
+            was_active = self._active
+            self._active = active
+            if active and not was_active:
+                self._condition.notify_all()
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -412,13 +480,20 @@ class AgyQuotaPoller:
                         break
                     continue
                 self.poll_once()
-                if self._stop.wait(self.interval):
-                    break
+                with self._condition:
+                    self._last_poll_at = time.monotonic()
+                    while not self._stop.is_set():
+                        remaining = self.effective_interval() - (time.monotonic() - self._last_poll_at)
+                        if remaining <= 0:
+                            break
+                        self._condition.wait(remaining)
         self._thread = threading.Thread(target=run, name="agy-quota", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._condition:
+            self._stop.set()
+            self._condition.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=1.0)
 
