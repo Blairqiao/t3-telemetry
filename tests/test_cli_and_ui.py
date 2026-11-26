@@ -1,3 +1,4 @@
+from contextlib import closing
 import sys
 import io
 import json
@@ -20,6 +21,7 @@ from t3_telemetry.ui import (
     build_sessions_table,
 )
 from t3_telemetry.cli import _browser_frame, build_parser, main, run_live_loop
+from t3_telemetry.store import TelemetryStore
 from t3_telemetry.tui import NavigationState, ScreenState, TerminalAdapter
 
 
@@ -4065,6 +4067,102 @@ def test_live_loop_skips_unchanged_db_reads(synthetic_t3_dir, monkeypatch):
 
     assert t3_reads == [db_path, db_path]
     assert live_reads == [0, 3 * args.interval, 4 * args.interval]
+
+
+def test_live_loop_rechecks_native_activity_at_expiry_without_database_writes(synthetic_t3_dir, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from t3_telemetry import cli, live_activity
+    from t3_telemetry.store import SessionRecord, TurnRecord, utc_iso
+
+    args = _live_loop_args(synthetic_t3_dir)
+    now = 0.0
+    started_at = datetime.now(timezone.utc) - timedelta(seconds=live_activity.STALE_RUNNING_SECONDS - 1)
+    started_ts = utc_iso(started_at)
+    with closing(TelemetryStore(args.store)) as store:
+        store.upsert_sessions([SessionRecord("codex:unfinished", "codex", "unfinished", last_ts=started_ts)])
+        store.upsert_turns([TurnRecord("codex:unfinished", "turn:1", started_at=started_ts, status="running")])
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = started_at + timedelta(seconds=live_activity.STALE_RUNNING_SECONDS - 1 + now)
+            return current.astimezone(tz)
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now += args.interval
+            return None
+
+    active = []
+
+    class Poller:
+        version = 0
+
+        def result(self, *_):
+            return None
+
+        def set_active(self, running):
+            active.append(running)
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    run_live_loop(args, _clock=lambda: now, _max_iterations=3, _live_cls=CaptureLive,
+                  _adapter=Adapter([]), _agy_poller=Poller())
+
+    assert active == [True, True, False]
+
+
+@pytest.mark.parametrize(
+    "window_mode,ticks,refreshes",
+    [
+        ("calendar", [1, 30, 31], [0, 30]),
+        ("rolling", [1, 30, 31, 90, 91], [0, 30, 90]),
+    ],
+)
+def test_live_usage_refreshes_on_time_boundaries_without_database_writes(
+    synthetic_t3_dir, monkeypatch, window_mode, ticks, refreshes,
+):
+    from datetime import datetime, timedelta
+
+    from t3_telemetry import cli
+    from t3_telemetry.usage import UsageCache, build_store_usage_report
+
+    args = _live_loop_args(synthetic_t3_dir)
+    now = 0.0
+    started_at = datetime(2026, 11, 24, 23, 59, 30).astimezone()
+    stamps = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started_at + timedelta(seconds=now)
+
+    class Browser(cli.TelemetryBrowser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.navigation.window_mode = window_mode
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now = self.actions.pop(0)
+            return None
+
+    def read_usage(*_):
+        stamps.append(now)
+        with closing(TelemetryStore(args.store, read_only=True)) as store:
+            return build_store_usage_report(store, Clock.now())
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(cli, "TelemetryBrowser", Browser)
+    run_live_loop(args, _clock=lambda: now, _max_iterations=len(ticks) + 1,
+                  _live_cls=CaptureLive, _adapter=Adapter(ticks), _usage_cache=UsageCache(reader=read_usage))
+
+    assert stamps == refreshes
 
 
 def test_live_loop_sleeps_to_deadline_without_50ms_cap(synthetic_t3_dir, monkeypatch):
