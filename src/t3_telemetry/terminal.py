@@ -44,6 +44,8 @@ class PosixTerminalAdapter(TerminalAdapter):
         self._selector: selectors.DefaultSelector | None = None
         self._wake_r: int | None = None
         self._wake_w: int | None = None
+        # SIGWINCH can call wake() while the main thread already holds this lock.
+        self._wake_lock = threading.RLock()
         self._prev_sigwinch: Any = None
         self._sigwinch_installed: bool = False
 
@@ -65,9 +67,10 @@ class PosixTerminalAdapter(TerminalAdapter):
                 os.write(self.fd, b"\x1b[?1004h")
             except OSError:
                 pass
-            self._wake_r, self._wake_w = os.pipe()
-            os.set_blocking(self._wake_r, False)
-            os.set_blocking(self._wake_w, False)
+            with self._wake_lock:
+                self._wake_r, self._wake_w = os.pipe()
+                os.set_blocking(self._wake_r, False)
+                os.set_blocking(self._wake_w, False)
             self._selector = selectors.DefaultSelector()
             self._selector.register(self.fd, selectors.EVENT_READ)
             self._selector.register(self._wake_r, selectors.EVENT_READ)
@@ -83,11 +86,12 @@ class PosixTerminalAdapter(TerminalAdapter):
             self.saved = None
 
     def wake(self) -> None:
-        if self._wake_w is not None:
-            try:
-                os.write(self._wake_w, b"\x00")
-            except (BlockingIOError, OSError, ValueError):
-                pass
+        with self._wake_lock:
+            if self._wake_w is not None:
+                try:
+                    os.write(self._wake_w, b"\x00")
+                except OSError:
+                    pass
 
     def end(self) -> None:
         if self._sigwinch_installed and threading.current_thread() is threading.main_thread():
@@ -115,14 +119,15 @@ class PosixTerminalAdapter(TerminalAdapter):
             except OSError:
                 pass
             self._selector = None
-        for name in ("_wake_r", "_wake_w"):
-            fd = getattr(self, name)
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                setattr(self, name, None)
+        with self._wake_lock:
+            wake_r, wake_w = self._wake_r, self._wake_w
+            self._wake_r = self._wake_w = None
+            for fd in (wake_w, wake_r):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
     def size(self) -> tuple[int, int]:
         s = shutil.get_terminal_size((80, 24))

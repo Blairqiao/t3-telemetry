@@ -60,13 +60,13 @@ class Collector:
         self.agy_cli_dir = agy_cli_dir or (cli if cli in native else next(iter(native), None))
         self.agy_name_dirs = list(dict.fromkeys(([self.agy_cli_dir] if self.agy_cli_dir else []) + native))
 
-    def _name_agy_cli_sessions(self) -> None:
-        """Copy agy CLI and Antigravity app titles and workspaces onto stored sessions that have neither."""
+    def _name_agy_cli_sessions(self) -> bool:
+        """Return whether missing Antigravity session titles or workspaces were filled."""
         names: dict[str, tuple[str | None, str | None]] = {}
         for folder in reversed(self.agy_name_dirs):  # the CLI index wins on a shared ID
             names.update(read_agy_cli_names(folder))
         if not names:
-            return
+            return False
         updates = [
             SessionRecord(session.session_key, session.provider, session.native_id, title=title, cwd=cwd)
             for session in self.store.sessions()
@@ -76,6 +76,7 @@ class Collector:
         ]
         if updates:
             self.store.upsert_sessions(updates)
+        return bool(updates)
 
     def sync(self, snapshot: T3StateSnapshot | None = None,
              progress: Callable[[int, int], None] | None = None) -> SyncStats:
@@ -128,6 +129,8 @@ class Collector:
                 else:
                     result = parse_antigravity_conversation(path.stem, self.roots.t3_dir, reader=self.reader)
                 self.store.commit_file_batch(path, provider, size, mtime, result)
+                # Binding inference and step backfill also depend on the stored native data.
+                self._last_mirrored_snapshot = None
                 models.update((s.session_key, s.model) for s in result.sessions if s.model is not None)
                 reasoning_levels.update(
                     (s.session_key, s.reasoning_level) for s in result.sessions if s.reasoning_level is not None
@@ -144,10 +147,15 @@ class Collector:
         for root in self.roots.antigravity_dirs:
             resolved = root.resolve()
             if resolved.is_relative_to(t3_providers):
-                self.store.mark_origin_under(root, "t3")
+                origin = "t3"
             elif self.agy_cli_dir is None or root.parent == self.agy_cli_dir:
-                self.store.mark_origin_under(root, "cli")
-        self._name_agy_cli_sessions()
+                origin = "cli"
+            else:
+                continue
+            if self.store.mark_origin_under(root, origin):
+                stats.wrote_data = True
+        if self._name_agy_cli_sessions():
+            stats.wrote_data = True
         if snapshot is not None and snapshot is not self._last_mirrored_snapshot:
             mirror_t3_graph(self.store, snapshot)
             self._last_mirrored_snapshot = snapshot
