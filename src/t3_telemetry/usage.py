@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time as clock_time
 from pathlib import Path
+from typing import Any
 
 from .aggregator import snapshot_thread_status
 from .db_t3 import T3StateSnapshot
@@ -988,10 +989,10 @@ def _default_usage_reader(*_args: object, **_kwargs: object) -> UsageReport:
 
 
 class UsageCache:
-    """Rebuild the usage report at most every ``max_age`` seconds.
+    """Reuse reports until their version changes, or for ``max_age`` without a version.
 
-    A failed read is also held for ``max_age`` so a broken database is not re-read on
-    every poll. With ``background=True``, refreshes run on a daemon thread and
+    A failed read for the same version is retried after ``max_age``. With
+    ``background=True``, refreshes run on a daemon thread and
     ``get`` returns the previous report, if any, until it finishes.
     """
 
@@ -1006,39 +1007,49 @@ class UsageCache:
         self.built_at: float | None = None  # time of the last attempt, successful or not
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
+        self._last_version: Any = None
+        self._last_attempted_version: Any = None
 
-    def get(self, t3_dir: Path, snapshot: T3StateSnapshot, force: bool = False) -> UsageReport | None:
+    def get(self, t3_dir: Path, snapshot: T3StateSnapshot, force: bool = False, *,
+            version: Any = None) -> UsageReport | None:
         with self._lock:
-            stale = force or self.built_at is None or self.clock() - self.built_at >= self.max_age
-        if stale:
+            if not force:
+                if version is not None and self.report is not None and self._last_version == version:
+                    return self.report
+                version_changed = version is not None and self._last_attempted_version != version
+                if not version_changed and self.built_at is not None and self.clock() - self.built_at < self.max_age:
+                    return self.report
             if self.background:
-                self._start_worker(t3_dir, snapshot)
-            else:
-                self._refresh(t3_dir, snapshot)
+                self._start_worker(t3_dir, snapshot, version)
+                return self.report
+        self._refresh(t3_dir, snapshot, version)
         with self._lock:
             return self.report
 
-    def _refresh(self, t3_dir: Path, snapshot: T3StateSnapshot) -> None:
+    def _refresh(self, t3_dir: Path, snapshot: T3StateSnapshot, version: Any = None) -> None:
         try:
             report = self.reader(t3_dir, snapshot)
         except (sqlite3.Error, OSError):
             report = None
         with self._lock:
             self.built_at = self.clock()
+            self._last_attempted_version = version
             if report is not None:
                 self.report = report
+                self._last_version = version
 
-    def _start_worker(self, t3_dir: Path, snapshot: T3StateSnapshot) -> None:
+    def _start_worker(self, t3_dir: Path, snapshot: T3StateSnapshot, version: Any = None) -> None:
         if self._worker is not None and self._worker.is_alive():
             return
 
         def run() -> None:
             try:
-                self._refresh(t3_dir, snapshot)
+                self._refresh(t3_dir, snapshot, version)
             except Exception:
                 # A traceback on stderr would corrupt the live screen; keep the old report.
                 with self._lock:
                     self.built_at = self.clock()
+                    self._last_attempted_version = version
 
         self._worker = threading.Thread(target=run, name="usage-refresh", daemon=True)
         self._worker.start()

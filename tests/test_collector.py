@@ -175,6 +175,15 @@ def test_antigravity_origin_and_cli_names(tmp_path):
     assert (sessions["antigravity:titled"].title, sessions["antigravity:titled"].cwd) == ("Refactor the parser", "/work/app")
     assert (sessions["antigravity:folder-only"].title, sessions["antigravity:folder-only"].cwd) == (None, "/work/my tool")
     assert (sessions["antigravity:bare"].title, sessions["antigravity:bare"].cwd) == (None, None)
+
+    with sqlite3.connect(cli_dir / "conversation_summaries.db") as index:
+        index.execute("UPDATE conversation_summaries SET title=? WHERE conversation_id=?",
+                      ("Late title", "bare"))
+    stats = collector.sync()
+    assert stats.files_read == 0
+    assert stats.wrote_data
+    assert store.sessions_by_key()["antigravity:bare"].title == "Late title"
+    assert not collector.sync().wrote_data
     store.close()
 
 
@@ -446,3 +455,56 @@ def test_codex_interrupted_sync_after_tier_change_preserves_cursor_and_prior_tie
     ]
     assert store.sessions_by_key()["codex:sess-atomic"].speed == "standard"
     store.close()
+
+
+def test_sync_avoids_noop_writes(tmp_path):
+    from t3_telemetry.db_t3 import T3StateSnapshot, sqlite_file_stamp
+    projects = tmp_path / "projects"
+    session = projects / "project" / "session.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text(line(assistant("a")))
+    db = tmp_path / "store.db"
+    store = TelemetryStore(db)
+    collector = Collector(store, SourceRoots(projects, [], [], tmp_path))
+    snapshot = T3StateSnapshot()
+    assert collector.sync(snapshot).wrote_data
+    stamp = sqlite_file_stamp(db)
+    assert not collector.sync(snapshot).wrote_data
+    assert sqlite_file_stamp(db) == stamp
+    new_snapshot = T3StateSnapshot()
+    assert collector.sync(new_snapshot).wrote_data
+    session.write_text(line(assistant("a")) + line(assistant("b")))
+    assert collector.sync(new_snapshot).wrote_data
+    store.close()
+
+
+def test_sync_backfills_new_steps_with_same_snapshot(tmp_path):
+    from t3_telemetry.db_t3 import T3StateSnapshot
+    from t3_telemetry.models import AppThreadRecord, ProviderThreadRecord
+
+    projects = tmp_path / "projects"
+    session = projects / "project" / "session.jsonl"
+    session.parent.mkdir(parents=True)
+    snapshot = T3StateSnapshot()
+    snapshot.threads["app"] = AppThreadRecord(
+        thread_id="app", project_id="project", title="App thread",
+        default_provider="claudeAgent", provider_instance_id="claudeAgent",
+        model=None, thinking_level="high", active_provider_thread_id="provider",
+        parent_thread_id=None, root_thread_id="app", relationship_to_parent=None,
+        created_at=None, updated_at=None,
+    )
+    snapshot.provider_threads["provider"] = ProviderThreadRecord(
+        provider_thread_id="provider", thread_id="app", driver="claudeAgent",
+        provider_instance_id="claudeAgent", native_id="session", status="idle",
+    )
+
+    store = TelemetryStore(tmp_path / "store.db")
+    try:
+        collector = Collector(store, SourceRoots(projects, [], [], tmp_path))
+        collector.sync(snapshot)
+        session.write_text(line(assistant("late")))
+        assert collector.sync(snapshot).files_read == 1
+        assert store.steps_for(["claude:session"])[0]["reasoning_level"] == "high"
+        assert not collector.sync(snapshot).wrote_data
+    finally:
+        store.close()

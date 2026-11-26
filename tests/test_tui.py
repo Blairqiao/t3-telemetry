@@ -3443,3 +3443,66 @@ def test_browser_frame_threads_live_index_through_every_screen_and_alias():
     assert "● 2 running" in counts["all"]
     assert "● 1 running" in counts["claude"] and "● 1 running" in counts["codex"]
     assert "running" not in counts["antigravity"]
+
+
+def test_focus_events_and_terminal_lifecycle():
+    import signal
+
+    master, slave = pty.openpty()
+    class Stream:
+        def fileno(self):
+            return slave
+    adapter = PosixTerminalAdapter(Stream())
+    previous_handler = signal.getsignal(signal.SIGWINCH)
+    try:
+        os.set_blocking(master, False)
+        adapter.begin()
+        assert os.read(master, 100) == b"\x1b[?1004h"
+        selector = adapter._selector
+        os.write(master, b"\x1b[I\x1b[O")
+        assert adapter.read_key(0.2) == "FOCUS_IN"
+        assert adapter.read_key(0.2) == "FOCUS_OUT"
+        assert adapter._selector is selector
+        signal.raise_signal(signal.SIGWINCH)
+        assert any(key.fileobj == adapter._wake_r for key, _ in selector.select(0.2))
+        assert adapter.read_key(0.2) is None
+        adapter.end()
+        assert signal.getsignal(signal.SIGWINCH) == previous_handler
+        assert os.read(master, 100) == b"\x1b[?1004l"
+    finally:
+        adapter.end()
+        os.close(master)
+        os.close(slave)
+
+
+def test_wake_interrupts_read():
+    import threading
+    master, slave = pty.openpty()
+    class Stream:
+        def fileno(self):
+            return slave
+    adapter = PosixTerminalAdapter(Stream())
+    try:
+        adapter.begin()
+        result = []
+        thread = threading.Thread(target=lambda: result.append(adapter.read_key(2.0)))
+        thread.start()
+        time.sleep(0.02)
+        start = time.monotonic()
+        adapter.wake()
+        thread.join(0.2)
+        assert not thread.is_alive()
+        assert time.monotonic() - start < 0.2
+        assert result == [None]
+    finally:
+        adapter.end()
+        os.close(master)
+        os.close(slave)
+
+
+def test_focus_preserves_notice():
+    browser = TelemetryBrowser(TerminalAdapter())
+    browser.navigation.notice = "notice"
+    for key in ("FOCUS_IN", "FOCUS_OUT"):
+        assert browser.handle_key(key) is True
+        assert browser.navigation.notice == "notice"
