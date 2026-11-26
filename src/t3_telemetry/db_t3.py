@@ -31,6 +31,20 @@ def _usage_counts(usage: dict) -> tuple[int, int, int, int, int]:
     return uncached, cache_read, cache_creation, output, thinking
 
 
+def sqlite_file_stamp(db_path: Path | str) -> tuple[int, int, int, int] | None:
+    """Return the main database and WAL modification stamps."""
+    try:
+        main = Path(db_path).stat()
+    except OSError:
+        return None
+    try:
+        wal = Path(f"{db_path}-wal").stat()
+        wal_stamp = (wal.st_mtime_ns, wal.st_size)
+    except OSError:
+        wal_stamp = (0, 0)
+    return (main.st_mtime_ns, main.st_size, *wal_stamp)
+
+
 def connect_readonly_sqlite(db_path: Path | str) -> sqlite3.Connection:
     """Open a read-only SQLite connection using URI mode."""
     resolved = Path(db_path).resolve()

@@ -42,12 +42,14 @@ class SyncStats:
     files_read: int = 0
     steps_written: int = 0
     errors: int = 0
+    wrote_data: bool = False
 
 
 class Collector:
     def __init__(self, store: TelemetryStore, roots: SourceRoots, reader: Callable = read_agy_conversation,
                  agy_cli_dir: Path | None = None):
         self.store = store
+        self._last_mirrored_snapshot: T3StateSnapshot | None = None
         self.roots = roots
         self.reader = reader
         # Folders outside T3 that keep their own conversation_summaries.db index of titles.
@@ -132,6 +134,7 @@ class Collector:
                 )
                 speeds.update((s.session_key, s.speed) for s in result.sessions if s.speed is not None)
                 stats.files_read += 1
+                stats.wrote_data = True
                 stats.steps_written += len(result.steps)
             except (OSError, sqlite3.Error, ValueError, json.JSONDecodeError):
                 stats.errors += 1
@@ -145,11 +148,15 @@ class Collector:
             elif self.agy_cli_dir is None or root.parent == self.agy_cli_dir:
                 self.store.mark_origin_under(root, "cli")
         self._name_agy_cli_sessions()
-        if snapshot is not None:
+        if snapshot is not None and snapshot is not self._last_mirrored_snapshot:
             mirror_t3_graph(self.store, snapshot)
+            self._last_mirrored_snapshot = snapshot
+            stats.wrote_data = True
         try:
-            ingest_quota_files(self.store, self.roots.t3_dir, self.roots.codex_dirs)
+            if ingest_quota_files(self.store, self.roots.t3_dir, self.roots.codex_dirs) > 0:
+                stats.wrote_data = True
         except (OSError, sqlite3.Error):
             stats.errors += 1
-        self.store.set_meta("last_sync_at", utc_iso(datetime.now(timezone.utc)))
+        if stats.wrote_data or self.store.get_meta("last_sync_at") is None:
+            self.store.set_meta("last_sync_at", utc_iso(datetime.now(timezone.utc)))
         return stats

@@ -446,3 +446,24 @@ def test_codex_interrupted_sync_after_tier_change_preserves_cursor_and_prior_tie
     ]
     assert store.sessions_by_key()["codex:sess-atomic"].speed == "standard"
     store.close()
+
+
+def test_sync_avoids_noop_writes(tmp_path):
+    from t3_telemetry.db_t3 import T3StateSnapshot, sqlite_file_stamp
+    projects = tmp_path / "projects"
+    session = projects / "project" / "session.jsonl"
+    session.parent.mkdir(parents=True)
+    session.write_text(line(assistant("a")))
+    db = tmp_path / "store.db"
+    store = TelemetryStore(db)
+    collector = Collector(store, SourceRoots(projects, [], [], tmp_path))
+    snapshot = T3StateSnapshot()
+    assert collector.sync(snapshot).wrote_data
+    stamp = sqlite_file_stamp(db)
+    assert not collector.sync(snapshot).wrote_data
+    assert sqlite_file_stamp(db) == stamp
+    new_snapshot = T3StateSnapshot()
+    assert collector.sync(new_snapshot).wrote_data
+    session.write_text(line(assistant("a")) + line(assistant("b")))
+    assert collector.sync(new_snapshot).wrote_data
+    store.close()

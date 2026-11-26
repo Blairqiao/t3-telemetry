@@ -622,3 +622,17 @@ def test_read_t3_state_links_turns_to_runs_via_attempts_and_nodes(tmp_path):
         ("t1", "r-att", "att:1", "node:att"),
         ("t2", "r-node", None, "node:only"),
     ]
+
+
+def test_sqlite_file_stamp_tracks_main_and_wal(tmp_path):
+    from t3_telemetry.db_t3 import sqlite_file_stamp
+    db = tmp_path / "state.db"
+    assert sqlite_file_stamp(db) is None
+    db.write_bytes(b"main")
+    first = sqlite_file_stamp(db)
+    assert first[1:] == (4, 0, 0)
+    db.write_bytes(b"main updated")
+    second = sqlite_file_stamp(db)
+    assert second != first
+    (tmp_path / "state.db-wal").write_bytes(b"wal")
+    assert sqlite_file_stamp(db)[-1] == 3
