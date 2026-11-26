@@ -353,6 +353,73 @@ def test_magnitude_text_unit_colored():
     assert [(s.start, s.end, s.style) for s in approx.spans] == [(0, 3, "bold"), (3, 4, "bold #ffd75f")]
 
 
+def test_magnitude_text_is_total_and_cache_read_subdued():
+    # is_total=True for $ amounts: bold bright_green
+    usd_tot = magnitude_text("$12.50", is_total=True)
+    assert usd_tot.plain == "$12.50"
+    assert [(s.start, s.end, s.style) for s in usd_tot.spans] == [(0, 6, "bold bright_green")]
+
+    # is_total=True for millions/billions: digits bold bright_white, unit bold bright_cyan
+    m_tot = magnitude_text("14.2M", is_total=True)
+    assert m_tot.plain == "14.2M"
+    assert [(s.start, s.end, s.style) for s in m_tot.spans] == [(0, 4, "bold bright_white"), (4, 5, "bold bright_cyan")]
+
+    # is_total=True for thousands: digits bold, unit bold bright_cyan
+    k_tot = magnitude_text("350k", is_total=True)
+    assert k_tot.plain == "350k"
+    assert [(s.start, s.end, s.style) for s in k_tot.spans] == [(0, 3, "bold"), (3, 4, "bold bright_cyan")]
+
+    # is_total=True for integers: bold
+    int_tot = magnitude_text("780", is_total=True)
+    assert int_tot.plain == "780"
+    assert [(s.start, s.end, s.style) for s in int_tot.spans] == [(0, 3, "bold")]
+
+    # is_total=True for unpriced / syncing: dim
+    assert magnitude_text("unpriced", is_total=True).spans[0].style == "dim"
+    assert magnitude_text("syncing…", is_total=True).spans[0].style == "dim"
+
+    # kind="cache_read": M drops bold digits and colored yellow unit -> plain digits, dim unit
+    cache_m = magnitude_text("24.5M", kind="cache_read")
+    assert cache_m.plain == "24.5M"
+    assert [(s.start, s.end, s.style) for s in cache_m.spans] == [(4, 5, "dim")]
+
+    # kind="cache_read": thousands and integers are dim
+    cache_k = magnitude_text("85k", kind="cache_read")
+    assert cache_k.plain == "85k"
+    assert [(s.start, s.end, s.style) for s in cache_k.spans] == [(0, 2, "dim"), (2, 3, "dim")]
+
+
+def test_kind_legend_lines_and_kpi_lines_hierarchy_rebalance():
+    from t3_telemetry.insights import Kpi
+    from t3_telemetry.ui import kind_legend_lines, kpi_lines
+    from t3_telemetry.usage import UsageStats
+
+    stats = UsageStats()
+    stats.add("claude-sonnet-4-5", None, input=1000, cache_read=50_000, cache_write=2000, output=1500, subagent=False)
+
+    # Compact legend: starts with Total item prominently
+    compact = kind_legend_lines(stats, "tokens", 80, detailed=False)
+    assert len(compact) >= 1
+    assert "Total" in compact[0].plain
+    # Cache hit in compact legend has dim styling
+    assert any("Cache hit" in line.plain for line in compact)
+
+    # Detailed legend: Total column header has bold bright_white
+    detailed = kind_legend_lines(stats, "usd", 100, detailed=True)
+    head_line = detailed[0]
+    total_spans = [s for s in head_line.spans if s.style == "bold bright_white"]
+    assert len(total_spans) >= 1
+
+    # KPI lines: Cost has bold bright_green, Cache hit has dim or normal
+    kpi_items = [
+        Kpi("$4.20", "est. cost", "Cost"),
+        Kpi("92%", "from cache", "Cache hit"),
+    ]
+    lines = kpi_lines(kpi_items, 100)
+    assert any(s.style == "bold bright_green" for s in lines[0].spans)
+    assert any(s.style == "dim" for s in lines[0].spans if lines[0].plain[s.start:s.end].strip() == "92%")
+
+
 def test_model_pill():
     pill = model_pill("claude-opus-5-5", "Claude")
     assert "[" not in pill.plain and "]" not in pill.plain
