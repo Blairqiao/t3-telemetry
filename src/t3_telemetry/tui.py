@@ -733,6 +733,9 @@ class TerminalAdapter:
     def end(self) -> None:
         pass
 
+    def wake(self) -> None:
+        pass
+
     def read_key(self, timeout: float) -> str | None:
         return None
 
@@ -755,6 +758,8 @@ class TelemetryBrowser:
         self.last_signature: Any = None
 
     def handle_key(self, key: str) -> bool:
+        if key in ("FOCUS_IN", "FOCUS_OUT"):
+            return True
         if self.navigation.notice:
             self.navigation.notice = None
         nav = self.navigation

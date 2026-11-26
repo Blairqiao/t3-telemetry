@@ -1529,3 +1529,46 @@ def test_store_usage_report_speed_reconciliation_and_hour_pricing_states(tmp_pat
     assert pricing_state(100, 40) == "partial"
 
     store.close()
+
+
+def test_usage_cache_version_and_legacy_expiry(tmp_path):
+    now = [0.0]
+    calls = []
+    def reader(*args):
+        calls.append(args)
+        return object()
+    cache = UsageCache(max_age=5, clock=lambda: now[0], reader=reader)
+    first = cache.get(tmp_path, None, version=1)
+    now[0] = 10
+    assert cache.get(tmp_path, None, version=1) is first
+    assert len(calls) == 1
+    cache.get(tmp_path, None, version=2)
+    cache.get(tmp_path, None, force=True, version=2)
+    assert len(calls) == 3
+    now[0] = 20
+    cache.get(tmp_path, None)
+    assert len(calls) == 4
+
+
+def test_usage_cache_backs_off_per_failed_version(tmp_path):
+    now = [0.0]
+    results = iter(["old", OSError("locked"), OSError("locked"), "new"])
+    attempts = []
+
+    def reader(*_):
+        attempts.append(now[0])
+        result = next(results)
+        if isinstance(result, OSError):
+            raise result
+        return result
+
+    cache = UsageCache(max_age=5, clock=lambda: now[0], reader=reader)
+    assert cache.get(tmp_path, None, version=1) == "old"
+    assert cache.get(tmp_path, None, version=2) == "old"
+    now[0] = 1
+    assert cache.get(tmp_path, None, version=2) == "old"
+    assert attempts == [0.0, 0.0]
+    assert cache.get(tmp_path, None, version=3) == "old"
+    now[0] = 6
+    assert cache.get(tmp_path, None, version=3) == "new"
+    assert attempts == [0.0, 0.0, 1, 6]

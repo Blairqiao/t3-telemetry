@@ -1,3 +1,4 @@
+from contextlib import closing
 import sys
 import io
 import json
@@ -20,6 +21,7 @@ from t3_telemetry.ui import (
     build_sessions_table,
 )
 from t3_telemetry.cli import _browser_frame, build_parser, main, run_live_loop
+from t3_telemetry.store import TelemetryStore
 from t3_telemetry.tui import NavigationState, ScreenState, TerminalAdapter
 
 
@@ -3805,7 +3807,7 @@ def test_navigation_redraws_while_snapshot_and_usage_period_are_loading(
         def read_key(self, timeout):
             nonlocal now
             if len(self.actions) == 5:
-                now = 2.0  # Start a refresh immediately after selecting the provider.
+                now = cli.IDLE_INTERVAL_SECONDS  # Start a refresh after selecting the provider.
             elif len(self.actions) == 4:
                 assert snapshot_started.wait(2)
                 assert len(capture.updates) == 2
@@ -3839,7 +3841,8 @@ def test_navigation_redraws_while_snapshot_and_usage_period_are_loading(
     monkeypatch.setattr(cli, "read_t3_state", read_snapshot)
     monkeypatch.setattr(UsageReport, "period", read_period)
     run_live_loop(_live_loop_args(synthetic_t3_dir), _max_iterations=2, _clock=lambda: now,
-                  _live_cls=lambda **kw: capture, _usage_cache=UsageCache(reader=lambda *_: report))
+                  _live_cls=lambda **kw: capture, _usage_cache=UsageCache(reader=lambda *_: report),
+                  _display_asleep=lambda: False)
     assert period_built.is_set()
     assert "Loading usage" not in _frame_text(capture.updates[-1])
 
@@ -3919,6 +3922,279 @@ def test_live_loop_redraws_when_visible_age_ticks(synthetic_t3_dir: Path, monkey
     later = [line for line in _frame_text(capture.updates[1]).splitlines() if "last step" in line]
     assert ages
     assert ages != later
+
+
+def test_live_loop_focus_out_throttles_and_focus_in_refreshes(synthetic_t3_dir, monkeypatch):
+    import t3_telemetry.cli as cli
+
+    args = _live_loop_args(synthetic_t3_dir)
+    snapshot = cli.read_t3_state(synthetic_t3_dir)
+    now = 0.0
+    reads = []
+    focus_changes = []
+    active_changes = []
+    usage_checks = []
+
+    def read_snapshot(_):
+        reads.append(now)
+        return snapshot
+
+    class Poller:
+        version = 0
+
+        def result(self, *_):
+            return None
+
+        def set_focused(self, focused):
+            focus_changes.append(focused)
+
+        def set_active(self, active):
+            active_changes.append(active)
+
+        def stop(self):
+            pass
+
+    class Usage:
+        def get(self, *_):
+            usage_checks.append(now)
+            return None
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now, action = self.actions.pop(0)
+            return action
+
+    focus_in_at = args.interval + cli.UNFOCUSED_INTERVAL_SECONDS + 2 * args.interval
+    adapter = Adapter([
+        (0.0, "FOCUS_OUT"),
+        (args.interval, None),
+        (2 * args.interval, None),
+        (args.interval + cli.UNFOCUSED_INTERVAL_SECONDS, None),
+        (focus_in_at, "FOCUS_IN"),
+    ])
+    monkeypatch.setattr(cli, "read_t3_state", read_snapshot)
+    run_live_loop(args, _adapter=adapter, _clock=lambda: now, _max_iterations=4,
+                  _live_cls=CaptureLive, _agy_poller=Poller(), _usage_cache=Usage())
+
+    assert focus_changes == [False, True]
+    assert reads == [0, args.interval, args.interval + cli.UNFOCUSED_INTERVAL_SECONDS, focus_in_at]
+    assert len(active_changes) == len(reads)
+    assert usage_checks == [0, focus_in_at]
+
+
+def test_live_loop_pauses_when_display_asleep(synthetic_t3_dir, monkeypatch):
+    import t3_telemetry.cli as cli
+
+    args = _live_loop_args(synthetic_t3_dir)
+    args.no_store = False
+    snapshot = cli.read_t3_state(synthetic_t3_dir)
+    now = 0.0
+    asleep = True
+    reads = []
+    syncs = []
+
+    def read_snapshot(_):
+        reads.append(now)
+        return snapshot
+
+    class Collector:
+        def sync(self, _):
+            syncs.append(now)
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now, asleep
+            now, asleep = self.actions.pop(0)
+            return None
+
+    wake_at = args.interval + 2 * cli.ASLEEP_INTERVAL_SECONDS
+    adapter = Adapter([
+        (args.interval, True),
+        (args.interval + cli.ASLEEP_INTERVAL_SECONDS, True),
+        (wake_at, False),
+    ])
+    monkeypatch.setattr(cli, "read_t3_state", read_snapshot)
+    run_live_loop(args, _adapter=adapter, _clock=lambda: now, _max_iterations=2,
+                  _live_cls=CaptureLive, _collector=Collector(), _display_asleep=lambda: asleep)
+
+    assert reads == [0, wake_at]
+    assert syncs == [0, wake_at]
+
+
+def test_live_loop_skips_unchanged_db_reads(synthetic_t3_dir, monkeypatch):
+    import os
+
+    from t3_telemetry import db_t3, live_activity
+    from t3_telemetry.usage import UsageCache
+
+    args = _live_loop_args(synthetic_t3_dir)
+    db_path = synthetic_t3_dir / "statev2.sqlite"
+    t3_reads = []
+    live_reads = []
+    connect = db_t3.connect_readonly_sqlite
+    build_descendant_index = live_activity.build_descendant_index
+    now = 0.0
+
+    def connect_spy(path):
+        t3_reads.append(path)
+        return connect(path)
+
+    def index_spy(*args):
+        live_reads.append(now)
+        return build_descendant_index(*args)
+
+    def advance_mtime(path):
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now += args.interval
+            if now == 3 * args.interval:
+                assert t3_reads == [db_path]
+                advance_mtime(db_path)
+            elif now == 4 * args.interval:
+                advance_mtime(synthetic_t3_dir / "telemetry.sqlite")
+            return None
+
+    monkeypatch.setattr(db_t3, "connect_readonly_sqlite", connect_spy)
+    monkeypatch.setattr(live_activity, "build_descendant_index", index_spy)
+
+    run_live_loop(args, _adapter=Adapter([]), _clock=lambda: now, _max_iterations=5,
+                  _live_cls=CaptureLive, _usage_cache=UsageCache(reader=lambda *_: None))
+
+    assert t3_reads == [db_path, db_path]
+    assert live_reads == [0, 3 * args.interval, 4 * args.interval]
+
+
+def test_live_loop_rechecks_native_activity_at_expiry_without_database_writes(synthetic_t3_dir, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from t3_telemetry import cli, live_activity
+    from t3_telemetry.store import SessionRecord, TurnRecord, utc_iso
+
+    args = _live_loop_args(synthetic_t3_dir)
+    now = 0.0
+    started_at = datetime.now(timezone.utc) - timedelta(seconds=live_activity.STALE_RUNNING_SECONDS - 1)
+    started_ts = utc_iso(started_at)
+    with closing(TelemetryStore(args.store)) as store:
+        store.upsert_sessions([SessionRecord("codex:unfinished", "codex", "unfinished", last_ts=started_ts)])
+        store.upsert_turns([TurnRecord("codex:unfinished", "turn:1", started_at=started_ts, status="running")])
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            current = started_at + timedelta(seconds=live_activity.STALE_RUNNING_SECONDS - 1 + now)
+            return current.astimezone(tz)
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now += args.interval
+            return None
+
+    active = []
+
+    class Poller:
+        version = 0
+
+        def result(self, *_):
+            return None
+
+        def set_active(self, running):
+            active.append(running)
+
+        def stop(self):
+            pass
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    run_live_loop(args, _clock=lambda: now, _max_iterations=3, _live_cls=CaptureLive,
+                  _adapter=Adapter([]), _agy_poller=Poller())
+
+    assert active == [True, True, False]
+
+
+@pytest.mark.parametrize(
+    "window_mode,ticks,refreshes",
+    [
+        ("calendar", [1, 30, 31], [0, 30]),
+        ("rolling", [1, 30, 31, 90, 91], [0, 30, 90]),
+    ],
+)
+def test_live_usage_refreshes_on_time_boundaries_without_database_writes(
+    synthetic_t3_dir, monkeypatch, window_mode, ticks, refreshes,
+):
+    from datetime import datetime, timedelta
+
+    from t3_telemetry import cli
+    from t3_telemetry.usage import UsageCache, build_store_usage_report
+
+    args = _live_loop_args(synthetic_t3_dir)
+    now = 0.0
+    started_at = datetime(2026, 11, 24, 23, 59, 30).astimezone()
+    stamps = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started_at + timedelta(seconds=now)
+
+    class Browser(cli.TelemetryBrowser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.navigation.window_mode = window_mode
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now = self.actions.pop(0)
+            return None
+
+    def read_usage(*_):
+        stamps.append(now)
+        with closing(TelemetryStore(args.store, read_only=True)) as store:
+            return build_store_usage_report(store, Clock.now())
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    monkeypatch.setattr(cli, "TelemetryBrowser", Browser)
+    run_live_loop(args, _clock=lambda: now, _max_iterations=len(ticks) + 1,
+                  _live_cls=CaptureLive, _adapter=Adapter(ticks), _usage_cache=UsageCache(reader=read_usage))
+
+    assert stamps == refreshes
+
+
+def test_live_loop_sleeps_to_deadline_without_50ms_cap(synthetic_t3_dir, monkeypatch):
+    from threading import Event
+
+    from t3_telemetry import cli, terminal
+
+    args = _live_loop_args(synthetic_t3_dir)
+    timeouts = []
+    woken = Event()
+    now = 0.0
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            timeouts.append(timeout)
+            if len(timeouts) == 1:
+                now += timeout
+            else:
+                assert woken.wait(2)
+            return None
+
+        def wake(self):
+            woken.set()
+
+    monkeypatch.setattr(terminal, "PosixTerminalAdapter", lambda: Adapter([]))
+    monkeypatch.setattr(cli, "build_live_index", lambda *_args, **_kwargs: {})
+    run_live_loop(args, _clock=lambda: now, _max_iterations=2, _live_cls=CaptureLive,
+                  _display_asleep=lambda: False)
+
+    assert timeouts[0] == max(args.interval, cli.IDLE_INTERVAL_SECONDS)
+    assert woken.wait(2)
 
 
 def test_chat_list_header_names_columns_and_rows_drop_marker_and_source():

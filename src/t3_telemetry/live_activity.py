@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import sqlite3
 from typing import Literal, Sequence
 
@@ -163,6 +164,8 @@ def native_session_status(
     steps: Sequence[sqlite3.Row],
     items: Sequence[sqlite3.Row],
     now: datetime,
+    *,
+    expires_at: Callable[[datetime], None] | None = None,
 ) -> str:
     """Resolve status for a native session without authoritative T3 snapshot state."""
     explicit = native_explicit_status(turns, items)
@@ -172,13 +175,22 @@ def native_session_status(
         return explicit
 
     if explicit == "running":
-        if last_obs is not None and (now - last_obs).total_seconds() > STALE_RUNNING_SECONDS:
-            return "unknown"
+        if last_obs is not None:
+            stale_at = last_obs + timedelta(seconds=STALE_RUNNING_SECONDS)
+            if now > stale_at:
+                return "unknown"
+            if expires_at is not None:
+                expires_at(stale_at + datetime.resolution)
         return "running"
 
     if last_obs is not None:
-        age = (now - last_obs).total_seconds()
-        if 0.0 <= age <= RECENT_SECONDS:
+        recent_until = last_obs + timedelta(seconds=RECENT_SECONDS)
+        if now < last_obs:
+            if expires_at is not None:
+                expires_at(last_obs)
+        elif now <= recent_until:
+            if expires_at is not None:
+                expires_at(recent_until + datetime.resolution)
             return "recent"
     return "unknown"
 
@@ -480,6 +492,7 @@ def _needs_item_lookup(
     session: SessionRecord,
     turns: Sequence[sqlite3.Row],
     now: datetime,
+    expires_at: Callable[[datetime], None] | None,
 ) -> bool:
     current_turn = turns[-1] if turns else None
     if current_turn is not None and current_turn["status"] in _EXPLICIT_TERMINAL_TURNS:
@@ -487,15 +500,22 @@ def _needs_item_lookup(
     last_ts = _parse_utc(session.last_ts)
     if last_ts is None:
         return True
-    return (now - last_ts).total_seconds() <= STALE_RUNNING_SECONDS
+    stale_at = last_ts + timedelta(seconds=STALE_RUNNING_SECONDS)
+    if now > stale_at:
+        return False
+    if expires_at is not None:
+        expires_at(stale_at + datetime.resolution)
+    return True
 
 
 def build_live_index(
     store: TelemetryStore,
     snapshot: T3StateSnapshot | None = None,
     now: datetime | None = None,
+    *,
+    expires_at: Callable[[datetime], None] | None = None,
 ) -> dict[str, LiveActivity]:
-    """Compute bounded live-activity summaries for all visible threads and native sessions."""
+    """Compute bounded live-activity summaries and optionally report cache expiry times."""
     ref_now = _ensure_utc(now)
     snap = snapshot if snapshot is not None else T3StateSnapshot()
     sessions = store.sessions_by_key()
@@ -531,6 +551,11 @@ def build_live_index(
     seen_needed: set[str] = set()
 
     for tid in thread_ids:
+        app = snap.threads.get(tid)
+        if expires_at is not None and app is not None:
+            snoozed_until = _parse_utc(app.snoozed_until)
+            if snoozed_until is not None and ref_now < snoozed_until:
+                expires_at(snoozed_until)
         own_keys = index.own_session_keys("thread", tid)
         current_key = _select_thread_session_key(tid, own_keys, snap, sessions)
         snap_status = _thread_snapshot_status(tid, snap, incoming_links.get(tid, ()), ref_now)
@@ -587,7 +612,7 @@ def build_live_index(
         turns = turns_by_session.get(current_key, ())
         need_items = (
             snap_status == "running"
-            or (snap_status is None and _needs_item_lookup(sessions[current_key], turns, ref_now))
+            or (snap_status is None and _needs_item_lookup(sessions[current_key], turns, ref_now, expires_at))
         )
         if not need_items:
             continue
@@ -600,7 +625,7 @@ def build_live_index(
 
     for key in unbound_session_keys:
         turns = turns_by_session.get(key, ())
-        if not _needs_item_lookup(sessions[key], turns, ref_now):
+        if not _needs_item_lookup(sessions[key], turns, ref_now, expires_at):
             continue
         if key not in seen_item_keys:
             seen_item_keys.add(key)
@@ -623,7 +648,7 @@ def build_live_index(
         status = snap_status
         if status is None:
             if current_key is not None:
-                status = native_session_status(current_session, turns, steps, items, ref_now)
+                status = native_session_status(current_session, turns, steps, items, ref_now, expires_at=expires_at)
             else:
                 status = "unknown"
 
@@ -650,7 +675,7 @@ def build_live_index(
         steps = steps_by_session.get(key, ())
         items = items_by_session.get(key, ())
 
-        status = native_session_status(session, turns, steps, items, ref_now)
+        status = native_session_status(session, turns, steps, items, ref_now, expires_at=expires_at)
         current_turn = _current_native_turn(turns)
         last_step_at = _compute_last_step_at(turns, steps)
 
