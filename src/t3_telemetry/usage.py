@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time as clock_time
 from pathlib import Path
+from typing import Any
 
 from .aggregator import snapshot_thread_status
 from .db_t3 import T3StateSnapshot
@@ -1006,19 +1007,24 @@ class UsageCache:
         self.built_at: float | None = None  # time of the last attempt, successful or not
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
+        self._last_version: Any = None
 
-    def get(self, t3_dir: Path, snapshot: T3StateSnapshot, force: bool = False) -> UsageReport | None:
+    def get(self, t3_dir: Path, snapshot: T3StateSnapshot, force: bool = False, *,
+            version: Any = None) -> UsageReport | None:
         with self._lock:
-            stale = force or self.built_at is None or self.clock() - self.built_at >= self.max_age
+            stale = (force or self.built_at is None or
+                     (version is not None and self._last_version != version) or
+                     (self.clock() - self.built_at >= self.max_age and
+                      not (version is not None and self.report is not None and self._last_version == version)))
         if stale:
             if self.background:
-                self._start_worker(t3_dir, snapshot)
+                self._start_worker(t3_dir, snapshot, version)
             else:
-                self._refresh(t3_dir, snapshot)
+                self._refresh(t3_dir, snapshot, version)
         with self._lock:
             return self.report
 
-    def _refresh(self, t3_dir: Path, snapshot: T3StateSnapshot) -> None:
+    def _refresh(self, t3_dir: Path, snapshot: T3StateSnapshot, version: Any = None) -> None:
         try:
             report = self.reader(t3_dir, snapshot)
         except (sqlite3.Error, OSError):
@@ -1027,14 +1033,15 @@ class UsageCache:
             self.built_at = self.clock()
             if report is not None:
                 self.report = report
+                self._last_version = version
 
-    def _start_worker(self, t3_dir: Path, snapshot: T3StateSnapshot) -> None:
+    def _start_worker(self, t3_dir: Path, snapshot: T3StateSnapshot, version: Any = None) -> None:
         if self._worker is not None and self._worker.is_alive():
             return
 
         def run() -> None:
             try:
-                self._refresh(t3_dir, snapshot)
+                self._refresh(t3_dir, snapshot, version)
             except Exception:
                 # A traceback on stderr would corrupt the live screen; keep the old report.
                 with self._lock:
