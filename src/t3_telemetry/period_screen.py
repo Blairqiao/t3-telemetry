@@ -151,7 +151,7 @@ def _period_body(usage, nav, inner_height, inner_width, now, effort=None) -> lis
             line.append_text(providers)
         line.append(" " * max(0, content_width - token_w - line.cell_len))
         line.append(" " * (token_w - len(tokens)))
-        line.append_text(magnitude_text(tokens))
+        line.append_text(magnitude_text(tokens, is_total=True))
         if is_selected:
             line.stylize(SELECTED_ROW_STYLE)
         thread_lines.append(line)

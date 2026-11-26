@@ -171,17 +171,56 @@ def reasoning_line(model: str | None, reasoning: str | None) -> Text:
     return Text.assemble(("reasoning: ", "dim"), (level, _REASONING_STYLES.get(level, "dim")))
 
 
-def magnitude_text(label: str) -> Text:
+def magnitude_text(label: str, *, is_total: bool = False, kind: str | None = None) -> Text:
     """Style a formatted token label by its unit, for table and list cells.
 
     Millions and billions carry bold digits with a colored unit letter
     (UNIT_MILLIONS_STYLE), thousands have plain digits with a dim unit
     letter, and counts under 1,000 are dim throughout. Anything else
-    ($ amounts, "syncing…", "—", "unpriced") is returned unstyled.
+    ($ amounts, "syncing…", "—", "unpriced") is returned unstyled,
+    unless is_total=True is passed.
+
+    When is_total=True, $ amounts receive bold bright_green and token
+    totals receive bold bright_white with bold bright_cyan units to
+    draw immediate visual focus.
+    When kind="cache_read", high-magnitude counts drop bold styling
+    and colored units to prevent reused context from overpowering spend.
     A trailing "~" (approximate) is kept unstyled.
     """
     core, mark = (label[:-1], "~") if label.endswith("~") else (label, "")
     text = Text()
+    if is_total:
+        if core.startswith("$"):
+            text.append(core, style="bold bright_green")
+        elif core in ("unpriced", "—", "syncing…"):
+            text.append(core, style="dim")
+        elif core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1], style="bold bright_white")
+            text.append(core[-1], style="bold bright_cyan")
+        elif core.endswith("k") and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1], style="bold")
+            text.append(core[-1], style="bold bright_cyan")
+        elif core.isdigit():
+            text.append(core, style="bold")
+        else:
+            text.append(core, style="bold")
+        text.append(mark)
+        return text
+
+    if kind == "cache_read":
+        if core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1])
+            text.append(core[-1], style="dim")
+        elif core.endswith("k") and core[:-1].replace(".", "", 1).isdigit():
+            text.append(core[:-1], style="dim")
+            text.append(core[-1], style="dim")
+        elif core.isdigit():
+            text.append(core, style="dim")
+        else:
+            text.append(core, style="dim")
+        text.append(mark)
+        return text
+
     if core.endswith(("M", "B")) and core[:-1].replace(".", "", 1).isdigit():
         text.append(core[:-1], style="bold")
         text.append(core[-1], style=UNIT_MILLIONS_STYLE)
@@ -962,7 +1001,7 @@ def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detai
             head.append_text(cell)
             label = fmt_kind(kind, v)
             amounts.append(" " * (cw - len(label)))
-            amounts.append_text(magnitude_text(label))
+            amounts.append_text(magnitude_text(label, kind=kind))
             shares.append(share_label(v, total).rjust(cw))
         head.append("Total".rjust(cw), style="bold")
         amounts.append(fmt_total().rjust(cw), style="bold")
@@ -974,6 +1013,12 @@ def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detai
 
     # Compact
     items: list[Text] = []
+    tot_label = format_usd(total) if measure == "usd" else format_tokens(total)
+    tot_item = Text()
+    tot_item.append("Total ", style="bold bright_white")
+    tot_item.append_text(magnitude_text(tot_label, is_total=True))
+    items.append(tot_item)
+
     for kind in KINDS:
         v = values.get(kind, 0.0)
         tok_k = _kind_token_count(tokens, kind) if tokens is not None else 0
@@ -1024,8 +1069,15 @@ def kpi_lines(items: list[Kpi], width: int) -> list[Text]:
     for i in range(0, len(items), per_row):
         line = Text()
         for item in items[i:i + per_row]:
+            name = (item.name or "").lower()
             cell = Text((item.name or "").ljust(name_w), style="dim")
-            cell.append(item.value.ljust(value_w), style="bold")
+            if name in ("cost", "total", "total tokens"):
+                val_style = "bold bright_green" if item.value.startswith("$") else "bold bright_cyan"
+            elif name == "cache hit":
+                val_style = "dim" if detailed else ""
+            else:
+                val_style = "bold"
+            cell.append(item.value.ljust(value_w), style=val_style)
             if detailed:
                 cell.append(item.label, style="dim")
             cell.truncate(cw - 1, overflow="ellipsis")
@@ -2402,7 +2454,7 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     date = Text(f"{now.strftime('%a')} {now.day} {now.strftime('%b')}", style="dim")
     crumb = Text(" › ".join(crumbs))
     status = Text((node.status or "").upper(), style=get_status_style(node.status) or "bold")
-    total = Text("Total ")
+    total = Text("Total ", style="bold")
     if measure == "usd":
         cost = node_cost(node)
         total_label = format_cost_value(cost.total, node.rollup_metrics.total_tokens, cost.unpriced_tokens)
