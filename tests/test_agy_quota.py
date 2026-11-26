@@ -384,3 +384,81 @@ def test_is_display_asleep_non_darwin(monkeypatch):
 
     monkeypatch.setattr("t3_telemetry.agy_quota.sys.platform", "linux")
     assert is_display_asleep() is False
+
+
+def test_is_on_battery(monkeypatch):
+    import t3_telemetry.agy_quota as quota
+
+    monkeypatch.setattr(quota.sys, "platform", "linux")
+    assert not quota.is_on_battery()
+    monkeypatch.setattr(quota.sys, "platform", "darwin")
+
+    class Estimate:
+        value = -2.0
+        def __call__(self):
+            if isinstance(self.value, Exception):
+                raise self.value
+            return self.value
+
+    class Library:
+        IOPSGetTimeRemainingEstimate = Estimate()
+
+    lib = Library()
+    monkeypatch.setattr(quota, "_iokit_loaded", False)
+    monkeypatch.setattr(quota, "_iokit_lib", None)
+    monkeypatch.setattr(quota.ctypes.util, "find_library", lambda name: "IOKit")
+    monkeypatch.setattr(quota.ctypes.cdll, "LoadLibrary", lambda path: lib)
+    assert not quota.is_on_battery()
+    for value in (3600.0, -1.0):
+        lib.IOPSGetTimeRemainingEstimate.value = value
+        assert quota.is_on_battery()
+    lib.IOPSGetTimeRemainingEstimate.value = RuntimeError()
+    assert not quota.is_on_battery()
+
+
+def test_poller_effective_interval(tmp_path):
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    battery = False
+    poller = AgyQuotaPoller(tmp_path, interval=10, unfocused_interval=30, idle_interval=40,
+                            on_battery=lambda: battery)
+    assert poller.effective_interval() == 10
+    poller.set_focused(False)
+    assert poller.effective_interval() == 30
+    poller.set_active(False)
+    assert poller.effective_interval() == 40
+    battery = True
+    assert poller.effective_interval() == 80
+    poller.set_focused(True)
+    poller.set_active(True)
+    assert poller.effective_interval() == 20
+    poller._on_battery = lambda: 1 / 0
+    assert poller.effective_interval() == 10
+
+
+@pytest.mark.parametrize("state", ["focused", "active"])
+def test_poller_wakes_when_state_restored(tmp_path, state):
+    import threading
+    import time
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    first = threading.Event()
+    second = threading.Event()
+    calls = []
+    poller = AgyQuotaPoller(tmp_path, interval=0.05, unfocused_interval=10, idle_interval=10,
+                            on_battery=lambda: False)
+    def poll():
+        calls.append(1)
+        (first if len(calls) == 1 else second).set()
+    poller.poll_once = poll
+    setter = getattr(poller, "set_" + state)
+    setter(False)
+    poller.start()
+    try:
+        assert first.wait(1)
+        time.sleep(0.1)
+        assert not second.is_set()
+        setter(True)
+        assert second.wait(0.5)
+    finally:
+        poller.stop()
