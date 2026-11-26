@@ -1003,7 +1003,7 @@ def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detai
             amounts.append(" " * (cw - len(label)))
             amounts.append_text(magnitude_text(label, kind=kind))
             shares.append(share_label(v, total).rjust(cw))
-        head.append("Total".rjust(cw), style="bold")
+        head.append("Total".rjust(cw), style="bold bright_white")
         amounts.append(fmt_total().rjust(cw), style="bold")
         lines = [head, amounts, shares]
         for line in lines:
@@ -1013,11 +1013,10 @@ def _kind_legend_lines(values: dict[str, float], measure: str, width: int, detai
 
     # Compact
     items: list[Text] = []
-    tot_label = format_usd(total) if measure == "usd" else format_tokens(total)
-    tot_item = Text()
-    tot_item.append("Total ", style="bold bright_white")
-    tot_item.append_text(magnitude_text(tot_label, is_total=True))
-    items.append(tot_item)
+    if width >= 80:
+        tot_item = Text("Total ", style="bold bright_white")
+        tot_item.append_text(magnitude_text(fmt_total(), is_total=True))
+        items.append(tot_item)
 
     for kind in KINDS:
         v = values.get(kind, 0.0)
