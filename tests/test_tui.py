@@ -3446,11 +3446,14 @@ def test_browser_frame_threads_live_index_through_every_screen_and_alias():
 
 
 def test_focus_events_and_terminal_lifecycle():
+    import signal
+
     master, slave = pty.openpty()
     class Stream:
         def fileno(self):
             return slave
     adapter = PosixTerminalAdapter(Stream())
+    previous_handler = signal.getsignal(signal.SIGWINCH)
     try:
         os.set_blocking(master, False)
         adapter.begin()
@@ -3460,7 +3463,11 @@ def test_focus_events_and_terminal_lifecycle():
         assert adapter.read_key(0.2) == "FOCUS_IN"
         assert adapter.read_key(0.2) == "FOCUS_OUT"
         assert adapter._selector is selector
+        signal.raise_signal(signal.SIGWINCH)
+        assert any(key.fileobj == adapter._wake_r for key, _ in selector.select(0.2))
+        assert adapter.read_key(0.2) is None
         adapter.end()
+        assert signal.getsignal(signal.SIGWINCH) == previous_handler
         assert os.read(master, 100) == b"\x1b[?1004l"
     finally:
         adapter.end()

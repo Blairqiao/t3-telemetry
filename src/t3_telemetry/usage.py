@@ -989,10 +989,10 @@ def _default_usage_reader(*_args: object, **_kwargs: object) -> UsageReport:
 
 
 class UsageCache:
-    """Rebuild the usage report at most every ``max_age`` seconds.
+    """Reuse reports until their version changes, or for ``max_age`` without a version.
 
-    A failed read is also held for ``max_age`` so a broken database is not re-read on
-    every poll. With ``background=True``, refreshes run on a daemon thread and
+    A failed read for the same version is retried after ``max_age``. With
+    ``background=True``, refreshes run on a daemon thread and
     ``get`` returns the previous report, if any, until it finishes.
     """
 
@@ -1008,19 +1008,21 @@ class UsageCache:
         self._lock = threading.Lock()
         self._worker: threading.Thread | None = None
         self._last_version: Any = None
+        self._last_attempted_version: Any = None
 
     def get(self, t3_dir: Path, snapshot: T3StateSnapshot, force: bool = False, *,
             version: Any = None) -> UsageReport | None:
         with self._lock:
-            stale = (force or self.built_at is None or
-                     (version is not None and self._last_version != version) or
-                     (self.clock() - self.built_at >= self.max_age and
-                      not (version is not None and self.report is not None and self._last_version == version)))
-        if stale:
+            if not force:
+                if version is not None and self.report is not None and self._last_version == version:
+                    return self.report
+                version_changed = version is not None and self._last_attempted_version != version
+                if not version_changed and self.built_at is not None and self.clock() - self.built_at < self.max_age:
+                    return self.report
             if self.background:
                 self._start_worker(t3_dir, snapshot, version)
-            else:
-                self._refresh(t3_dir, snapshot, version)
+                return self.report
+        self._refresh(t3_dir, snapshot, version)
         with self._lock:
             return self.report
 
@@ -1031,6 +1033,7 @@ class UsageCache:
             report = None
         with self._lock:
             self.built_at = self.clock()
+            self._last_attempted_version = version
             if report is not None:
                 self.report = report
                 self._last_version = version
@@ -1046,6 +1049,7 @@ class UsageCache:
                 # A traceback on stderr would corrupt the live screen; keep the old report.
                 with self._lock:
                     self.built_at = self.clock()
+                    self._last_attempted_version = version
 
         self._worker = threading.Thread(target=run, name="usage-refresh", daemon=True)
         self._worker.start()

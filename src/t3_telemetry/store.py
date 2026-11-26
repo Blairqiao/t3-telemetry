@@ -818,12 +818,12 @@ class TelemetryStore:
                     provider_thread_id=excluded.provider_thread_id""",
                     (binding["session_key"], binding["thread_id"], binding.get("provider_thread_id")))
 
-    def mark_origin_under(self, root: Path, origin: str) -> None:
-        """Give sessions read from files under ``root`` this origin, where none is known yet."""
+    def mark_origin_under(self, root: Path, origin: str) -> int:
+        """Assign the origin to sessions with an unknown origin and return the count."""
         prefix = str(root).rstrip("/") + "/"
         with self.lock, self.conn:
-            self.conn.execute("""UPDATE sessions SET origin_hint=? WHERE origin_hint='unknown' AND session_key IN
-                (SELECT session_key FROM files WHERE substr(path, 1, ?)=?)""", (origin, len(prefix), prefix))
+            return self.conn.execute("""UPDATE sessions SET origin_hint=? WHERE origin_hint='unknown' AND session_key IN
+                (SELECT session_key FROM files WHERE substr(path, 1, ?)=?)""", (origin, len(prefix), prefix)).rowcount
 
     def first_prompts(self) -> dict[str, str]:
         """Each session's earliest recorded prompt, to name sessions that have no title."""
