@@ -76,6 +76,42 @@ def test_session_accounts_uses_file_paths_then_parents(tmp_path):
     store.close()
 
 
+def test_session_accounts_falls_back_to_t3_threads_without_session_files(tmp_path):
+    store = TelemetryStore(tmp_path / "store.sqlite")
+    t3_dir = tmp_path
+    home = tmp_path / "home"
+    cli_dir = home / ".gemini" / "antigravity-cli"
+    (t3_dir / "settings.json").write_text(json.dumps({"providerInstances": {}}))
+    store.upsert_sessions([
+        SessionRecord("agy-synced", "antigravity", "synced-1", host="remote-host"),
+        SessionRecord("agy-synced-child", "antigravity", "synced-child",
+                      parent_session_key="agy-synced", host="remote-host"),
+        SessionRecord("agy-mismatched", "antigravity", "synced-2", host="remote-host"),
+        SessionRecord("codex-synced", "codex", "codex-1", host="remote-host"),
+        SessionRecord("codex-synced-child", "codex", "codex-child",
+                      parent_session_key="codex-synced", host="remote-host"),
+    ])
+    store.replace_t3_graph(
+        [
+            {"thread_id": "t-agy", "provider_instance_id": "antigravity_gemini_main"},
+            {"thread_id": "t-mismatch", "provider_instance_id": "claudeAgent"},
+            {"thread_id": "t-codex", "provider_instance_id": "codex_alt"},
+        ],
+        [
+            {"session_key": "agy-synced", "thread_id": "t-agy"},
+            {"session_key": "agy-mismatched", "thread_id": "t-mismatch"},
+            {"session_key": "codex-synced", "thread_id": "t-codex"},
+        ],
+    )
+    assert session_accounts(store, t3_dir, agy_homes={}, home=home, cli_dir=cli_dir) == {
+        "agy-synced": "antigravity_gemini_main",
+        "agy-synced-child": "antigravity_gemini_main",
+        "codex-synced": "codex_alt",
+        "codex-synced-child": "codex_alt",
+    }
+    store.close()
+
+
 START = datetime(2026, 11, 18, tzinfo=timezone.utc)
 
 
