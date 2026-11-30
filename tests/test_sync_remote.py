@@ -342,3 +342,123 @@ def test_ingest_rolls_back_rows_when_later_write_fails(tmp_path):
             })
         assert hub.sessions() == []
         assert hub.get_meta(f"{LAST_INGEST_PREFIX}macbook") is None
+
+
+def test_incremental_sync_captures_historical_inserts_and_updates_without_advancing_timestamps(tmp_path):
+    spoke = TelemetryStore(tmp_path / "spoke.sqlite")
+    hub = TelemetryStore(tmp_path / "hub.sqlite")
+
+    t0 = datetime(2026, 11, 20, 10, 0, 0, tzinfo=timezone.utc)
+    old_ts = "2026-11-19T08:00:00.000000Z"
+
+    # Initial data pushed at t0.
+    spoke.upsert_sessions([
+        SessionRecord(
+            "claude:existing", "claude", "existing", title="Existing Old",
+            model="claude-opus-4-6", origin_hint="t3", first_ts=old_ts, last_ts=old_ts, host="macbook",
+        ),
+    ])
+    spoke.upsert_steps([
+        StepRecord(
+            "claude:existing", "ev-old", old_ts, model="claude-opus-4-6",
+            input_tokens=50, output_tokens=10, tool_names=["Read"], turn_id="t-old",
+        ),
+    ])
+    spoke.replace_t3_graph(
+        [{"thread_id": "th-old", "title": "Old Thread", "created_at": old_ts, "updated_at": old_ts, "host": "macbook"}],
+        [{"session_key": "claude:existing", "thread_id": "th-old", "provider_thread_id": "pt-old"}],
+    )
+
+    calls: list[list[str]] = []
+    res1 = push_to_remote(spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls, now=t0), now=t0)
+    assert not res1.skipped
+    assert len(calls) == 1
+
+    # 1. Newly discovered day-old native session with a provider turn and item, and NO model step.
+    spoke.upsert_sessions([
+        SessionRecord(
+            "claude:hist-no-step", "claude", "hist-no-step", title="Day Old Turn Only",
+            model="claude-opus-4-6", origin_hint="cli", first_ts=old_ts, last_ts=old_ts, host="macbook",
+        ),
+    ])
+    spoke.upsert_turns([
+        TurnRecord(
+            "claude:hist-no-step", "hist-turn-1", started_at=old_ts, completed_at=old_ts,
+            prompt="Historical prompt", reply="Historical reply", status="completed",
+        ),
+    ])
+    spoke.upsert_items([
+        ItemRecord(
+            "claude:hist-no-step", "hist-item-1", "hist-turn-1", 1, "read", text="old.py",
+            status="completed", started_at=old_ts, completed_at=old_ts, tool_name="Read",
+        ),
+    ])
+
+    t1 = t0 + timedelta(minutes=5)
+    res2 = push_to_remote(spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls, now=t1), now=t1)
+    assert not res2.skipped
+    assert len(calls) == 2
+    assert "claude:hist-no-step" in hub.sessions_by_key()
+    hub_turns = hub.turns_for(["claude:hist-no-step"])
+    assert len(hub_turns) == 1 and hub_turns[0]["prompt"] == "Historical prompt"
+    hub_items = hub.items_for(["claude:hist-no-step"])
+    assert len(hub_items) == 1 and hub_items[0]["item_id"] == "hist-item-1"
+
+    # Immediate idle push must skip.
+    res_idle = push_to_remote(
+        spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls, now=t1 + timedelta(seconds=10)),
+        now=t1 + timedelta(seconds=10),
+    )
+    assert res_idle.skipped
+    assert len(calls) == 2
+
+    # 2. Updates to existing old step, session, thread, and a new binding — all keeping old_ts.
+    assert spoke.backfill_step_reasoning([("high", "claude:existing", "ev-old")]) == 1
+    spoke.upsert_steps([
+        StepRecord(
+            "claude:existing", "ev-old", old_ts, model="claude-opus-4-6",
+            input_tokens=50, output_tokens=10, tool_names=["Edit"], turn_id="t-old",
+        ),
+    ])
+    spoke.upsert_sessions([
+        SessionRecord(
+            "claude:existing", "claude", "existing", title="Existing Old Renamed",
+            last_ts=old_ts, host="macbook",
+        ),
+    ])
+    spoke.replace_t3_graph(
+        [{"thread_id": "th-old", "title": "Old Thread Renamed", "created_at": old_ts, "updated_at": old_ts, "host": "macbook"}],
+        [{"session_key": "claude:hist-no-step", "thread_id": "th-old", "provider_thread_id": "pt-hist"}],
+    )
+
+    t2 = t1 + timedelta(minutes=5)
+    res3 = push_to_remote(spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls, now=t2), now=t2)
+    assert not res3.skipped
+    assert len(calls) == 3
+
+    hub_step = hub.conn.execute(
+        "SELECT reasoning_level, tool_names FROM steps WHERE session_key='claude:existing' AND event_id='ev-old'"
+    ).fetchone()
+    assert hub_step["reasoning_level"] == "high"
+    assert json.loads(hub_step["tool_names"]) == ["Read", "Edit"]
+    assert hub.sessions_by_key()["claude:existing"].title == "Existing Old Renamed"
+    assert hub.t3_threads()["th-old"]["title"] == "Old Thread Renamed"
+    assert hub.bindings()["claude:hist-no-step"] == "th-old"
+
+    # Re-mirroring identical unchanged graph rows must NOT trigger a non-empty delta.
+    spoke.replace_t3_graph(
+        [{"thread_id": "th-old", "title": "Old Thread Renamed", "created_at": old_ts, "updated_at": old_ts, "host": "macbook"}],
+        [
+            {"session_key": "claude:existing", "thread_id": "th-old", "provider_thread_id": "pt-old"},
+            {"session_key": "claude:hist-no-step", "thread_id": "th-old", "provider_thread_id": "pt-hist"},
+        ],
+    )
+    res_idle2 = push_to_remote(
+        spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls, now=t2 + timedelta(seconds=10)),
+        now=t2 + timedelta(seconds=10),
+    )
+    assert res_idle2.skipped
+    assert len(calls) == 3
+
+    spoke.close()
+    hub.close()

@@ -57,7 +57,10 @@ from t3_telemetry.reasoning_screen import reasoning_frame
 from t3_telemetry.store import TelemetryStore, session_rows
 from t3_telemetry.sync_remote import decode_bundle, ingest_bundle, push_to_remote
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state, sqlite_file_stamp
-from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_thread_node, resolve_thread_node, list_root_nodes
+from t3_telemetry.thread_view import (
+    SESSION_PREFIX, build_session_node, build_thread_node, list_root_nodes, list_root_threads,
+    resolve_thread_id, resolve_thread_node,
+)
 
 from t3_telemetry.context_history import ContextHistoryStore, make_agent_key
 from t3_telemetry.models import AppThreadRecord, ContextSample, ThreadTelemetryNode
@@ -560,7 +563,10 @@ def run_live_loop(
         """A T3 thread's tree, or a chat run outside T3 (``session:<key>``)."""
         if tid.startswith(SESSION_PREFIX):
             return build_session_node(tid, store, now=now, snapshot=snapshot)
-        if tid in snapshot.threads:
+        app = snapshot.threads.get(tid)
+        if app is not None:
+            return build_thread_node(tid, snapshot, store, now=now) if app.deleted_at is None else None
+        if tid in store.t3_threads():
             return build_thread_node(tid, snapshot, store, now=now)
         return None
 
@@ -828,17 +834,13 @@ def run_live_loop(
                             last_limits_read = now
                         if rebuild_tree:
                             tree_node_cache.clear()
-                            cached_roots = [
-                                t for t in snapshot.threads.values()
-                                if t.parent_thread_id is None and t.deleted_at is None
-                            ]
-                            cached_roots.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
+                            cached_roots = list_root_threads(snapshot, store)
                         roots = cached_roots
 
                         browser.navigation.reconcile_roots(roots, usage.external if usage else (), getattr(usage, "chat_history", None))
 
                         if args.thread_query and not query_resolved:
-                            chosen_id = resolve_thread_id_in_snapshot(snapshot, args.thread_query)
+                            chosen_id = resolve_thread_id(snapshot, store, args.thread_query)
                             if chosen_id:
                                 browser.navigation.selected_id = chosen_id
                                 browser.navigation.detail_id = chosen_id

@@ -4408,3 +4408,148 @@ def test_cli_print_launchd_shipper_and_hub(capsys, monkeypatch: pytest.MonkeyPat
     assert hub["KeepAlive"] is True
     assert hub["RunAtLoad"] is True
     assert hub["ProgramArguments"][1:] == ["--quota-poll"]
+
+
+def test_hub_lists_and_opens_imported_app_threads_with_subagent_rollup(
+    synthetic_t3_dir: Path, tmp_path: Path, capsys,
+):
+    from t3_telemetry.db_t3 import read_t3_state
+    from t3_telemetry.live_activity import build_live_index
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, TurnRecord
+    from t3_telemetry.sync_remote import export_bundle, ingest_bundle
+    from t3_telemetry.thread_view import list_root_nodes, list_root_threads, resolve_thread_node
+
+    hub_store_path = tmp_path / "hub.sqlite"
+    spoke_store_path = tmp_path / "spoke.sqlite"
+
+    spoke = TelemetryStore(spoke_store_path)
+    spoke.upsert_sessions([
+        SessionRecord(
+            "claude:mb-root", "claude", "mb-root", title="MacBook Root",
+            model="claude-opus-4-6", origin_hint="t3",
+            first_ts="2026-11-29T10:00:00Z", last_ts="2026-11-29T10:05:00Z", host="macbook",
+        ),
+        SessionRecord(
+            "claude:mb-child", "claude", "mb-child", title="MacBook Child",
+            model="claude-sonnet-4-6", origin_hint="t3",
+            first_ts="2026-11-29T10:01:00Z", last_ts="2026-11-29T10:04:00Z", host="macbook",
+        ),
+    ])
+    spoke.upsert_turns([
+        TurnRecord(
+            "claude:mb-root", "t-root", started_at="2026-11-29T10:00:00Z",
+            completed_at="2026-11-29T10:05:00Z", prompt="Coordinate work", reply="Done", status="completed",
+        ),
+        TurnRecord(
+            "claude:mb-child", "t-child", started_at="2026-11-29T10:01:00Z",
+            completed_at="2026-11-29T10:04:00Z", prompt="Run checks", reply="All green", status="completed",
+        ),
+    ])
+    spoke.upsert_steps([
+        StepRecord(
+            "claude:mb-root", "ev-r1", "2026-11-29T10:00:30Z", model="claude-opus-4-6",
+            input_tokens=1000, output_tokens=200, turn_id="t-root",
+        ),
+        StepRecord(
+            "claude:mb-child", "ev-c1", "2026-11-29T10:02:00Z", model="claude-sonnet-4-6",
+            input_tokens=400, output_tokens=100, turn_id="t-child",
+        ),
+    ])
+    spoke.replace_t3_graph(
+        [
+            {
+                "thread_id": "th-remote-root", "title": "Imported MacBook Thread",
+                "parent_thread_id": None, "root_thread_id": "th-remote-root",
+                "driver": "claude", "provider_instance_id": "claude_main",
+                "created_at": "2026-11-29T10:00:00Z", "updated_at": "2026-11-29T10:05:00Z",
+                "host": "macbook",
+            },
+            {
+                "thread_id": "th-remote-child", "title": "Imported MacBook Worker",
+                "parent_thread_id": "th-remote-root", "root_thread_id": "th-remote-root",
+                "driver": "claude", "provider_instance_id": "claude_main",
+                "created_at": "2026-11-29T10:01:00Z", "updated_at": "2026-11-29T10:04:00Z",
+                "host": "macbook",
+            },
+        ],
+        [
+            {"session_key": "claude:mb-root", "thread_id": "th-remote-root", "provider_thread_id": "pt-mb-root"},
+            {"session_key": "claude:mb-child", "thread_id": "th-remote-child", "provider_thread_id": "pt-mb-child"},
+        ],
+    )
+    bundle, _ = export_bundle(spoke, "macbook", full=True)
+    spoke.close()
+
+    hub = TelemetryStore(hub_store_path)
+    ingest_bundle(hub, bundle)
+    snapshot = read_t3_state(synthetic_t3_dir)
+
+    # 1. Root discovery merges local snapshot roots and imported store roots without resurrecting children.
+    root_threads = list_root_threads(snapshot, hub)
+    root_ids = [t.thread_id for t in root_threads]
+    assert "th-remote-root" in root_ids
+    assert "th-remote-child" not in root_ids
+    assert "th-root-alpha" in root_ids
+
+    # 2. Imported root node has its own steps, imported child in subagents, launch entry, and rolled-up metrics.
+    remote_node = resolve_thread_node(snapshot, hub, "Imported MacBook Thread")
+    assert remote_node is not None
+    assert remote_node.thread_id == "th-remote-root"
+    assert len(remote_node.steps) == 1
+    assert [c.thread_id for c in remote_node.subagents] == ["th-remote-child"]
+    assert remote_node.self_metrics.input_tokens == 1000
+    assert remote_node.rollup_metrics.input_tokens == 1400
+    assert remote_node.rollup_metrics.output_tokens == 300
+    assert remote_node.rollup_metrics.total_subagents == 1
+    assert any(l.child_thread_id == "th-remote-child" and l.child_present for l in remote_node.launches)
+
+    # Live local thread preserves snapshot status and lineage (and overrides stale store title).
+    from t3_telemetry.aggregator import snapshot_thread_status
+    hub.replace_t3_graph(
+        [{"thread_id": "th-root-alpha", "title": "Stale Store Title", "driver": "claude", "host": "macbook"}],
+        [],
+    )
+    nodes_by_id = {n.thread_id: n for n in list_root_nodes(snapshot, hub, limit=50)}
+    assert "th-root-alpha" in nodes_by_id and "th-remote-root" in nodes_by_id
+    assert nodes_by_id["th-root-alpha"].title == snapshot.threads["th-root-alpha"].title
+    assert nodes_by_id["th-root-alpha"].status == snapshot_thread_status(snapshot, "th-root-alpha")
+
+    # Deleted live snapshot thread is NOT resurrected from store.t3_threads.
+    deleted_snapshot = read_t3_state(synthetic_t3_dir)
+    deleted_snapshot.threads["th-root-alpha"].deleted_at = "2026-11-29T12:00:00Z"
+    assert "th-root-alpha" not in [t.thread_id for t in list_root_threads(deleted_snapshot, hub)]
+
+    # Live index tracks imported thread descendants too.
+    live_index = build_live_index(hub, snapshot)
+    assert "th-remote-root" in live_index
+    assert live_index["th-remote-root"].total_descendants == 1
+    hub.close()
+
+    # 3. CLI `--list --json` includes the imported app thread with its subagent rollup.
+    rc = main(["--t3-dir", str(synthetic_t3_dir), "--store", str(hub_store_path), "--no-store", "--list", "--json"])
+    assert rc == 0
+    listed = {row["thread_id"]: row for row in json.loads(capsys.readouterr().out)}
+    assert "th-remote-root" in listed
+    assert listed["th-remote-root"]["rollup_metrics"]["input_tokens"] == 1400
+    assert [c["thread_id"] for c in listed["th-remote-root"]["subagents"]] == ["th-remote-child"]
+
+    # 4. Hub TUI Overview lists the imported app thread and Enter opens its Session page.
+    args = _live_loop_args(synthetic_t3_dir)
+    args.store = str(hub_store_path)
+    args.no_store = True
+    live_capture = CaptureLive()
+    adapter = ScriptedAdapter(["ENTER", "3", "q"], initial_size=(61, 110))
+    run_live_loop(
+        args,
+        _adapter=adapter,
+        _live_cls=lambda **kw: live_capture,
+        _max_iterations=3,
+    )
+    def _render(frame) -> str:
+        buf = io.StringIO()
+        Console(file=buf, width=110, height=61, force_terminal=False).print(frame)
+        return buf.getvalue()
+
+    rendered_frames = [_render(frame) for frame in live_capture.updates]
+    assert any("Imported MacBook Thread" in text for text in rendered_frames)
+    assert any("Imported MacBook Thread" in text and "Imported MacBook Worker" in text for text in rendered_frames)
