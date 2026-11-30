@@ -38,6 +38,7 @@ from t3_telemetry.providers import FAMILY_LABELS, provider_key
 
 if TYPE_CHECKING:
     from t3_telemetry.agy_quota import AgyQuotaPoller
+    from t3_telemetry.store import TelemetryStore
     from t3_telemetry.quota_log import QuotaReading
 
 WINDOW = timedelta(hours=5)
@@ -281,9 +282,10 @@ class LimitsReader:
     """Keeps per-file read offsets so repeated refreshes stay cheap."""
 
     def __init__(self, t3_dir: Path, *, codex_home: Path | None = None, claude_home: Path | None = None,
-                 agy: "AgyQuotaPoller | None" = None) -> None:
+                 agy: "AgyQuotaPoller | None" = None, store: "TelemetryStore | None" = None) -> None:
         self.t3_dir = Path(t3_dir)
         self.agy = agy
+        self.store = store
         self.codex_home = codex_home or paths.codex_home()
         self.claude_home = claude_home or paths.claude_home()
         self._offsets: dict[Path, int] = {}
@@ -340,6 +342,44 @@ class LimitsReader:
             files.extend((self.codex_home / "sessions" / f"{day:%Y}" / f"{day:%m}" / f"{day:%d}").glob("rollout-*.jsonl"))
         return files
 
+    def _refresh_from_store(self, now: datetime) -> None:
+        if self.store is None:
+            return
+        since = (now.astimezone(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        try:
+            rows = self.store.latest_quota_readings(since)
+        except Exception:
+            return
+        by_instance: dict[str, dict[str, dict[str, tuple[datetime, float, datetime]]]] = {}
+        for row in rows:
+            obs_at = _parse_ts(row["observed_at"])
+            resets_at = _parse_ts(row["resets_at"])
+            if obs_at is None or resets_at is None or resets_at <= obs_at:
+                continue
+            by_instance.setdefault(row["instance_id"], {}).setdefault(row["pool"], {})[row["win"]] = (
+                obs_at,
+                float(row["used"]),
+                resets_at,
+            )
+        for instance, pools in by_instance.items():
+            provider = provider_key(instance, instance)
+            preferred = ("gemini", "all") if provider == "antigravity" else ("all",)
+            pool_order = [p for p in preferred if p in pools] + [p for p in sorted(pools) if p not in preferred]
+            win_5h = None
+            win_weekly = None
+            for pool in pool_order:
+                if win_5h is None and "5h" in pools[pool]:
+                    win_5h = pools[pool]["5h"]
+                if win_weekly is None and "weekly" in pools[pool]:
+                    win_weekly = pools[pool]["weekly"]
+                if win_5h is not None and win_weekly is not None:
+                    break
+            if win_5h is not None:
+                obs_at, used, resets_at = win_5h
+                w_used = win_weekly[1] if win_weekly is not None else None
+                w_resets = win_weekly[2] if win_weekly is not None else None
+                self._note(instance, Observation(used, resets_at, obs_at, weekly_used=w_used, weekly_resets_at=w_resets))
+
     def refresh(self, now: datetime | None = None) -> None:
         now = now or datetime.now(timezone.utc)
         cutoff = (now - WINDOW).timestamp()
@@ -354,6 +394,7 @@ class LimitsReader:
         for path in self._recent((self.claude_home / "projects").glob("*/*.jsonl"), cutoff):
             for line in self._new_lines(path):
                 self._note("claudeAgent", parse_claude_transcript_line(line))
+        self._refresh_from_store(now)
 
     # -- rows ----------------------------------------------------------
     def rows(self) -> list[LimitRow]:
@@ -385,15 +426,20 @@ class LimitsReader:
             if not name and family_count[provider] > 1 and instance not in dict(_DEFAULT_INSTANCES):
                 label = f"{label} ({instance})"
             if provider == "antigravity":
+                obs = self._latest.get(instance)
                 result = self.agy.result(instance) if self.agy else None
-                if self.agy is None:
+                if result is not None and result.observation is not None:
+                    if obs is None or result.observation.observed_at >= obs.observed_at:
+                        obs = result.observation.with_weekly_from(obs)
+                    else:
+                        obs = obs.with_weekly_from(result.observation)
+                if obs is not None:
+                    rows.append(LimitRow(instance, provider, label, obs.used, obs.resets_at, obs.observed_at,
+                                         weekly_used=obs.weekly_used, weekly_resets_at=obs.weekly_resets_at))
+                elif self.agy is None:
                     rows.append(LimitRow(instance, provider, label, note=OFFLINE_NOTE))
                 elif result is None:
                     rows.append(LimitRow(instance, provider, label, note=FETCHING_NOTE))
-                elif result.observation is not None:
-                    obs = result.observation
-                    rows.append(LimitRow(instance, provider, label, obs.used, obs.resets_at, obs.observed_at,
-                                         weekly_used=obs.weekly_used, weekly_resets_at=obs.weekly_resets_at))
                 else:
                     rows.append(LimitRow(instance, provider, label, note=result.error))
                 continue

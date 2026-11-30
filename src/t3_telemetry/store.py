@@ -838,6 +838,23 @@ class TelemetryStore:
         with self.lock:
             return self.conn.execute(query + " ORDER BY instance_id, pool, win, observed_at", params).fetchall()
 
+    def latest_quota_readings(self, since_utc: str) -> list[sqlite3.Row]:
+        """Return the most recent quota reading per (instance_id, pool, win) since ``since_utc``."""
+        with self.lock:
+            return self.conn.execute("""
+                SELECT instance_id, pool, win, observed_at, used, resets_at, source
+                FROM (
+                    SELECT instance_id, pool, win, observed_at, used, resets_at, source,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY instance_id, pool, win
+                               ORDER BY observed_at DESC, rowid DESC
+                           ) AS rn
+                    FROM quota_readings
+                    WHERE observed_at >= ?
+                )
+                WHERE rn = 1
+            """, (utc_iso(since_utc),)).fetchall()
+
     def get_quota_file(self, path: Path) -> tuple[int, int, int] | None:
         with self.lock:
             row = self.conn.execute("SELECT size, mtime_ns, offset FROM quota_files WHERE path=?",
