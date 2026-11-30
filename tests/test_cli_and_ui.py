@@ -4554,3 +4554,34 @@ def test_hub_lists_and_opens_imported_app_threads_with_subagent_rollup(
     rendered_frames = [_render(frame) for frame in live_capture.updates]
     assert any("Imported MacBook Thread" in text for text in rendered_frames)
     assert any("Imported MacBook Thread" in text and "Imported MacBook Worker" in text for text in rendered_frames)
+
+
+def test_chat_list_uniform_resting_color_and_multi_host_badges():
+    from t3_telemetry.cli import _chat_list_title_style, _root_list_rows, _short_host_badge
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.tui import HomeChat
+
+    assert _short_host_badge("Blairs-Macbook-Pro") == "mbp"
+    assert _short_host_badge("Mac-4097") == "mini"
+    assert _short_host_badge("dev-box.local") == "dev-bo"
+    assert _short_host_badge(None) == ""
+    assert _chat_list_title_style("completed") == _chat_list_title_style("idle") == "bold bright_white"
+    assert _chat_list_title_style("running") == "bold bright_green"
+
+    nav = NavigationState(selected_id="t-1", home_focus="usage")
+    roots = [
+        HomeChat("t-1", "Mini Chat", "gemini-4-neon", "antigravity", "T3", "2026-11-30T08:00:00Z", host="Mac-4097"),
+        HomeChat("t-2", "MacBook Chat", "claude-opus", "claude", "T3", "2026-11-30T07:59:00Z", host="Blairs-Macbook-Pro"),
+    ]
+    live_index = {
+        "t-1": LiveActivity("idle"),
+        "t-2": LiveActivity("completed"),
+    }
+    rows = _root_list_rows(roots, nav, 5, 100, None, focused=False, live_index=live_index, header=True)
+    plain = [r.plain for r in rows]
+    assert "mini" in plain[1] and "Mini Chat" in plain[1]
+    assert "mbp" in plain[2] and "MacBook Chat" in plain[2]
+
+    # Single-host lists omit host badges.
+    single_rows = _root_list_rows([roots[0]], nav, 5, 100, None, focused=False, live_index=live_index, header=True)
+    assert "mini" not in single_rows[1].plain

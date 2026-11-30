@@ -494,10 +494,14 @@ def _store_thread_parent(row) -> str | None:
 
 def _merged_app_threads(snapshot: T3StateSnapshot, store: TelemetryStore) -> dict[str, AppThreadRecord]:
     """Merge live snapshot threads with store-backed threads absent from the snapshot."""
-    merged: dict[str, AppThreadRecord] = {
-        tid: app for tid, app in snapshot.threads.items() if app.deleted_at is None
-    }
     store_threads = store.t3_threads()
+    merged: dict[str, AppThreadRecord] = {}
+    for tid, app in snapshot.threads.items():
+        if app.deleted_at is not None:
+            continue
+        row = store_threads.get(tid)
+        row_host = row["host"] if row is not None and "host" in row.keys() else None
+        merged[tid] = replace(app, host=row_host) if row_host and app.host is None else app
     missing_ids = [tid for tid in store_threads if tid not in snapshot.threads]
     if not missing_ids:
         return merged
@@ -542,6 +546,7 @@ def _merged_app_threads(snapshot: T3StateSnapshot, store: TelemetryStore) -> dic
             relationship_to_parent=None,
             created_at=row["created_at"],
             updated_at=updated_at,
+            host=(row["host"] if "host" in row.keys() else None) or next((s.host for s in bound if s.host), None),
         )
     return merged
 

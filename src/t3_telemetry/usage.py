@@ -484,6 +484,7 @@ class ExternalChat:
     model: str | None
     last_active: str | None
     subagents: int = 0
+    host: str | None = None
 
 
 def session_title(session, prompt: str | None = None) -> str:
@@ -515,7 +516,7 @@ def external_chats(sessions: dict, bindings: dict[str, str], threads: dict,
             continue
         last = max((sessions[k].last_ts for k in keys if sessions[k].last_ts), default=None)
         chats.append(ExternalChat(row_id, session_title(root, (prompts or {}).get(root.session_key)), ORIGIN_LABELS.get(root.origin_hint, "unknown"),
-                                  family_label(provider_key(root.provider)), root.model, last, len(keys) - 1))
+                                  family_label(provider_key(root.provider)), root.model, last, len(keys) - 1, host=root.host))
     chats.sort(key=lambda c: (c.last_active or "", c.thread_id), reverse=True)
     return chats
 
