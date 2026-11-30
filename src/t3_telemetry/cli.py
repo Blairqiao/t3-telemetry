@@ -1503,10 +1503,11 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
                 line.append(" ")
             else:
                 line.append("  ")
-        # The title's color carries the status. Cold-cache rows share the badge's red/yellow
-        # instead so they stand out. The tint and the badge keep their colors on the selected
-        # row; the selection style sits underneath (stylize_before) instead of replacing them.
-        if cold:
+        # Running titles retain their status color, including on the selected row.
+        # Cache warnings remain visible in the badge; resting cold titles also use its tint.
+        if status == "running":
+            title_style = _chat_list_title_style(status)
+        elif cold:
             title_style = badge.style
         elif is_selected:
             title_style = ""

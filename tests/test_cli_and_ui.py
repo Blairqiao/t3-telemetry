@@ -3588,7 +3588,7 @@ def _span_styles_at(text, index):
     return {str(span.style) for span in text.spans if span.start <= index < span.end}
 
 
-def test_running_row_shows_cold_title_and_rate_and_leaves_activity_to_inspector():
+def test_running_row_keeps_green_title_and_cold_badge_and_rate():
     from datetime import timedelta
     from t3_telemetry.cli import _root_list_rows
     from t3_telemetry.live_activity import LiveActivity
@@ -3610,12 +3610,28 @@ def test_running_row_shows_cold_title_and_rate_and_leaves_activity_to_inspector(
             # The column header names the unit, so the cell carries only the figure.
             assert "≈38  " in plain and "tok/s" not in plain
             title_at = plain.index("Busy [bold]chat[/]")
-            assert "bold bright_red" in _span_styles_at(row, title_at)
+            assert "bold bright_green" in _span_styles_at(row, title_at)
             badge_at = plain.index("COLD $")
             assert "bold bright_red" in _span_styles_at(row, badge_at)
             # Selection sits underneath the cues rather than erasing them.
             assert focused == (str(row.spans[0].style) == "bold cyan" and row.spans[0].start == 0
                                and row.spans[0].end == len(plain))
+
+
+def test_running_title_stays_green_when_selected_and_warm():
+    from t3_telemetry.cli import _root_list_rows
+    from t3_telemetry.live_activity import LiveActivity
+
+    now, roots, usage = _live_home_fixture()
+    usage.cache_snapshots = {}
+    nav = NavigationState(selected_id="t-busy")
+    for width in (110, 70):
+        for focused in (False, True):
+            row = _root_list_rows(
+                roots, nav, 5, width, None, focused, usage=usage, now=now,
+                live_index={"t-busy": LiveActivity("running")},
+            )[0]
+            assert "bold bright_green" in _span_styles_at(row, row.plain.index("Busy"))
 
 
 def test_narrow_row_keeps_marker_and_total_and_inspector_holds_detail():
