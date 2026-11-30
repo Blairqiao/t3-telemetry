@@ -170,7 +170,7 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store = TelemetryStore(path)
     assert "turn_id" in {row[1] for row in store.conn.execute("PRAGMA table_info(steps)")}
     assert store.conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
-    assert store.get_meta("schema_version") == "8"
+    assert store.get_meta("schema_version") == "9"
     store.set_file(tmp_path / "new", "claude", 1, 2, 3, None)
     store.close()
     store = TelemetryStore(path)
@@ -200,7 +200,7 @@ def test_v3_migration_through_v7_clears_file_checkpoints(tmp_path):
     store = TelemetryStore(path)
     assert store.get_file(tmp_path / "agy.db") is None
     assert store.get_file(tmp_path / "codex.jsonl") is None
-    assert store.get_meta("schema_version") == "8"
+    assert store.get_meta("schema_version") == "9"
     store.close()
 
 
@@ -227,7 +227,7 @@ def test_v4_migration_cleans_claude_and_synthetic(tmp_path):
     remaining_steps = store.steps_for(["claude:s1"])
     assert len(remaining_steps) == 1
     assert remaining_steps[0]["model"] == "claude-opus-5-5"
-    assert store.get_meta("schema_version") == "8"
+    assert store.get_meta("schema_version") == "9"
     store.close()
 
 
@@ -362,7 +362,7 @@ def test_v6_migration_backfills_suffixes_and_preserves_history(tmp_path):
     store.close()
 
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "8"
+    assert store.get_meta("schema_version") == "9"
     assert store.get_file(source) is None
     session, = store.sessions()
     assert (session.session_key, session.reasoning_level) == (key, None)
@@ -429,7 +429,7 @@ def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
 
     # First migration open: adds columns, invalidates file cursors, preserves usage and quota.
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "8"
+    assert store.get_meta("schema_version") == "9"
     assert store.get_file(source) is None
     assert store.get_quota_file(quota_file) == (50, 60, 50)
     assert len(store.quota_readings()) == 1
@@ -442,7 +442,7 @@ def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
 
     # Second open: already v8, idempotent and keeps new file cursor intact.
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "8"
+    assert store.get_meta("schema_version") == "9"
     assert store.get_file(source) == (100, 200, 100)
     assert len(store.all_steps()) == 1
     store.close()
@@ -641,3 +641,111 @@ def test_live_queries_use_indexes_bound_running_items_and_avoid_temp_btrees(tmp_
         assert "SCAN turn_items" not in plan_text, plan_text
         assert "USING INDEX" in plan_text, plan_text
     store.close()
+
+
+def test_v8_to_v9_migration_adds_host_columns_and_preserves_files(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "v8.sqlite"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '8');
+        CREATE TABLE files (path TEXT PRIMARY KEY, provider TEXT NOT NULL, size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL, offset INTEGER NOT NULL, session_key TEXT);
+        INSERT INTO files VALUES ('/logs/a.jsonl', 'claude', 100, 200, 100, 'claude:a');
+        CREATE TABLE sessions (
+            session_key TEXT PRIMARY KEY, provider TEXT NOT NULL, native_id TEXT NOT NULL,
+            parent_session_key TEXT, title TEXT, cwd TEXT, model TEXT,
+            origin_hint TEXT NOT NULL DEFAULT 'unknown', first_ts TEXT, last_ts TEXT,
+            reasoning_level TEXT, speed TEXT
+        );
+        INSERT INTO sessions (session_key, provider, native_id, title) VALUES ('claude:a', 'claude', 'a', 'Alpha');
+        CREATE TABLE turns (
+            session_key TEXT NOT NULL, turn_id TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'provider_turn',
+            started_at TEXT, completed_at TEXT, prompt TEXT, prompt_truncated INTEGER NOT NULL DEFAULT 0,
+            reply TEXT, reply_truncated INTEGER NOT NULL DEFAULT 0, context_limit INTEGER,
+            status TEXT, PRIMARY KEY (session_key, turn_id)
+        );
+        CREATE TABLE t3_threads (
+            thread_id TEXT PRIMARY KEY, title TEXT, parent_thread_id TEXT, root_thread_id TEXT,
+            driver TEXT, provider_instance_id TEXT, created_at TEXT, updated_at TEXT
+        );
+        INSERT INTO t3_threads (thread_id, title) VALUES ('t-old', 'Old Thread');
+    """)
+    conn.commit()
+    conn.close()
+
+    store = TelemetryStore(path)
+    session_cols = {row[1] for row in store.conn.execute("PRAGMA table_info(sessions)")}
+    thread_cols = {row[1] for row in store.conn.execute("PRAGMA table_info(t3_threads)")}
+    assert "host" in session_cols
+    assert "host" in thread_cols
+    assert store.get_meta("schema_version") == "9"
+    # Migration < 9 must NOT delete files checkpoints.
+    assert [tuple(r) for r in store.conn.execute("SELECT path, offset FROM files").fetchall()] == [("/logs/a.jsonl", 100)]
+    assert store.conn.execute("SELECT host FROM sessions WHERE session_key='claude:a'").fetchone()[0] is None
+    assert store.conn.execute("SELECT host FROM t3_threads WHERE thread_id='t-old'").fetchone()[0] is None
+    store.close()
+
+
+def test_session_and_thread_host_coalesce_and_session_rows(tmp_path):
+    from t3_telemetry.store import session_rows
+
+    store = TelemetryStore(tmp_path / "host.db")
+    store.upsert_sessions([
+        SessionRecord("claude:m1", "claude", "m1", title="MacBook", host="macbook", last_ts="2026-11-10T10:00:00Z"),
+        SessionRecord("claude:h1", "claude", "h1", title="Mini", host="mac-mini", last_ts="2026-11-10T11:00:00Z"),
+    ])
+    # Upserting with host=None must preserve existing host via COALESCE.
+    store.upsert_sessions([
+        SessionRecord("claude:m1", "claude", "m1", title="MacBook Updated", host=None),
+    ])
+    by_key = store.sessions_by_key()
+    assert by_key["claude:m1"].host == "macbook"
+    assert by_key["claude:m1"].title == "MacBook Updated"
+    assert by_key["claude:h1"].host == "mac-mini"
+
+    # Multi-host t3_threads must not clobber each other and must preserve host on None update.
+    store.replace_t3_graph(
+        [{"thread_id": "t-mb", "title": "MB Thread", "host": "macbook"}],
+        [{"session_key": "claude:m1", "thread_id": "t-mb"}],
+    )
+    store.replace_t3_graph(
+        [{"thread_id": "t-mini", "title": "Mini Thread", "host": "mac-mini"}],
+        [{"session_key": "claude:h1", "thread_id": "t-mini"}],
+    )
+    store.replace_t3_graph([{"thread_id": "t-mb", "title": "MB Renamed", "host": None}], [])
+    threads = store.t3_threads()
+    assert threads["t-mb"]["host"] == "macbook"
+    assert threads["t-mb"]["title"] == "MB Renamed"
+    assert threads["t-mini"]["host"] == "mac-mini"
+
+    rows = {r["session_key"]: r for r in session_rows(store)}
+    assert rows["claude:m1"]["host"] == "macbook"
+    assert rows["claude:h1"]["host"] == "mac-mini"
+    store.close()
+
+
+def test_paths_host_and_push_helpers(monkeypatch):
+    from t3_telemetry import paths
+
+    monkeypatch.delenv("T3_TELEMETRY_HOST", raising=False)
+    monkeypatch.delenv("T3_TELEMETRY_PUSH_TARGET", raising=False)
+    monkeypatch.delenv("T3_TELEMETRY_REMOTE_CMD", raising=False)
+    monkeypatch.setattr(paths.socket, "gethostname", lambda: "my-macbook.local")
+
+    assert paths.local_host() == "my-macbook"
+    monkeypatch.setenv("T3_TELEMETRY_HOST", "env-host")
+    assert paths.local_host() == "env-host"
+    assert paths.local_host("flag-host") == "flag-host"
+
+    assert paths.push_target() is None
+    monkeypatch.setenv("T3_TELEMETRY_PUSH_TARGET", "mac-mini")
+    assert paths.push_target() == "mac-mini"
+    assert paths.push_target("other-hub") == "other-hub"
+
+    assert paths.remote_ingest_cmd() == "t3-top --ingest"
+    monkeypatch.setenv("T3_TELEMETRY_REMOTE_CMD", "/opt/t3-top --ingest")
+    assert paths.remote_ingest_cmd() == "/opt/t3-top --ingest"
+    assert paths.remote_ingest_cmd("/custom/t3-top --ingest") == "/custom/t3-top --ingest"

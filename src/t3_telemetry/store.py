@@ -17,7 +17,7 @@ from t3_telemetry.reasoning import extract_model_reasoning_level
 if TYPE_CHECKING:
     from t3_telemetry.quota_log import QuotaReading
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 
@@ -36,6 +36,7 @@ class SessionRecord:
     last_ts: str | None = None
     reasoning_level: str | None = None
     speed: str | None = None
+    host: str | None = None
 
 
 @dataclass(slots=True)
@@ -177,7 +178,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   session_key TEXT PRIMARY KEY, provider TEXT NOT NULL, native_id TEXT NOT NULL,
   parent_session_key TEXT, title TEXT, cwd TEXT, model TEXT,
   origin_hint TEXT NOT NULL DEFAULT 'unknown', first_ts TEXT, last_ts TEXT, reasoning_level TEXT,
-  speed TEXT
+  speed TEXT, host TEXT
 );
 CREATE TABLE IF NOT EXISTS steps (
   session_key TEXT NOT NULL, event_id TEXT NOT NULL, ts TEXT NOT NULL, model TEXT,
@@ -209,7 +210,7 @@ CREATE INDEX IF NOT EXISTS turn_items_session_status_started ON turn_items(sessi
 CREATE INDEX IF NOT EXISTS turn_items_turn_status_started ON turn_items(session_key, turn_id, status, started_at, item_id);
 CREATE TABLE IF NOT EXISTS t3_threads (
   thread_id TEXT PRIMARY KEY, title TEXT, parent_thread_id TEXT, root_thread_id TEXT,
-  driver TEXT, provider_instance_id TEXT, created_at TEXT, updated_at TEXT
+  driver TEXT, provider_instance_id TEXT, created_at TEXT, updated_at TEXT, host TEXT
 );
 CREATE TABLE IF NOT EXISTS t3_bindings (
   session_key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT
@@ -232,14 +233,16 @@ class TelemetryStore:
         path = Path(path)
         self.lock = Lock()
         if read_only:
-            self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+            self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
             self.conn.row_factory = sqlite3.Row
+            self.conn.execute("PRAGMA busy_timeout=5000")
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn = sqlite3.connect(path, check_same_thread=False, timeout=5.0)
         self.conn.row_factory = sqlite3.Row
         with self.lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA busy_timeout=5000")
             self.conn.executescript(_SCHEMA)
             with self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")
@@ -293,6 +296,13 @@ class TelemetryStore:
                     self.conn.execute("ALTER TABLE turns ADD COLUMN status TEXT")
                     if row is not None and int(row[0]) >= 8:
                         self.conn.execute("DELETE FROM files WHERE provider IN ('claude', 'codex', 'antigravity')")
+                if row is not None and int(row[0]) < 9:
+                    session_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(sessions)")}
+                    if "host" not in session_columns:
+                        self.conn.execute("ALTER TABLE sessions ADD COLUMN host TEXT")
+                    thread_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(t3_threads)")}
+                    if "host" not in thread_columns:
+                        self.conn.execute("ALTER TABLE t3_threads ADD COLUMN host TEXT")
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
@@ -306,9 +316,9 @@ class TelemetryStore:
     def _upsert_sessions(self, records: list[SessionRecord]) -> None:
         self.conn.executemany("""
             INSERT INTO sessions (session_key, provider, native_id, parent_session_key,
-              title, cwd, model, origin_hint, first_ts, last_ts, reasoning_level, speed)
+              title, cwd, model, origin_hint, first_ts, last_ts, reasoning_level, speed, host)
             VALUES (:session_key, :provider, :native_id, :parent_session_key,
-              :title, :cwd, :model, :origin_hint, :first_ts, :last_ts, :reasoning_level, :speed)
+              :title, :cwd, :model, :origin_hint, :first_ts, :last_ts, :reasoning_level, :speed, :host)
             ON CONFLICT(session_key) DO UPDATE SET
               provider=COALESCE(excluded.provider, sessions.provider),
               native_id=COALESCE(excluded.native_id, sessions.native_id),
@@ -317,6 +327,7 @@ class TelemetryStore:
               model=COALESCE(excluded.model, sessions.model),
               reasoning_level=COALESCE(excluded.reasoning_level, sessions.reasoning_level),
               speed=COALESCE(excluded.speed, sessions.speed),
+              host=COALESCE(excluded.host, sessions.host),
               origin_hint=CASE WHEN
                 (CASE excluded.origin_hint WHEN 't3' THEN 3 WHEN 'cli' THEN 2 WHEN 'sdk' THEN 1 ELSE 0 END) >
                 (CASE sessions.origin_hint WHEN 't3' THEN 3 WHEN 'cli' THEN 2 WHEN 'sdk' THEN 1 ELSE 0 END)
@@ -743,31 +754,35 @@ class TelemetryStore:
         ordered = sorted(readings, key=lambda reading: reading.observed_at)
         if not ordered:
             return 0
-        inserted = 0
         with self.lock, self.conn:
             # Serialize the latest-row check with writes from other connections.
             self.conn.execute("BEGIN IMMEDIATE")
-            for reading in ordered:
-                key = (reading.instance_id, reading.pool, reading.win)
-                observed = utc_iso(reading.observed_at)
-                reset = utc_iso(reading.resets_at)
-                if min_gap_seconds > 0:
-                    latest = self.conn.execute("""
-                        SELECT observed_at, used, resets_at FROM quota_readings
-                        WHERE instance_id=? AND pool=? AND win=?
-                        ORDER BY observed_at DESC, rowid DESC LIMIT 1
-                    """, key).fetchone()
-                    if (latest and latest["observed_at"] <= observed and latest["resets_at"] == reset
-                            and abs(latest["used"] - reading.used) <= 1e-12):
-                        gap = datetime.fromisoformat(observed) - datetime.fromisoformat(latest["observed_at"])
-                        if gap.total_seconds() < min_gap_seconds:
-                            continue
-                cursor = self.conn.execute("""
-                    INSERT OR IGNORE INTO quota_readings
-                    (instance_id, pool, win, observed_at, used, resets_at, source, bucket_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """, (*key, observed, reading.used, reset, reading.source, reading.bucket_id))
-                inserted += cursor.rowcount
+            return self._insert_quota_readings(ordered, min_gap_seconds=min_gap_seconds)
+
+    def _insert_quota_readings(self, readings: Iterable[QuotaReading], *, min_gap_seconds: float = 300.0) -> int:
+        ordered = sorted(readings, key=lambda reading: reading.observed_at)
+        inserted = 0
+        for reading in ordered:
+            key = (reading.instance_id, reading.pool, reading.win)
+            observed = utc_iso(reading.observed_at)
+            reset = utc_iso(reading.resets_at)
+            if min_gap_seconds > 0:
+                latest = self.conn.execute("""
+                    SELECT observed_at, used, resets_at FROM quota_readings
+                    WHERE instance_id=? AND pool=? AND win=?
+                    ORDER BY observed_at DESC, rowid DESC LIMIT 1
+                """, key).fetchone()
+                if (latest and latest["observed_at"] <= observed and latest["resets_at"] == reset
+                        and abs(latest["used"] - reading.used) <= 1e-12):
+                    gap = datetime.fromisoformat(observed) - datetime.fromisoformat(latest["observed_at"])
+                    if gap.total_seconds() < min_gap_seconds:
+                        continue
+            cursor = self.conn.execute("""
+                INSERT OR IGNORE INTO quota_readings
+                (instance_id, pool, win, observed_at, used, resets_at, source, bucket_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, (*key, observed, reading.used, reset, reading.source, reading.bucket_id))
+            inserted += cursor.rowcount
         return inserted
 
     def quota_readings(self, since_utc: str | None = None) -> list[sqlite3.Row]:
@@ -803,20 +818,29 @@ class TelemetryStore:
 
     def replace_t3_graph(self, threads: list[dict], bindings: list[dict]) -> None:
         with self.lock, self.conn:
-            for thread in threads:
-                columns = ("thread_id", "title", "parent_thread_id", "root_thread_id", "driver",
-                           "provider_instance_id", "created_at", "updated_at")
-                self.conn.execute("""INSERT INTO t3_threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title,
-                    parent_thread_id=excluded.parent_thread_id, root_thread_id=excluded.root_thread_id,
-                    driver=excluded.driver, provider_instance_id=excluded.provider_instance_id,
-                    created_at=excluded.created_at, updated_at=excluded.updated_at""",
-                    tuple(thread.get(c) for c in columns))
-            for binding in bindings:
-                self.conn.execute("""INSERT INTO t3_bindings VALUES (?, ?, ?)
-                    ON CONFLICT(session_key) DO UPDATE SET thread_id=excluded.thread_id,
-                    provider_thread_id=excluded.provider_thread_id""",
-                    (binding["session_key"], binding["thread_id"], binding.get("provider_thread_id")))
+            self._upsert_t3_graph(threads, bindings)
+
+    def _upsert_t3_graph(self, threads: list[dict], bindings: list[dict]) -> None:
+        columns = ("thread_id", "title", "parent_thread_id", "root_thread_id", "driver",
+                   "provider_instance_id", "created_at", "updated_at", "host")
+        for thread in threads:
+            self.conn.execute("""
+                INSERT INTO t3_threads (thread_id, title, parent_thread_id, root_thread_id, driver,
+                  provider_instance_id, created_at, updated_at, host)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title,
+                  parent_thread_id=excluded.parent_thread_id, root_thread_id=excluded.root_thread_id,
+                  driver=excluded.driver, provider_instance_id=excluded.provider_instance_id,
+                  created_at=excluded.created_at, updated_at=excluded.updated_at,
+                  host=COALESCE(excluded.host, t3_threads.host)
+            """, tuple(thread.get(c) for c in columns))
+        for binding in bindings:
+            self.conn.execute("""
+                INSERT INTO t3_bindings (session_key, thread_id, provider_thread_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_key) DO UPDATE SET thread_id=excluded.thread_id,
+                  provider_thread_id=excluded.provider_thread_id
+            """, (binding["session_key"], binding["thread_id"], binding.get("provider_thread_id")))
 
     def mark_origin_under(self, root: Path, origin: str) -> int:
         """Assign the origin to sessions with an unknown origin and return the count."""
@@ -940,6 +964,7 @@ def session_rows(store: TelemetryStore, limit: int = 50) -> list[dict]:
             "session_key": root_key, "thread_id": thread_id, "origin": origin,
             "provider": ", ".join(label for label in PROVIDER_ORDER if label in labels),
             "title": title, "model": root.model or step_models.get(root_key),
+            "host": root.host,
             "last_active": last_active, "last_ts": last_active, "subagents": subagents,
             "tokens": sum(counts[name] for name in token_names[:4]), **counts,
         })

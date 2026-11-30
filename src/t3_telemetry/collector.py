@@ -47,11 +47,12 @@ class SyncStats:
 
 class Collector:
     def __init__(self, store: TelemetryStore, roots: SourceRoots, reader: Callable = read_agy_conversation,
-                 agy_cli_dir: Path | None = None):
+                 agy_cli_dir: Path | None = None, host: str | None = None):
         self.store = store
         self._last_mirrored_snapshot: T3StateSnapshot | None = None
         self.roots = roots
         self.reader = reader
+        self.host = paths.local_host(host)
         # Folders outside T3 that keep their own conversation_summaries.db index of titles.
         native = [root.parent for root in roots.antigravity_dirs
                   if root.name == "conversations" and root.parent.name != "antigravity-acp"]
@@ -68,7 +69,14 @@ class Collector:
         if not names:
             return False
         updates = [
-            SessionRecord(session.session_key, session.provider, session.native_id, title=title, cwd=cwd)
+            SessionRecord(
+                session.session_key,
+                session.provider,
+                session.native_id,
+                title=title,
+                cwd=cwd,
+                host=session.host or self.host,
+            )
             for session in self.store.sessions()
             if session.provider == "antigravity" and not session.title and not session.cwd
             and session.native_id in names
@@ -128,6 +136,9 @@ class Collector:
                     )
                 else:
                     result = parse_antigravity_conversation(path.stem, self.roots.t3_dir, reader=self.reader)
+                for session in result.sessions:
+                    if session.host is None:
+                        session.host = self.host
                 self.store.commit_file_batch(path, provider, size, mtime, result)
                 # Binding inference and step backfill also depend on the stored native data.
                 self._last_mirrored_snapshot = None
@@ -157,7 +168,7 @@ class Collector:
         if self._name_agy_cli_sessions():
             stats.wrote_data = True
         if snapshot is not None and snapshot is not self._last_mirrored_snapshot:
-            mirror_t3_graph(self.store, snapshot)
+            mirror_t3_graph(self.store, snapshot, host=self.host)
             self._last_mirrored_snapshot = snapshot
             stats.wrote_data = True
         try:
