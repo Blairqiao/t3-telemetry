@@ -329,6 +329,7 @@ class AppThreadRecord:
     settled_override: str | None = None
     unsettled_at: str | None = None
     snoozed_until: str | None = None
+    host: str | None = None
 
     def is_inactive(self, now: datetime | None = None) -> bool:
         """Return True if the thread is settled, archived, deleted, or actively snoozed in T3."""

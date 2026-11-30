@@ -1351,6 +1351,28 @@ def _home_model_label(chat, width: int | None = None) -> Text:
 LIST_HEADER_STYLE = "dim"
 
 
+def _short_host_badge(host: str | None) -> str:
+    """Compact machine label for multi-host chat lists."""
+    if not host or not isinstance(host, str):
+        return ""
+    cleaned = host.strip()
+    if not cleaned:
+        return ""
+    lower = cleaned.lower()
+    if "macbook" in lower or "mbp" in lower:
+        return "mbp"
+    if "mini" in lower or lower.startswith("mac-"):
+        return "mini"
+    return lower.split(".")[0][:6]
+
+
+def _chat_list_title_style(status: str) -> str:
+    """Resting chats (idle/completed) share one uniform color; active/error states stay distinct."""
+    if status == "completed":
+        return get_status_style("idle") or "bold"
+    return get_status_style(status) or "bold"
+
+
 def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, usage=None, syncing=False, now: datetime | None = None,
                     live_index: Mapping[str, LiveActivity] | None = None, *, header: bool = False):
     """Chat list rows; with ``header`` the first row names the columns and takes one of ``visible_rows``."""
@@ -1401,7 +1423,10 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
     live_w = max([len(rate) for rate in rates] + [len("tok/s")])
 
     prefix_w = 2
-    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - prefix_w - token_w - 20))
+    distinct_hosts = {b for b in (_short_host_badge(getattr(r, "host", None)) for r in roots) if b}
+    host_badges = [_short_host_badge(getattr(r, "host", None)) for r in window] if len(distinct_hosts) > 1 else [""] * len(window)
+    host_w = max((len(b) for b in host_badges), default=0) if len(distinct_hosts) > 1 else 0
+    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - prefix_w - (host_w + 1 if host_w else 0) - token_w - 20))
     if model_w:
         model_w = max(model_w, len("Model"))
 
@@ -1409,6 +1434,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         return (
             inner_width
             - prefix_w
+            - (host_w + 1 if host_w else 0)
             - (2 + model_w if model_w else 0)
             - (2 + live_w if live_w else 0)
             - (2 + cache_w if cache_w else 0)
@@ -1427,11 +1453,13 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         live_w = 0
     if _title_space() < 14:
         cache_w = 0
+    if _title_space() < 14:
+        host_w = 0
     title_w = max(1, _title_space())
 
     if header:
         head = Text(style=LIST_HEADER_STYLE)
-        head.append(" " * prefix_w)
+        head.append(" " * (prefix_w + (host_w + 1 if host_w else 0)))
         head.append("Chat".ljust(title_w))
         if model_w:
             head.append("  " + "Model".ljust(model_w))
@@ -1443,13 +1471,15 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         head.append(total_head.rjust(token_w))
         body.append(_fit(head, inner_width))
 
-    for root, total_str, badge, status, rate, cold in zip(window, totals, badges, statuses, rates, cold_tints):
+    for root, host_badge, total_str, badge, status, rate, cold in zip(window, host_badges, totals, badges, statuses, rates, cold_tints):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
 
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
+        if host_w:
+            line.append(host_badge.ljust(host_w) + " ", style="dim")
         # The title's color carries the status. Cold-cache rows share the badge's red/yellow
         # instead so they stand out. The tint and the badge keep their colors on the selected
         # row; the selection style sits underneath (stylize_before) instead of replacing them.
@@ -1458,7 +1488,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         elif is_selected:
             title_style = ""
         else:
-            title_style = get_status_style(status) or "bold"
+            title_style = _chat_list_title_style(status)
         title = _fit(Text(root.title or root.thread_id, style=title_style), title_w)
         line.append_text(title)
         line.append(" " * (title_w - title.cell_len))
