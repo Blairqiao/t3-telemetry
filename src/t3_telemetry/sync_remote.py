@@ -239,6 +239,8 @@ def _export_records(
         cutoff = utc_iso(last_exported_dt - timedelta(seconds=OVERLAP_SECONDS))
         last_step_rowid = int(prior_cursor.get("last_step_rowid", 0))
         last_quota_rowid = int(prior_cursor.get("last_quota_rowid", 0))
+        raw_change_seq = prior_cursor.get("last_change_seq")
+        last_change_seq = int(raw_change_seq) if raw_change_seq is not None else None
 
         local_session_keys = {
             row[0]
@@ -248,15 +250,58 @@ def _export_records(
             ).fetchall()
         }
 
-        step_rows = conn.execute(
-            """
-            SELECT st.* FROM steps st
-            JOIN sessions s ON s.session_key = st.session_key
-            WHERE (s.host IS NULL OR s.host = ?)
-              AND (st.rowid > ? OR st.ts >= ?)
-            """,
-            (source_host, last_step_rowid, cutoff),
-        ).fetchall()
+        changed_session_keys: set[str] = set()
+        changed_step_pairs: list[tuple[str, str]] = []
+        changed_turn_session_keys: set[str] = set()
+        changed_item_session_keys: set[str] = set()
+        changed_thread_ids: set[str] = set()
+        changed_binding_keys: set[str] = set()
+        if last_change_seq is not None:
+            for row in conn.execute(
+                "SELECT table_name, record_key, sub_key FROM sync_changes WHERE seq > ?",
+                (last_change_seq,),
+            ).fetchall():
+                table = row["table_name"]
+                rec_key = row["record_key"]
+                sub_key = row["sub_key"]
+                if table == "sessions":
+                    if rec_key in local_session_keys:
+                        changed_session_keys.add(rec_key)
+                elif table == "steps":
+                    if rec_key in local_session_keys:
+                        changed_step_pairs.append((rec_key, sub_key))
+                elif table == "turns":
+                    if rec_key in local_session_keys:
+                        changed_turn_session_keys.add(rec_key)
+                elif table == "turn_items":
+                    if rec_key in local_session_keys:
+                        changed_item_session_keys.add(rec_key)
+                elif table == "t3_threads":
+                    changed_thread_ids.add(rec_key)
+                elif table == "t3_bindings":
+                    changed_binding_keys.add(rec_key)
+
+        step_map: dict[tuple[str, str], sqlite3.Row] = {
+            (row["session_key"], row["event_id"]): row
+            for row in conn.execute(
+                """
+                SELECT st.* FROM steps st
+                JOIN sessions s ON s.session_key = st.session_key
+                WHERE (s.host IS NULL OR s.host = ?)
+                  AND (st.rowid > ? OR st.ts >= ?)
+                """,
+                (source_host, last_step_rowid, cutoff),
+            ).fetchall()
+        }
+        if changed_step_pairs:
+            missing_step_pairs = [pair for pair in changed_step_pairs if pair not in step_map]
+            for start in range(0, len(missing_step_pairs), 200):
+                chunk = missing_step_pairs[start : start + 200]
+                where = " OR ".join("(session_key = ? AND event_id = ?)" for _ in chunk)
+                params = [val for pair in chunk for val in pair]
+                for row in conn.execute(f"SELECT * FROM steps WHERE {where}", params).fetchall():
+                    step_map[(row["session_key"], row["event_id"])] = row
+        step_rows = list(step_map.values())
 
         recent_session_keys = {
             row[0]
@@ -267,28 +312,59 @@ def _export_records(
         }
         step_session_keys = {row["session_key"] for row in step_rows}
 
-        updated_thread_rows = conn.execute(
-            """
-            SELECT * FROM t3_threads
-            WHERE (host IS NULL OR host = ?)
-              AND (updated_at >= ? OR created_at >= ?)
-            """,
-            (source_host, cutoff, cutoff),
-        ).fetchall()
-        updated_thread_ids = {row["thread_id"] for row in updated_thread_rows}
+        updated_thread_map: dict[str, sqlite3.Row] = {
+            row["thread_id"]: row
+            for row in conn.execute(
+                """
+                SELECT * FROM t3_threads
+                WHERE (host IS NULL OR host = ?)
+                  AND (updated_at >= ? OR created_at >= ?)
+                """,
+                (source_host, cutoff, cutoff),
+            ).fetchall()
+        }
+        missing_changed_threads = changed_thread_ids - set(updated_thread_map)
+        if missing_changed_threads:
+            for row in _select_by_keys(
+                conn,
+                "SELECT * FROM t3_threads WHERE thread_id IN",
+                missing_changed_threads,
+            ):
+                if row["host"] is None or row["host"] == source_host:
+                    updated_thread_map[row["thread_id"]] = row
+        updated_thread_rows = list(updated_thread_map.values())
+        updated_thread_ids = set(updated_thread_map)
 
-        updated_thread_bindings = _select_by_keys(
-            conn,
-            "SELECT * FROM t3_bindings WHERE thread_id IN",
-            updated_thread_ids,
-        )
+        updated_binding_map: dict[str, sqlite3.Row] = {
+            row["session_key"]: row
+            for row in _select_by_keys(
+                conn,
+                "SELECT * FROM t3_bindings WHERE thread_id IN",
+                updated_thread_ids,
+            )
+        }
+        if changed_binding_keys:
+            for row in _select_by_keys(
+                conn,
+                "SELECT * FROM t3_bindings WHERE session_key IN",
+                changed_binding_keys,
+            ):
+                updated_binding_map[row["session_key"]] = row
+        updated_thread_bindings = list(updated_binding_map.values())
         bound_local_session_keys = {
             row["session_key"]
             for row in updated_thread_bindings
             if row["session_key"] in local_session_keys
         }
 
-        active_session_keys = recent_session_keys | step_session_keys | bound_local_session_keys
+        active_session_keys = (
+            recent_session_keys
+            | step_session_keys
+            | bound_local_session_keys
+            | changed_session_keys
+            | changed_turn_session_keys
+            | changed_item_session_keys
+        )
 
         session_rows = _select_by_keys(
             conn,
@@ -420,6 +496,7 @@ def export_bundle(
             "last_exported_at": exported_at,
             "last_step_rowid": conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM steps").fetchone()[0],
             "last_quota_rowid": conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM quota_readings").fetchone()[0],
+            "last_change_seq": conn.execute("SELECT COALESCE(MAX(seq), 0) FROM sync_changes").fetchone()[0],
         }
         if target and any(records.values()):
             if prior_cursor and prior_cursor.get("overlap_digest") == _records_digest(records):

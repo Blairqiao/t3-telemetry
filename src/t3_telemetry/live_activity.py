@@ -519,8 +519,8 @@ def build_live_index(
     ref_now = _ensure_utc(now)
     snap = snapshot if snapshot is not None else T3StateSnapshot()
     sessions = store.sessions_by_key()
-    bindings = store.bindings()
-    index = build_descendant_index(snap, sessions, bindings)
+    bindings, store_threads = store.live_bindings_and_threads()
+    index = build_descendant_index(snap, sessions, bindings, store_threads)
 
     incoming_links: dict[str, list[SubagentLinkRecord]] = defaultdict(list)
     for parent_id, links in snap.subagents_by_parent.items():
@@ -534,6 +534,9 @@ def build_live_index(
     thread_ids: set[str] = {
         tid for tid, app in snap.threads.items() if app.deleted_at is None
     }
+    for tid in store_threads:
+        if tid not in snap.threads:
+            thread_ids.add(tid)
     for tid in index.bindings.values():
         app = snap.threads.get(tid)
         if app is None or app.deleted_at is None:

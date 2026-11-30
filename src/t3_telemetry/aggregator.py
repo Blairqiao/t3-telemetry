@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from t3_telemetry.db_t3 import T3StateSnapshot
 from t3_telemetry.models import (
@@ -74,6 +75,7 @@ class DescendantIndex:
     lineage_by_parent: dict[str, list[str]]
     native_children_by_parent: dict[str, list[str]]
     subagent_parents_by_child: dict[str, set[str]]
+    store_threads: Mapping[str, Any] = field(default_factory=dict)
 
     def own_session_keys(self, kind: OwnerKind, owner_id: str) -> list[str]:
         if kind == "thread":
@@ -102,6 +104,15 @@ class DescendantIndex:
             if app.parent_thread_id and app.parent_thread_id != thread_id:
                 if kind != "thread" or app.parent_thread_id != owner_id:
                     return True
+        else:
+            store_row = self.store_threads.get(thread_id)
+            if store_row is not None:
+                store_parent = store_row["parent_thread_id"] or (
+                    store_row["root_thread_id"] if store_row["root_thread_id"] != thread_id else None
+                )
+                if store_parent and store_parent != thread_id:
+                    if kind != "thread" or store_parent != owner_id:
+                        return True
         other_parents = self.subagent_parents_by_child.get(thread_id, set())
         if kind == "thread":
             other_parents = other_parents - {owner_id}
@@ -192,9 +203,11 @@ def build_descendant_index(
     snapshot: T3StateSnapshot,
     sessions: dict[str, SessionRecord],
     bindings: dict[str, str],
+    store_threads: Mapping[str, Any] | None = None,
 ) -> DescendantIndex:
     """Build reusable indexes for deterministic direct-child resolution."""
     resolved_bindings = effective_session_bindings(snapshot, bindings)
+    stored = dict(store_threads) if store_threads else {}
     sessions_by_thread: dict[str, list[str]] = defaultdict(list)
     for key, owner in resolved_bindings.items():
         if key in sessions:
@@ -208,8 +221,28 @@ def build_descendant_index(
             continue
         if thread.parent_thread_id and thread.parent_thread_id != thread.thread_id:
             lineage_by_parent[thread.parent_thread_id].append(thread.thread_id)
+    for tid, row in stored.items():
+        if tid in snapshot.threads:
+            continue
+        parent_id = row["parent_thread_id"] or (
+            row["root_thread_id"] if row["root_thread_id"] != tid else None
+        )
+        if not parent_id or parent_id == tid:
+            continue
+        parent_app = snapshot.threads.get(parent_id)
+        if parent_app is not None and parent_app.deleted_at is not None:
+            continue
+        lineage_by_parent[parent_id].append(tid)
+
+    def _lineage_created_at(cid: str) -> str:
+        app = snapshot.threads.get(cid)
+        if app is not None:
+            return app.created_at or ""
+        row = stored.get(cid)
+        return (row["created_at"] or "") if row is not None else ""
+
     for child_ids in lineage_by_parent.values():
-        child_ids.sort(key=lambda cid: (snapshot.threads[cid].created_at or "", cid))
+        child_ids.sort(key=lambda cid: (_lineage_created_at(cid), cid))
 
     native_children_by_parent: dict[str, list[str]] = defaultdict(list)
     for key, session in sessions.items():
@@ -236,6 +269,7 @@ def build_descendant_index(
         lineage_by_parent=dict(lineage_by_parent),
         native_children_by_parent=dict(native_children_by_parent),
         subagent_parents_by_child=dict(subagent_parents_by_child),
+        store_threads=stored,
     )
 
 
@@ -273,6 +307,8 @@ def build_subagent_launches(
     subagent_links: list,
     snapshot: T3StateSnapshot,
     agy_telemetry: ConversationTelemetry | None,
+    *,
+    store_threads: Mapping[str, Any] | None = None,
 ) -> list[SubagentLaunch]:
     """One launch per known invocation of an immediate child, merged across Sources A/B/C.
 
@@ -319,26 +355,36 @@ def build_subagent_launches(
         )
 
     # Source B: thread lineage (discovery only).
-    lineage_threads = [
-        th for th in snapshot.threads.values()
+    lineage_entries: list[tuple[str, str, str | None]] = [
+        (th.thread_id, th.title or "", th.created_at)
+        for th in snapshot.threads.values()
         if th.parent_thread_id == node.thread_id and th.thread_id != node.thread_id and th.deleted_at is None
     ]
-    lineage_threads.sort(key=lambda th: (th.created_at or "", th.thread_id))
-    for th in lineage_threads:
-        existing = by_target.get(th.thread_id)
+    if store_threads:
+        for tid, row in store_threads.items():
+            if tid in snapshot.threads or tid == node.thread_id:
+                continue
+            parent_id = row["parent_thread_id"] or (
+                row["root_thread_id"] if row["root_thread_id"] != tid else None
+            )
+            if parent_id == node.thread_id:
+                lineage_entries.append((tid, row["title"] or "", row["created_at"]))
+    lineage_entries.sort(key=lambda item: (item[2] or "", item[0]))
+    for tid, title, created_at in lineage_entries:
+        existing = by_target.get(tid)
         if existing is not None:
             if "B" not in existing.sources:
                 existing.sources.append("B")
             continue
         add(
             SubagentLaunch(
-                launch_id=f"child:{th.thread_id}",
-                title=th.title or "",
+                launch_id=f"child:{tid}",
+                title=title,
                 origin="lineage",
-                status=status_by_id.get(th.thread_id, "unknown"),
-                child_thread_id=th.thread_id,
-                launched_at=th.created_at,
-                launch_time_source="child thread created" if th.created_at else None,
+                status=status_by_id.get(tid, "unknown"),
+                child_thread_id=tid,
+                launched_at=created_at,
+                launch_time_source="child thread created" if created_at else None,
                 sources=["B"],
             )
         )

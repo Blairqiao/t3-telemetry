@@ -17,7 +17,7 @@ from t3_telemetry.context_limits import context_limit_for
 from t3_telemetry.db_t3 import T3StateSnapshot, parse_iso_duration
 from t3_telemetry.live_activity import native_session_status
 from t3_telemetry.models import (
-    ContextSample, ModelStep, RecordedText, RequestUsage, SubagentLaunch, ThreadTelemetryNode,
+    AppThreadRecord, ContextSample, ModelStep, RecordedText, RequestUsage, SubagentLaunch, ThreadTelemetryNode,
     TokenMetricsSummary, ToolCallDetail, TurnItem, TurnMetrics,
 )
 from t3_telemetry.providers import provider_key
@@ -155,8 +155,10 @@ def build_thread_node(thread_id: str, snapshot: T3StateSnapshot, store: Telemetr
     """Build a telemetry tree, sharing store indexes across its descendants."""
     sessions = store.sessions_by_key()
     bindings = store.bindings()
-    index = build_descendant_index(snapshot, sessions, bindings)
+    store_threads = store.t3_threads()
+    index = build_descendant_index(snapshot, sessions, bindings, store_threads=store_threads)
     ctx = {"store": store, "sessions": sessions, "bindings": index.bindings, "index": index,
+           "store_threads": store_threads,
            "syncing": store.get_meta("last_sync_at") is None, "now": now or datetime.now(timezone.utc)}
     visited: set[tuple[str, str]] = (
         {("thread", v) if isinstance(v, str) else v for v in _visited}
@@ -309,8 +311,25 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
     index.claim("thread", thread_id, visited)
     keys = index.own_session_keys("thread", thread_id)
     app = snapshot.threads.get(thread_id)
+    store_threads = ctx.get("store_threads") or {}
+    store_row = store_threads.get(thread_id) if app is None else None
     pt = snapshot.get_provider_thread(thread_id)
-    status = snapshot_thread_status(snapshot, thread_id)
+    recent_key = max(keys, key=lambda key: (sessions[key].last_ts or "", key)) if keys else None
+    has_snapshot_state = (
+        app is not None
+        or pt is not None
+        or bool(snapshot.provider_turns_by_thread.get(thread_id))
+        or bool(snapshot.subagents_by_parent.get(thread_id))
+    )
+    if has_snapshot_state:
+        status = snapshot_thread_status(snapshot, thread_id)
+    elif recent_key is not None:
+        native = _native_status(
+            ctx["store"], recent_key, sessions[recent_key], ctx.get("now") or datetime.now(timezone.utc),
+        )
+        status = "running" if native in ("running", "recent") else native if native in ("completed", "failed") else "idle"
+    else:
+        status = "idle"
     steps, fields, metrics = _own_data(keys, ctx, status == "running")
     syncing = ctx["syncing"]
     for provider_thread in snapshot.provider_threads_by_thread.get(thread_id, []):
@@ -327,16 +346,45 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
         or next((s.model for s in reversed(steps) if s.model), None)
         or "unknown"
     )
+    title = (
+        app.title if app is not None
+        else (store_row["title"] if store_row is not None and store_row["title"] else thread_id)
+    )
+    driver = (
+        app.default_provider if app is not None
+        else ((store_row["driver"] or "") if store_row is not None else "")
+    )
+    provider_instance_id = (
+        app.provider_instance_id if app is not None
+        else (store_row["provider_instance_id"] if store_row is not None else None)
+    )
+    updated_at = (
+        app.updated_at if app is not None
+        else (
+            (store_row["updated_at"] if store_row is not None and store_row["updated_at"] else None)
+            or (sessions[recent_key].last_ts if recent_key is not None else None)
+            or (store_row["created_at"] if store_row is not None else None)
+        )
+    )
+    provider = (
+        provider_key(app.default_provider, app.provider_instance_id) if app is not None
+        else (
+            provider_key(store_row["driver"], store_row["provider_instance_id"])
+            if store_row is not None and (store_row["driver"] or store_row["provider_instance_id"])
+            else (sessions[keys[0]].provider if keys else None)
+        )
+    )
     node = ThreadTelemetryNode(
-        thread_id=thread_id, title=app.title if app else thread_id,
-        driver=app.default_provider if app else "", provider_instance_id=app.provider_instance_id if app else None,
+        thread_id=thread_id, title=title,
+        driver=driver, provider_instance_id=provider_instance_id,
         model=thread_model, thinking_level=_reasoning_for_thread(
             thread_model, app, pt, getattr(snapshot, "runs_by_thread", {}).get(thread_id, ()),
             (sessions[key] for key in keys),
         ),
-        updated_at=app.updated_at if app else None, status=status, native_id=pt.native_id if pt else None,
+        updated_at=updated_at, status=status,
+        native_id=pt.native_id if pt else (sessions[recent_key].native_id if recent_key is not None else None),
         active_provider_thread_id=pt.provider_thread_id if pt else None,
-        provider=provider_key(app.default_provider, app.provider_instance_id) if app else (sessions[keys[0]].provider if keys else None),
+        provider=provider,
         store_state="syncing" if syncing else "ready", steps=steps, combined_steps=list(steps),
         self_metrics=metrics, rollup_metrics=replace(metrics), **fields,
     )
@@ -356,7 +404,7 @@ def _build_thread_node(thread_id, snapshot, ctx, visited):
             node.subagents.append(child)
             native_children.append((sessions[child_ref.owner_id], child))
 
-    node.launches = build_subagent_launches(node, links, snapshot, None)
+    node.launches = build_subagent_launches(node, links, snapshot, None, store_threads=store_threads)
     for session, child in native_children:
         if not any(launch.child_thread_id == child.thread_id for launch in node.launches):
             node.launches.append(_native_launch(session, child))
@@ -383,8 +431,10 @@ def build_session_node(row_id: str, store: TelemetryStore, now: datetime | None 
         return None
     snap = snapshot if snapshot is not None else T3StateSnapshot()
     bindings = store.bindings()
-    index = build_descendant_index(snap, sessions, bindings)
+    store_threads = store.t3_threads()
+    index = build_descendant_index(snap, sessions, bindings, store_threads=store_threads)
     ctx = {"store": store, "sessions": sessions, "bindings": index.bindings, "index": index,
+           "store_threads": store_threads,
            "snapshot": snap, "syncing": store.get_meta("last_sync_at") is None, "prompts": store.first_prompts()}
     now = now or datetime.now(timezone.utc)
     ctx["now"] = now
@@ -432,14 +482,128 @@ def _build_session_node(key, ctx, visited, now):
     return node
 
 
+def _store_thread_parent(row) -> str | None:
+    parent = row["parent_thread_id"]
+    if parent and parent != row["thread_id"]:
+        return parent
+    root = row["root_thread_id"]
+    if root and root != row["thread_id"]:
+        return root
+    return None
+
+
+def _merged_app_threads(snapshot: T3StateSnapshot, store: TelemetryStore) -> dict[str, AppThreadRecord]:
+    """Merge live snapshot threads with store-backed threads absent from the snapshot."""
+    merged: dict[str, AppThreadRecord] = {
+        tid: app for tid, app in snapshot.threads.items() if app.deleted_at is None
+    }
+    store_threads = store.t3_threads()
+    missing_ids = [tid for tid in store_threads if tid not in snapshot.threads]
+    if not missing_ids:
+        return merged
+
+    sessions = store.sessions_by_key()
+    sessions_by_thread: dict[str, list] = defaultdict(list)
+    for session_key, tid in store.bindings().items():
+        session = sessions.get(session_key)
+        if session is not None and tid in store_threads and tid not in snapshot.threads:
+            sessions_by_thread[tid].append(session)
+    for bound in sessions_by_thread.values():
+        bound.sort(key=lambda s: (s.last_ts or "", s.session_key), reverse=True)
+
+    for tid in missing_ids:
+        row = store_threads[tid]
+        bound = sessions_by_thread.get(tid, ())
+        model = next((s.model for s in bound if s.model), None)
+        thinking = next(
+            (
+                normalize_reasoning_level(s.reasoning_level) or extract_model_reasoning_level(s.model)
+                for s in bound
+                if s.reasoning_level or s.model
+            ),
+            None,
+        )
+        updated_at = (
+            row["updated_at"]
+            or next((s.last_ts for s in bound if s.last_ts), None)
+            or row["created_at"]
+        )
+        merged[tid] = AppThreadRecord(
+            thread_id=tid,
+            project_id=None,
+            title=row["title"] or "",
+            default_provider=row["driver"] or (bound[0].provider if bound else ""),
+            provider_instance_id=row["provider_instance_id"],
+            model=model,
+            thinking_level=thinking,
+            active_provider_thread_id=None,
+            parent_thread_id=_store_thread_parent(row),
+            root_thread_id=row["root_thread_id"],
+            relationship_to_parent=None,
+            created_at=row["created_at"],
+            updated_at=updated_at,
+        )
+    return merged
+
+
+def list_root_threads(snapshot: T3StateSnapshot, store: TelemetryStore) -> list[AppThreadRecord]:
+    """Return non-deleted root app threads from the live snapshot and persisted store."""
+    merged = _merged_app_threads(snapshot, store)
+    roots = [t for t in merged.values() if t.parent_thread_id is None and t.deleted_at is None]
+    roots.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
+    return roots
+
+
+def resolve_thread_id(snapshot: T3StateSnapshot, store: TelemetryStore, query: str | None = None) -> str | None:
+    """Resolve a thread ID across the live snapshot and persisted store."""
+    merged = _merged_app_threads(snapshot, store)
+    if not merged:
+        return None
+
+    if query is None or query.strip() == "":
+        roots = [t for t in merged.values() if t.parent_thread_id is None and t.deleted_at is None]
+        candidates = roots or list(merged.values())
+        candidates.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
+        return candidates[0].thread_id
+
+    raw_q = query.strip()
+    q = raw_q.lower()
+
+    if raw_q in merged:
+        return raw_q
+
+    prefix_matches = [t for t in merged.values() if t.thread_id.lower().startswith(q)]
+    if prefix_matches:
+        prefix_matches.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
+        return prefix_matches[0].thread_id
+
+    for pt in snapshot.provider_threads.values():
+        if pt.native_id and pt.native_id.lower().startswith(q) and pt.thread_id in merged:
+            return pt.thread_id
+
+    sessions = store.sessions_by_key()
+    for session_key, tid in store.bindings().items():
+        if tid not in merged:
+            continue
+        session = sessions.get(session_key)
+        if session and session.native_id and session.native_id.lower().startswith(q):
+            return tid
+
+    title_matches = [t for t in merged.values() if q in (t.title or "").lower()]
+    if title_matches:
+        title_matches.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
+        return title_matches[0].thread_id
+
+    return None
+
+
 def resolve_thread_node(snapshot: T3StateSnapshot, store: TelemetryStore, query: str | None = None) -> ThreadTelemetryNode | None:
-    """Resolve a query against the snapshot and build its store-backed node."""
-    thread_id = resolve_thread_id_in_snapshot(snapshot, query)
+    """Resolve a query against the snapshot and store, then build its node."""
+    thread_id = resolve_thread_id(snapshot, store, query)
     return build_thread_node(thread_id, snapshot, store) if thread_id is not None else None
 
 
 def list_root_nodes(snapshot: T3StateSnapshot, store: TelemetryStore, limit: int = 20) -> list[ThreadTelemetryNode]:
     """Build non-deleted root nodes in most recently updated order."""
-    roots = [t for t in snapshot.threads.values() if t.parent_thread_id is None and t.deleted_at is None]
-    roots.sort(key=lambda t: t.updated_at or t.created_at or "", reverse=True)
+    roots = list_root_threads(snapshot, store)
     return [build_thread_node(t.thread_id, snapshot, store) for t in roots[:limit]]

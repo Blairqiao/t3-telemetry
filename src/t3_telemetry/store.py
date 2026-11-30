@@ -227,6 +227,115 @@ CREATE TABLE IF NOT EXISTS quota_files (
 );
 """
 
+_SYNC_CHANGE_DDL: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS sync_changes (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      table_name TEXT NOT NULL,
+      record_key TEXT NOT NULL,
+      sub_key TEXT NOT NULL DEFAULT '',
+      UNIQUE(table_name, record_key, sub_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS sync_changes_table_seq ON sync_changes(table_name, seq)",
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_sessions_ai AFTER INSERT ON sessions
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'sessions' AND record_key = NEW.session_key AND sub_key = '';
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('sessions', NEW.session_key, '');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_sessions_au AFTER UPDATE ON sessions
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'sessions' AND record_key = NEW.session_key AND sub_key = '';
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('sessions', NEW.session_key, '');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_steps_ai AFTER INSERT ON steps
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'steps' AND record_key = NEW.session_key AND sub_key = NEW.event_id;
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('steps', NEW.session_key, NEW.event_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_steps_au AFTER UPDATE ON steps
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'steps' AND record_key = NEW.session_key AND sub_key = NEW.event_id;
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('steps', NEW.session_key, NEW.event_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_turns_ai AFTER INSERT ON turns
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'turns' AND record_key = NEW.session_key AND sub_key = NEW.turn_id;
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('turns', NEW.session_key, NEW.turn_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_turns_au AFTER UPDATE ON turns
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'turns' AND record_key = NEW.session_key AND sub_key = NEW.turn_id;
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('turns', NEW.session_key, NEW.turn_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_turn_items_ai AFTER INSERT ON turn_items
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'turn_items' AND record_key = NEW.session_key AND sub_key = NEW.item_id;
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('turn_items', NEW.session_key, NEW.item_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_turn_items_au AFTER UPDATE ON turn_items
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 'turn_items' AND record_key = NEW.session_key AND sub_key = NEW.item_id;
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('turn_items', NEW.session_key, NEW.item_id);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_threads_ai AFTER INSERT ON t3_threads
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 't3_threads' AND record_key = NEW.thread_id AND sub_key = '';
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('t3_threads', NEW.thread_id, '');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_threads_au AFTER UPDATE ON t3_threads
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 't3_threads' AND record_key = NEW.thread_id AND sub_key = '';
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('t3_threads', NEW.thread_id, '');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_bindings_ai AFTER INSERT ON t3_bindings
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 't3_bindings' AND record_key = NEW.session_key AND sub_key = '';
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('t3_bindings', NEW.session_key, '');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_bindings_au AFTER UPDATE ON t3_bindings
+    BEGIN
+      DELETE FROM sync_changes WHERE table_name = 't3_bindings' AND record_key = NEW.session_key AND sub_key = '';
+      INSERT INTO sync_changes (table_name, record_key, sub_key)
+      VALUES ('t3_bindings', NEW.session_key, '');
+    END
+    """,
+)
+
 
 class TelemetryStore:
     def __init__(self, path: Path, *, read_only: bool = False):
@@ -303,6 +412,8 @@ class TelemetryStore:
                     thread_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(t3_threads)")}
                     if "host" not in thread_columns:
                         self.conn.execute("ALTER TABLE t3_threads ADD COLUMN host TEXT")
+                for ddl in _SYNC_CHANGE_DDL:
+                    self.conn.execute(ddl)
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
@@ -833,6 +944,14 @@ class TelemetryStore:
                   driver=excluded.driver, provider_instance_id=excluded.provider_instance_id,
                   created_at=excluded.created_at, updated_at=excluded.updated_at,
                   host=COALESCE(excluded.host, t3_threads.host)
+                WHERE t3_threads.title IS NOT excluded.title
+                  OR t3_threads.parent_thread_id IS NOT excluded.parent_thread_id
+                  OR t3_threads.root_thread_id IS NOT excluded.root_thread_id
+                  OR t3_threads.driver IS NOT excluded.driver
+                  OR t3_threads.provider_instance_id IS NOT excluded.provider_instance_id
+                  OR t3_threads.created_at IS NOT excluded.created_at
+                  OR t3_threads.updated_at IS NOT excluded.updated_at
+                  OR t3_threads.host IS NOT COALESCE(excluded.host, t3_threads.host)
             """, tuple(thread.get(c) for c in columns))
         for binding in bindings:
             self.conn.execute("""
@@ -840,6 +959,8 @@ class TelemetryStore:
                 VALUES (?, ?, ?)
                 ON CONFLICT(session_key) DO UPDATE SET thread_id=excluded.thread_id,
                   provider_thread_id=excluded.provider_thread_id
+                WHERE t3_bindings.thread_id IS NOT excluded.thread_id
+                  OR t3_bindings.provider_thread_id IS NOT excluded.provider_thread_id
             """, (binding["session_key"], binding["thread_id"], binding.get("provider_thread_id")))
 
     def mark_origin_under(self, root: Path, origin: str) -> int:
@@ -883,6 +1004,30 @@ class TelemetryStore:
     def t3_threads(self) -> dict[str, sqlite3.Row]:
         with self.lock:
             return {row["thread_id"]: row for row in self.conn.execute("SELECT * FROM t3_threads")}
+
+    def live_bindings_and_threads(self) -> tuple[dict[str, str], dict[str, dict[str, str | None]]]:
+        """Return (bindings, minimal t3_threads lineage rows) in a single query."""
+        bindings: dict[str, str] = {}
+        threads: dict[str, dict[str, str | None]] = {}
+        with self.lock:
+            rows = self.conn.execute("""
+                SELECT 0 AS kind, session_key AS k1, thread_id AS k2, NULL AS k3, NULL AS k4
+                FROM t3_bindings
+                UNION ALL
+                SELECT 1 AS kind, thread_id AS k1, parent_thread_id AS k2, root_thread_id AS k3, created_at AS k4
+                FROM t3_threads
+            """).fetchall()
+        for row in rows:
+            if row["kind"] == 0:
+                bindings[row["k1"]] = row["k2"]
+            else:
+                threads[row["k1"]] = {
+                    "thread_id": row["k1"],
+                    "parent_thread_id": row["k2"],
+                    "root_thread_id": row["k3"],
+                    "created_at": row["k4"],
+                }
+        return bindings, threads
 
 
 def attribute_session(session_key: str, sessions: dict[str, SessionRecord], bindings: dict[str, str], threads: dict) -> tuple[str, bool]:
