@@ -82,12 +82,6 @@ from t3_telemetry.tui import (
     window_start,
 )
 from t3_telemetry.ui import (
-    CHART_AQUA,
-    CHART_BLUE,
-    CHART_MAGENTA,
-    CHART_ORANGE,
-    CHART_VIOLET,
-    CHART_YELLOW,
     SELECTED_ROW_STYLE,
     TurnSummary,
     format_measure,
@@ -1357,11 +1351,12 @@ def _home_model_label(chat, width: int | None = None) -> Text:
 LIST_HEADER_STYLE = "dim"
 
 
+# Muted xterm-256 cube hues so host dots stay quiet next to titles and provider pills.
 _HOST_DOT_COLORS = {
-    "mini": CHART_BLUE,
-    "mbp": CHART_MAGENTA,
+    "mini": "#5f87af",
+    "mbp": "#af87af",
 }
-_HOST_FALLBACK_COLORS = (CHART_AQUA, CHART_ORANGE, CHART_VIOLET, CHART_YELLOW)
+_HOST_FALLBACK_COLORS = ("#5f8787", "#af875f", "#8787af", "#87af87")
 
 
 def _short_host_badge(host: str | None) -> str:
