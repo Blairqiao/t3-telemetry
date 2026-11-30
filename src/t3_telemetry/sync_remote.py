@@ -706,6 +706,25 @@ def push_to_remote(
     now: datetime | None = None,
 ) -> PushResult:
     """Export local telemetry deltas and pipe them over non-interactive SSH to ``target``."""
+    import fcntl
+
+    # Serialize export, delivery, and acknowledgment across shipper processes.
+    # A SQLite transaction here would block collectors during network I/O.
+    lock_path = store.path.with_name(f"{store.path.name}.push-lock")
+    with lock_path.open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _push_locked(store, target, source_host, remote_cmd, full, runner, now)
+
+
+def _push_locked(
+    store: TelemetryStore,
+    target: str,
+    source_host: str,
+    remote_cmd: str,
+    full: bool,
+    runner: Callable[..., subprocess.CompletedProcess] | None,
+    now: datetime | None,
+) -> PushResult:
     payload, next_cursor = export_bundle(
         store,
         source_host,

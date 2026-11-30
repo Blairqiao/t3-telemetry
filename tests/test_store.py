@@ -355,6 +355,8 @@ def test_v6_migration_backfills_suffixes_and_preserves_history(tmp_path):
     ])
     store.set_file(source, "antigravity", 6, 12, 0, key)
     with store.conn:
+        store.conn.execute("DROP TRIGGER sync_changes_sessions_au")
+        store.conn.execute("DROP TRIGGER sync_changes_steps_au")
         store.conn.execute("ALTER TABLE sessions DROP COLUMN reasoning_level")
         store.conn.execute("ALTER TABLE steps DROP COLUMN reasoning_level")
         store.conn.execute("ALTER TABLE steps DROP COLUMN user_turn_id")
@@ -421,6 +423,8 @@ def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     store.insert_quota_readings([QuotaReading("codex", "all", "5h", 0.25, now + timedelta(hours=5), now, "live")])
     with store.conn:
+        store.conn.execute("DROP TRIGGER sync_changes_sessions_au")
+        store.conn.execute("DROP TRIGGER sync_changes_steps_au")
         store.conn.execute("ALTER TABLE sessions DROP COLUMN speed")
         store.conn.execute("ALTER TABLE steps DROP COLUMN speed")
         store.conn.execute("ALTER TABLE steps DROP COLUMN cache_write_1h")
@@ -522,6 +526,7 @@ def test_interim_v8_store_adds_turns_status_column_and_invalidates_files(tmp_pat
     store = TelemetryStore(path)
     store.set_file(source, "codex", 10, 20, 10, "codex:1")
     with store.conn:
+        store.conn.execute("DROP TRIGGER sync_changes_turns_au")
         store.conn.execute("ALTER TABLE turns DROP COLUMN status")
         store.conn.execute("UPDATE meta SET value='8' WHERE key='schema_version'")
     store.close()

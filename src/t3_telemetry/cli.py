@@ -29,10 +29,7 @@ from rich.table import Table
 from rich.text import Text
 
 from t3_telemetry.activity import build_activity_entries, launch_targets
-from t3_telemetry.aggregator import (
-    resolve_thread_id_in_snapshot,
-    snapshot_thread_status,
-)
+from t3_telemetry.aggregator import snapshot_thread_status
 from t3_telemetry.cache_cost import (
     cache_alert_items,
     collect_ttl_profiles_from_store,
@@ -332,8 +329,8 @@ def t3_state_problem(t3_dir: Path) -> str | None:
     db_path = paths.t3_state_db(t3_dir)
     if db_path.is_file():
         return None
-    return (f"T3 state not found at {db_path}. Chat titles and thread views need T3 Code; "
-            "usage from native session files still works. Point at T3 with --t3-dir or "
+    return (f"T3 state not found at {db_path}. Showing available telemetry from the store and native session files. "
+            "Point at T3 with --t3-dir or "
             "T3_TELEMETRY_T3_DIR if it lives elsewhere.")
 
 
@@ -448,7 +445,7 @@ def run_live_loop(
     history_store = _history_store if _history_store is not None else ContextHistoryStore()
     browser = TelemetryBrowser(adapter, history_store=history_store)
     if t3_state_problem(t3_dir):
-        browser.navigation.notice = f"No T3 state at {paths.t3_state_db(t3_dir)}; usage only (see --t3-dir)"
+        browser.navigation.notice = f"No T3 state at {paths.t3_state_db(t3_dir)} (see --t3-dir)"
     live_factory = _live_cls or Live
 
     store_path = paths.store_path(args.store)
