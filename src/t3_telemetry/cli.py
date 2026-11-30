@@ -82,6 +82,12 @@ from t3_telemetry.tui import (
     window_start,
 )
 from t3_telemetry.ui import (
+    CHART_AQUA,
+    CHART_BLUE,
+    CHART_MAGENTA,
+    CHART_ORANGE,
+    CHART_VIOLET,
+    CHART_YELLOW,
     SELECTED_ROW_STYLE,
     TurnSummary,
     format_measure,
@@ -1351,6 +1357,13 @@ def _home_model_label(chat, width: int | None = None) -> Text:
 LIST_HEADER_STYLE = "dim"
 
 
+_HOST_DOT_COLORS = {
+    "mini": CHART_BLUE,
+    "mbp": CHART_MAGENTA,
+}
+_HOST_FALLBACK_COLORS = (CHART_AQUA, CHART_ORANGE, CHART_VIOLET, CHART_YELLOW)
+
+
 def _short_host_badge(host: str | None) -> str:
     """Compact machine label for multi-host chat lists."""
     if not host or not isinstance(host, str):
@@ -1364,6 +1377,16 @@ def _short_host_badge(host: str | None) -> str:
     if "mini" in lower or lower.startswith("mac-"):
         return "mini"
     return lower.split(".")[0][:6]
+
+
+def _host_dot_style(host: str | None) -> str:
+    """Color for a chat's host dot in multi-host lists."""
+    label = _short_host_badge(host)
+    if not label:
+        return ""
+    if label in _HOST_DOT_COLORS:
+        return _HOST_DOT_COLORS[label]
+    return _HOST_FALLBACK_COLORS[sum(ord(ch) for ch in label) % len(_HOST_FALLBACK_COLORS)]
 
 
 def _chat_list_title_style(status: str) -> str:
@@ -1424,9 +1447,10 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
 
     prefix_w = 2
     distinct_hosts = {b for b in (_short_host_badge(getattr(r, "host", None)) for r in roots) if b}
-    host_badges = [_short_host_badge(getattr(r, "host", None)) for r in window] if len(distinct_hosts) > 1 else [""] * len(window)
-    host_w = max((len(b) for b in host_badges), default=0) if len(distinct_hosts) > 1 else 0
-    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - prefix_w - (host_w + 1 if host_w else 0) - token_w - 20))
+    show_host_dot = len(distinct_hosts) > 1
+    host_styles = [_host_dot_style(getattr(r, "host", None)) for r in window] if show_host_dot else [""] * len(window)
+    host_w = 2 if show_host_dot else 0
+    model_w = min(max((_home_model_label(root).cell_len for root in window), default=0), max(0, inner_width - prefix_w - host_w - token_w - 20))
     if model_w:
         model_w = max(model_w, len("Model"))
 
@@ -1434,7 +1458,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         return (
             inner_width
             - prefix_w
-            - (host_w + 1 if host_w else 0)
+            - host_w
             - (2 + model_w if model_w else 0)
             - (2 + live_w if live_w else 0)
             - (2 + cache_w if cache_w else 0)
@@ -1459,7 +1483,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
 
     if header:
         head = Text(style=LIST_HEADER_STYLE)
-        head.append(" " * (prefix_w + (host_w + 1 if host_w else 0)))
+        head.append(" " * (prefix_w + host_w))
         head.append("Chat".ljust(title_w))
         if model_w:
             head.append("  " + "Model".ljust(model_w))
@@ -1471,7 +1495,7 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         head.append(total_head.rjust(token_w))
         body.append(_fit(head, inner_width))
 
-    for root, host_badge, total_str, badge, status, rate, cold in zip(window, host_badges, totals, badges, statuses, rates, cold_tints):
+    for root, host_style, total_str, badge, status, rate, cold in zip(window, host_styles, totals, badges, statuses, rates, cold_tints):
         # The pointer always marks the selection; only the focused section highlights it.
         is_pointed = root.thread_id == nav.selected_id
         is_selected = focused and is_pointed
@@ -1479,7 +1503,11 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         line = Text()
         line.append("▶ " if is_pointed else "  ", style="bold cyan" if focused else "dim")
         if host_w:
-            line.append(host_badge.ljust(host_w) + " ", style="dim")
+            if host_style:
+                line.append("●", style=host_style)
+                line.append(" ")
+            else:
+                line.append("  ")
         # The title's color carries the status. Cold-cache rows share the badge's red/yellow
         # instead so they stand out. The tint and the badge keep their colors on the selected
         # row; the selection style sits underneath (stylize_before) instead of replacing them.
