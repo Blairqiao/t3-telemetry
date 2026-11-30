@@ -50,7 +50,7 @@ If `statev2.sqlite` is missing or unreadable, `t3-top` prints the path it checke
 
 ## Privacy
 
-- **Local data:** Telemetry records stay on your machine. T3's database and the Antigravity databases are opened read-only (`?mode=ro`). Harness files are only read. `t3-top` never reads T3's `secrets/`, `clerk/`, or auth tables. T3's `acp_token.json` is never read or written.
+- **Local data:** Telemetry records stay on your machine by default. An explicit `--push` sends stored telemetry, including retained prompt, reply, and tool excerpts, to the configured SSH host. T3's database and the Antigravity databases are opened read-only (`?mode=ro`). Harness files are only read. `t3-top` never reads T3's `secrets/`, `clerk/`, or auth tables. T3's `acp_token.json` is never read or written.
 - **Live quota queries:** Provider CLIs contact their services using their existing sign-ins to retrieve rate limits. These queries run no models. To display current 5-hour and weekly windows, `t3-top` invokes:
   - Antigravity: `agy -p /usage --output-format json` per configured account (authenticating via that account's keychain).
   - Claude Code: `claude -p /usage --no-session-persistence --output-format stream-json --verbose` (reads rate limits without creating session transcripts or running models).
@@ -238,29 +238,31 @@ To aggregate telemetry from both a Mac Mini and a MacBook into one SQLite store 
 
 ### 1. One-time migration (optional)
 
-If you already have history in `~/.t3-telemetry/telemetry.sqlite` on your MacBook and want to seed the Mac Mini store first, create a consistent SQLite backup before copying—never `cp` a live WAL-mode database while `t3-top` is writing:
+If you already have history in `~/.t3-telemetry/telemetry.sqlite` on your MacBook and the Mac Mini has no telemetry store yet, you can seed it with a consistent SQLite backup. If the hub already has a store, use the shipper setup and a full push to merge existing history.
 
 ```bash
 sqlite3 ~/.t3-telemetry/telemetry.sqlite ".backup /tmp/telemetry-backup.sqlite"
-ssh mac-mini "mkdir -p ~/.t3-telemetry"
-scp /tmp/telemetry-backup.sqlite mac-mini:~/.t3-telemetry/telemetry.sqlite
+ssh mac-mini 'mkdir -p ~/.t3-telemetry && test ! -e ~/.t3-telemetry/telemetry.sqlite' &&
+  scp /tmp/telemetry-backup.sqlite mac-mini:~/.t3-telemetry/telemetry.sqlite
 rm /tmp/telemetry-backup.sqlite
 ```
 
 ### 2. Mac Mini hub setup
 
-Generate and load the `launchd` agent so the Mac Mini keeps recording 5h and weekly quota readings in the background:
+Generate and load the `launchd` agent so the Mac Mini keeps recording 5h and weekly quota readings in the background.
 
 ```bash
+mkdir -p ~/Library/LaunchAgents
 t3-top --print-launchd hub > ~/Library/LaunchAgents/com.t3-telemetry.hub-quota-poll.plist
 launchctl load -w ~/Library/LaunchAgents/com.t3-telemetry.hub-quota-poll.plist
 ```
 
 ### 3. MacBook shipper setup
 
-Non-interactive SSH on macOS does not load `~/.zshrc`, so pass the full path to `t3-top` on the Mac Mini via `--remote-cmd` (find it with `ssh mac-mini 'zsh -lc "which t3-top"'`):
+Verify that `ssh -o BatchMode=yes mac-mini true` succeeds first. Pass the full path to `t3-top` on the Mac Mini via `--remote-cmd` so the shipper can find it under non-interactive SSH.
 
 ```bash
+mkdir -p ~/Library/LaunchAgents
 t3-top --print-launchd shipper \
   --push mac-mini \
   --remote-cmd "/Users/you/.local/bin/t3-top --ingest" \

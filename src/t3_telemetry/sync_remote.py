@@ -6,9 +6,11 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import gzip
+import hashlib
 import json
 import sqlite3
 import subprocess
+import zlib
 
 from t3_telemetry.quota_log import QuotaReading
 from t3_telemetry.store import (
@@ -62,6 +64,8 @@ class IngestStats:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> "IngestStats":
+        if not isinstance(data, dict):
+            raise ValueError("IngestStats must be an object")
         source_host = data.get("source_host")
         if not isinstance(source_host, str) or not source_host.strip():
             raise ValueError("IngestStats requires a non-empty source_host")
@@ -110,7 +114,7 @@ def decode_bundle(raw: bytes) -> dict[str, object]:
     if raw[:2] == b"\x1f\x8b":
         try:
             data_bytes = gzip.decompress(raw)
-        except (OSError, EOFError) as exc:
+        except (OSError, EOFError, zlib.error) as exc:
             raise ValueError(f"Invalid gzip telemetry bundle: {exc}") from exc
     try:
         parsed = json.loads(data_bytes.decode("utf-8"))
@@ -202,6 +206,194 @@ def _serialize_thread(row: sqlite3.Row, source_host: str) -> dict[str, object]:
     return data
 
 
+def _export_records(
+    conn: sqlite3.Connection,
+    source_host: str,
+    prior_cursor: dict[str, object] | None,
+) -> dict[str, list[dict[str, object]]]:
+    if prior_cursor is None:
+        session_rows = conn.execute(
+            "SELECT * FROM sessions WHERE host IS NULL OR host = ?",
+            (source_host,),
+        ).fetchall()
+        active_session_keys = {row["session_key"] for row in session_rows}
+        step_rows = _select_by_keys(conn, "SELECT * FROM steps WHERE session_key IN", active_session_keys)
+        turn_rows = _select_by_keys(conn, "SELECT * FROM turns WHERE session_key IN", active_session_keys)
+        item_rows = _select_by_keys(conn, "SELECT * FROM turn_items WHERE session_key IN", active_session_keys)
+        thread_rows = conn.execute(
+            "SELECT * FROM t3_threads WHERE host IS NULL OR host = ?",
+            (source_host,),
+        ).fetchall()
+        thread_ids = {row["thread_id"] for row in thread_rows}
+        binding_map: dict[str, sqlite3.Row] = {}
+        for row in _select_by_keys(conn, "SELECT * FROM t3_bindings WHERE session_key IN", active_session_keys):
+            binding_map[row["session_key"]] = row
+        for row in _select_by_keys(conn, "SELECT * FROM t3_bindings WHERE thread_id IN", thread_ids):
+            binding_map[row["session_key"]] = row
+        binding_rows = list(binding_map.values())
+        quota_rows = conn.execute("SELECT * FROM quota_readings ORDER BY rowid").fetchall()
+    else:
+        last_exported_dt = datetime.fromisoformat(str(prior_cursor["last_exported_at"]).replace("Z", "+00:00"))
+        if last_exported_dt.tzinfo is None:
+            last_exported_dt = last_exported_dt.replace(tzinfo=timezone.utc)
+        cutoff = utc_iso(last_exported_dt - timedelta(seconds=OVERLAP_SECONDS))
+        last_step_rowid = int(prior_cursor.get("last_step_rowid", 0))
+        last_quota_rowid = int(prior_cursor.get("last_quota_rowid", 0))
+
+        local_session_keys = {
+            row[0]
+            for row in conn.execute(
+                "SELECT session_key FROM sessions WHERE host IS NULL OR host = ?",
+                (source_host,),
+            ).fetchall()
+        }
+
+        step_rows = conn.execute(
+            """
+            SELECT st.* FROM steps st
+            JOIN sessions s ON s.session_key = st.session_key
+            WHERE (s.host IS NULL OR s.host = ?)
+              AND (st.rowid > ? OR st.ts >= ?)
+            """,
+            (source_host, last_step_rowid, cutoff),
+        ).fetchall()
+
+        recent_session_keys = {
+            row[0]
+            for row in conn.execute(
+                "SELECT session_key FROM sessions WHERE (host IS NULL OR host = ?) AND last_ts >= ?",
+                (source_host, cutoff),
+            ).fetchall()
+        }
+        step_session_keys = {row["session_key"] for row in step_rows}
+
+        updated_thread_rows = conn.execute(
+            """
+            SELECT * FROM t3_threads
+            WHERE (host IS NULL OR host = ?)
+              AND (updated_at >= ? OR created_at >= ?)
+            """,
+            (source_host, cutoff, cutoff),
+        ).fetchall()
+        updated_thread_ids = {row["thread_id"] for row in updated_thread_rows}
+
+        updated_thread_bindings = _select_by_keys(
+            conn,
+            "SELECT * FROM t3_bindings WHERE thread_id IN",
+            updated_thread_ids,
+        )
+        bound_local_session_keys = {
+            row["session_key"]
+            for row in updated_thread_bindings
+            if row["session_key"] in local_session_keys
+        }
+
+        active_session_keys = recent_session_keys | step_session_keys | bound_local_session_keys
+
+        session_rows = _select_by_keys(
+            conn,
+            "SELECT * FROM sessions WHERE session_key IN",
+            active_session_keys,
+        )
+        turn_rows = _select_by_keys(
+            conn,
+            "SELECT * FROM turns WHERE session_key IN",
+            active_session_keys,
+        )
+        item_rows = _select_by_keys(
+            conn,
+            "SELECT * FROM turn_items WHERE session_key IN",
+            active_session_keys,
+        )
+        binding_rows = _select_by_keys(
+            conn,
+            "SELECT * FROM t3_bindings WHERE session_key IN",
+            active_session_keys,
+        )
+        binding_map = {row["session_key"]: row for row in updated_thread_bindings}
+        binding_map.update((row["session_key"], row) for row in binding_rows)
+        binding_rows = list(binding_map.values())
+        bound_thread_ids = {row["thread_id"] for row in binding_rows}
+
+        thread_map: dict[str, sqlite3.Row] = {row["thread_id"]: row for row in updated_thread_rows}
+        missing_bound = bound_thread_ids - set(thread_map)
+        if missing_bound:
+            for row in _select_by_keys(
+                conn,
+                "SELECT * FROM t3_threads WHERE thread_id IN",
+                missing_bound,
+            ):
+                if row["host"] is None or row["host"] == source_host:
+                    thread_map[row["thread_id"]] = row
+
+        # Walk ancestor parent_thread_id / root_thread_id chains for local threads.
+        frontier = set(thread_map)
+        while frontier:
+            ancestors: set[str] = set()
+            for tid in frontier:
+                row = thread_map[tid]
+                for col in ("parent_thread_id", "root_thread_id"):
+                    anc = row[col]
+                    if anc and anc not in thread_map:
+                        ancestors.add(anc)
+            if not ancestors:
+                break
+            next_frontier: set[str] = set()
+            for row in _select_by_keys(
+                conn,
+                "SELECT * FROM t3_threads WHERE thread_id IN",
+                ancestors,
+            ):
+                if row["host"] is None or row["host"] == source_host:
+                    thread_map[row["thread_id"]] = row
+                    next_frontier.add(row["thread_id"])
+            frontier = next_frontier
+
+        thread_rows = list(thread_map.values())
+        quota_rows = conn.execute(
+            "SELECT * FROM quota_readings WHERE rowid > ? ORDER BY rowid",
+            (last_quota_rowid,),
+        ).fetchall()
+
+    # Keep bindings with unresolved endpoints, such as synthetic native children.
+    # Exclude bindings that explicitly connect to another host's records.
+    foreign_session_keys = {
+        row["session_key"] for row in _select_by_keys(
+            conn, "SELECT session_key, host FROM sessions WHERE session_key IN",
+            {row["session_key"] for row in binding_rows},
+        ) if row["host"] is not None and row["host"] != source_host
+    }
+    foreign_thread_ids = {
+        row["thread_id"] for row in _select_by_keys(
+            conn, "SELECT thread_id, host FROM t3_threads WHERE thread_id IN",
+            {row["thread_id"] for row in binding_rows},
+        ) if row["host"] is not None and row["host"] != source_host
+    }
+    binding_rows = [
+        row for row in binding_rows
+        if row["session_key"] not in foreign_session_keys and row["thread_id"] not in foreign_thread_ids
+    ]
+    return {
+        "sessions": [_serialize_session(row, source_host) for row in session_rows],
+        "steps": [_serialize_step(row) for row in step_rows],
+        "turns": [_serialize_turn(row) for row in turn_rows],
+        "turn_items": [_serialize_item(row) for row in item_rows],
+        "t3_threads": [_serialize_thread(row, source_host) for row in thread_rows],
+        "t3_bindings": [dict(row) for row in binding_rows],
+        "quota_readings": [dict(row) for row in quota_rows],
+    }
+
+
+def _records_digest(records: dict[str, list[dict[str, object]]]) -> str:
+    # SQL row order is immaterial, including across different Python processes.
+    digest = hashlib.sha256()
+    for key in _BUNDLE_LIST_KEYS:
+        digest.update(key.encode("ascii"))
+        for row in sorted(json.dumps(row, sort_keys=True) for row in records[key]):
+            digest.update(row.encode("ascii"))
+    return digest.hexdigest()
+
+
 def export_bundle(
     store: TelemetryStore,
     source_host: str,
@@ -213,171 +405,35 @@ def export_bundle(
     """Export local telemetry records (full or incremental delta) and the next cursor."""
     if not source_host or not source_host.strip():
         raise ValueError("source_host must be a non-empty string")
+    source_host = source_host.strip()
     exported_at = utc_iso(now or datetime.now(timezone.utc))
-    prior_cursor = None if (full or not target) else _parse_cursor(store.get_meta(f"{PUSH_CURSOR_PREFIX}{target}"))
 
-    with store.lock:
+    with store.lock, store.conn:
         conn = store.conn
-        max_step_rowid = int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM steps").fetchone()[0])
-        max_quota_rowid = int(conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM quota_readings").fetchone()[0])
-
-        if prior_cursor is None:
-            session_rows = conn.execute(
-                "SELECT * FROM sessions WHERE host IS NULL OR host = ?",
-                (source_host,),
-            ).fetchall()
-            active_session_keys = {row["session_key"] for row in session_rows}
-            step_rows = _select_by_keys(conn, "SELECT * FROM steps WHERE session_key IN", active_session_keys)
-            turn_rows = _select_by_keys(conn, "SELECT * FROM turns WHERE session_key IN", active_session_keys)
-            item_rows = _select_by_keys(conn, "SELECT * FROM turn_items WHERE session_key IN", active_session_keys)
-            thread_rows = conn.execute(
-                "SELECT * FROM t3_threads WHERE host IS NULL OR host = ?",
-                (source_host,),
-            ).fetchall()
-            thread_ids = {row["thread_id"] for row in thread_rows}
-            binding_map: dict[str, sqlite3.Row] = {}
-            for row in _select_by_keys(conn, "SELECT * FROM t3_bindings WHERE session_key IN", active_session_keys):
-                binding_map[row["session_key"]] = row
-            for row in _select_by_keys(conn, "SELECT * FROM t3_bindings WHERE thread_id IN", thread_ids):
-                binding_map[row["session_key"]] = row
-            binding_rows = list(binding_map.values())
-            quota_rows = conn.execute("SELECT * FROM quota_readings ORDER BY rowid").fetchall()
-        else:
-            last_exported_dt = datetime.fromisoformat(str(prior_cursor["last_exported_at"]).replace("Z", "+00:00"))
-            if last_exported_dt.tzinfo is None:
-                last_exported_dt = last_exported_dt.replace(tzinfo=timezone.utc)
-            cutoff = utc_iso(last_exported_dt - timedelta(seconds=OVERLAP_SECONDS))
-            last_step_rowid = int(prior_cursor.get("last_step_rowid", 0))
-            last_quota_rowid = int(prior_cursor.get("last_quota_rowid", 0))
-
-            local_session_keys = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT session_key FROM sessions WHERE host IS NULL OR host = ?",
-                    (source_host,),
-                ).fetchall()
-            }
-
-            step_rows = conn.execute(
-                """
-                SELECT st.* FROM steps st
-                JOIN sessions s ON s.session_key = st.session_key
-                WHERE (s.host IS NULL OR s.host = ?)
-                  AND (st.rowid > ? OR st.ts >= ?)
-                """,
-                (source_host, last_step_rowid, cutoff),
-            ).fetchall()
-
-            recent_session_keys = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT session_key FROM sessions WHERE (host IS NULL OR host = ?) AND last_ts >= ?",
-                    (source_host, cutoff),
-                ).fetchall()
-            }
-            step_session_keys = {row["session_key"] for row in step_rows}
-
-            updated_thread_rows = conn.execute(
-                """
-                SELECT * FROM t3_threads
-                WHERE (host IS NULL OR host = ?)
-                  AND (updated_at >= ? OR created_at >= ?)
-                """,
-                (source_host, cutoff, cutoff),
-            ).fetchall()
-            updated_thread_ids = {row["thread_id"] for row in updated_thread_rows}
-
-            updated_thread_bindings = _select_by_keys(
-                conn,
-                "SELECT * FROM t3_bindings WHERE thread_id IN",
-                updated_thread_ids,
-            )
-            bound_local_session_keys = {
-                row["session_key"]
-                for row in updated_thread_bindings
-                if row["session_key"] in local_session_keys
-            }
-
-            active_session_keys = recent_session_keys | step_session_keys | bound_local_session_keys
-
-            session_rows = _select_by_keys(
-                conn,
-                "SELECT * FROM sessions WHERE session_key IN",
-                active_session_keys,
-            )
-            turn_rows = _select_by_keys(
-                conn,
-                "SELECT * FROM turns WHERE session_key IN",
-                active_session_keys,
-            )
-            item_rows = _select_by_keys(
-                conn,
-                "SELECT * FROM turn_items WHERE session_key IN",
-                active_session_keys,
-            )
-            binding_rows = _select_by_keys(
-                conn,
-                "SELECT * FROM t3_bindings WHERE session_key IN",
-                active_session_keys,
-            )
-            bound_thread_ids = {row["thread_id"] for row in binding_rows}
-
-            thread_map: dict[str, sqlite3.Row] = {row["thread_id"]: row for row in updated_thread_rows}
-            missing_bound = bound_thread_ids - set(thread_map)
-            if missing_bound:
-                for row in _select_by_keys(
-                    conn,
-                    "SELECT * FROM t3_threads WHERE thread_id IN",
-                    missing_bound,
-                ):
-                    if row["host"] is None or row["host"] == source_host:
-                        thread_map[row["thread_id"]] = row
-
-            # Walk ancestor parent_thread_id / root_thread_id chains for local threads.
-            frontier = set(thread_map)
-            while frontier:
-                ancestors: set[str] = set()
-                for tid in frontier:
-                    row = thread_map[tid]
-                    for col in ("parent_thread_id", "root_thread_id"):
-                        anc = row[col]
-                        if anc and anc not in thread_map:
-                            ancestors.add(anc)
-                if not ancestors:
-                    break
-                next_frontier: set[str] = set()
-                for row in _select_by_keys(
-                    conn,
-                    "SELECT * FROM t3_threads WHERE thread_id IN",
-                    ancestors,
-                ):
-                    if row["host"] is None or row["host"] == source_host:
-                        thread_map[row["thread_id"]] = row
-                        next_frontier.add(row["thread_id"])
-                frontier = next_frontier
-
-            thread_rows = list(thread_map.values())
-            quota_rows = conn.execute(
-                "SELECT * FROM quota_readings WHERE rowid > ? ORDER BY rowid",
-                (last_quota_rowid,),
-            ).fetchall()
+        conn.execute("BEGIN")
+        prior_cursor = None
+        if target and not full:
+            row = conn.execute("SELECT value FROM meta WHERE key=?", (f"{PUSH_CURSOR_PREFIX}{target}",)).fetchone()
+            prior_cursor = _parse_cursor(row[0] if row else None)
+        records = _export_records(conn, source_host, prior_cursor)
+        next_cursor: dict[str, object] = {
+            "last_exported_at": exported_at,
+            "last_step_rowid": conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM steps").fetchone()[0],
+            "last_quota_rowid": conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM quota_readings").fetchone()[0],
+        }
+        if target and any(records.values()):
+            if prior_cursor and prior_cursor.get("overlap_digest") == _records_digest(records):
+                records = {key: [] for key in _BUNDLE_LIST_KEYS}
+            elif prior_cursor is None or exported_at >= prior_cursor["last_exported_at"]:
+                # The next overlap is a subset of the current bundle. Save its
+                # fingerprint after acknowledgement so unchanged rows skip SSH.
+                next_cursor["overlap_digest"] = _records_digest(_export_records(conn, source_host, next_cursor))
 
     payload: dict[str, object] = {
         "version": BUNDLE_VERSION,
         "source_host": source_host,
         "exported_at": exported_at,
-        "sessions": [_serialize_session(row, source_host) for row in session_rows],
-        "steps": [_serialize_step(row) for row in step_rows],
-        "turns": [_serialize_turn(row) for row in turn_rows],
-        "turn_items": [_serialize_item(row) for row in item_rows],
-        "t3_threads": [_serialize_thread(row, source_host) for row in thread_rows],
-        "t3_bindings": [dict(row) for row in binding_rows],
-        "quota_readings": [dict(row) for row in quota_rows],
-    }
-    next_cursor: dict[str, object] = {
-        "last_exported_at": exported_at,
-        "last_step_rowid": max_step_rowid,
-        "last_quota_rowid": max_quota_rowid,
+        **records,
     }
     return payload, next_cursor
 
@@ -401,13 +457,20 @@ def ingest_bundle(
     _validate_bundle_header(payload)
     source_host = str(payload["source_host"]).strip()
 
-    raw_sessions = payload.get("sessions") or []
-    raw_steps = payload.get("steps") or []
-    raw_turns = payload.get("turns") or []
-    raw_items = payload.get("turn_items") or []
-    raw_threads = payload.get("t3_threads") or []
-    raw_bindings = payload.get("t3_bindings") or []
-    raw_quota = payload.get("quota_readings") or []
+    entries = {}
+    for key in _BUNDLE_LIST_KEYS:
+        rows = payload.get(key, [])
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError(f"Bundle field {key!r} must be a list of objects")
+        entries[key] = rows
+
+    raw_sessions = entries["sessions"]
+    raw_steps = entries["steps"]
+    raw_turns = entries["turns"]
+    raw_items = entries["turn_items"]
+    raw_threads = entries["t3_threads"]
+    raw_bindings = entries["t3_bindings"]
+    raw_quota = entries["quota_readings"]
 
     sessions = [
         SessionRecord(
@@ -578,7 +641,7 @@ def push_to_remote(
 
     encoded = encode_bundle(payload, compress=True)
     run = runner or subprocess.run
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target, remote_cmd]
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", target, remote_cmd]
     proc = run(cmd, input=encoded, capture_output=True, check=False)
 
     if proc.returncode != 0:
@@ -596,7 +659,9 @@ def push_to_remote(
     stdout_text = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else str(stdout or "")
     try:
         stats = IngestStats.from_dict(json.loads(stdout_text))
-    except (json.JSONDecodeError, ValueError) as exc:
+        if stats.source_host != source_host.strip():
+            raise ValueError("Ingest response identifies a different source host")
+    except (ValueError, TypeError, OverflowError) as exc:
         raise RuntimeError(f"Invalid ingest response from {target}: {stdout_text!r}") from exc
 
     store.set_meta(f"{PUSH_CURSOR_PREFIX}{target}", json.dumps(next_cursor))

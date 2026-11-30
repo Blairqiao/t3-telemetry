@@ -129,7 +129,7 @@ def test_full_push_incremental_delta_idle_skip_and_sql_verification(tmp_path):
     assert res1.stats == IngestStats(
         source_host="macbook", sessions=1, steps=1, turns=1, items=1, threads=2, bindings=1, quota_readings=1,
     )
-    assert calls == [["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "mac-mini", "/opt/t3-top --ingest"]]
+    assert calls == [["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", "mac-mini", "/opt/t3-top --ingest"]]
 
     # Direct SQL verification on hub
     sess_row = hub.conn.execute("SELECT session_key, title, host FROM sessions").fetchall()
@@ -193,6 +193,27 @@ def test_full_push_incremental_delta_idle_skip_and_sql_verification(tmp_path):
         hub.conn.execute("SELECT tool_names FROM steps WHERE event_id='ev1'").fetchone()[0]
     )
     assert ev1_tools == ["Read", "Edit"]
+    assert push_to_remote(
+        spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls),
+        now=t2 + timedelta(seconds=1),
+    ).skipped
+    assert len(calls) == 2
+
+    # Same rows and timestamps, but a late update within the overlap must ship.
+    spoke.upsert_steps([
+        StepRecord(
+            "claude:s1", "ev2", "2026-11-20T10:05:00.000000Z", model="claude-opus-4-6",
+            input_tokens=50, output_tokens=20, tool_names=["Read"], turn_id="turn-1",
+        ),
+    ])
+    assert not push_to_remote(
+        spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls),
+        now=t2 + timedelta(seconds=2),
+    ).skipped
+    assert len(calls) == 3
+    assert json.loads(hub.conn.execute(
+        "SELECT tool_names FROM steps WHERE event_id='ev2'",
+    ).fetchone()[0]) == ["Bash", "Read"]
     assert hub.conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0] == 2
     assert hub.conn.execute("SELECT COUNT(*) FROM quota_readings").fetchone()[0] == 2
 
@@ -251,6 +272,14 @@ def test_failed_ssh_preserves_cursor_for_retry(tmp_path):
     # Cursor must NOT have been saved on failure.
     assert spoke.get_meta(f"{PUSH_CURSOR_PREFIX}mac-mini") is None
 
+    for stdout in (b"[]", b'{"source_host": "somewhere-else"}'):
+        def invalid_ack(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout)
+
+        with pytest.raises(RuntimeError, match="Invalid ingest response"):
+            push_to_remote(spoke, "mac-mini", source_host="macbook", runner=invalid_ack)
+        assert spoke.get_meta(f"{PUSH_CURSOR_PREFIX}mac-mini") is None
+
     # Subsequent retry succeeds and advances cursor.
     calls: list[list[str]] = []
     result = push_to_remote(spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, calls))
@@ -297,3 +326,19 @@ def test_multi_host_merge_preserves_both_hosts(tmp_path):
 
     hub.close()
     spoke.close()
+
+
+def test_ingest_rolls_back_rows_when_later_write_fails(tmp_path):
+    from contextlib import closing
+    import sqlite3
+
+    with closing(TelemetryStore(tmp_path / "hub.sqlite")) as hub:
+        with pytest.raises(sqlite3.IntegrityError):
+            ingest_bundle(hub, {
+                "version": BUNDLE_VERSION,
+                "source_host": "macbook",
+                "sessions": [{"session_key": "claude:s", "provider": "claude", "native_id": "s"}],
+                "t3_bindings": [{"session_key": "claude:s", "thread_id": None}],
+            })
+        assert hub.sessions() == []
+        assert hub.get_meta(f"{LAST_INGEST_PREFIX}macbook") is None

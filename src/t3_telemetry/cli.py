@@ -363,7 +363,8 @@ def _synced_store(args: argparse.Namespace, t3_dir: Path) -> tuple[TelemetryStor
                 stats = _sync_with_progress(collector, snapshot)
             else:
                 stats = collector.sync(snapshot)
-            if args.sync and not getattr(args, "json", False):
+            is_push = getattr(args, "push", None) is not None or getattr(args, "push_full", False)
+            if args.sync and not (is_push and getattr(args, "json", False)):
                 print(f"files_seen={stats.files_seen} files_read={stats.files_read} steps_written={stats.steps_written} errors={stats.errors}")
         return store, snapshot
     except BaseException:
@@ -1805,7 +1806,9 @@ def main(argv: list[str] | None = None) -> int:
         store = TelemetryStore(paths.store_path(args.store))
         try:
             stats = ingest_bundle(store, payload)
-        except (ValueError, KeyError, TypeError) as exc:
+        except (
+            ValueError, KeyError, TypeError, OverflowError, sqlite3.IntegrityError, sqlite3.ProgrammingError
+        ) as exc:
             print(f"t3-top: invalid ingest bundle: {exc}", file=sys.stderr)
             return 2
         finally:
@@ -1915,6 +1918,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         source_host = paths.local_host(args.host)
         remote_cmd = paths.remote_ingest_cmd(args.remote_cmd)
+        if args.sync:
+            args.no_store = False
         store, _ = _synced_store(args, t3_dir)
         try:
             try:
