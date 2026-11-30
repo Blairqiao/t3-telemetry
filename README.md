@@ -220,11 +220,70 @@ an unavailable comparison, such as a model without baseline samples.
 | `--quota-poll` | Record quota readings every 60 seconds without the dashboard. |
 | `--offline` | Run offline: disable live 5h and weekly limits from `agy`, `claude`, or `codex` (env: `T3_TELEMETRY_OFFLINE=1`). |
 | `--sync` | Sync the store once, print counts, and exit. |
+| `--push TARGET` | Push local telemetry deltas over SSH to `TARGET` (env: `T3_TELEMETRY_PUSH_TARGET`). |
+| `--push-full` | Ignore the saved push cursor and send all local host telemetry. |
+| `--remote-cmd CMD` | Remote command run over SSH during `--push` (env: `T3_TELEMETRY_REMOTE_CMD`; default: `t3-top --ingest`). |
+| `--ingest` | Read a gzipped or plain JSON telemetry bundle from stdin, merge it into the store, print JSON stats, and exit. |
+| `--host NAME` | Host name stamped on locally synced records (env: `T3_TELEMETRY_HOST`; default: local hostname). |
+| `--print-launchd shipper\|hub` | Print a ready-to-install macOS `launchd` plist for the MacBook shipper or Mac Mini hub and exit. |
 | `--no-store` | Don't sync; read the store as it is. |
 | `--store PATH` | Use a different store file. |
 | `--t3-dir PATH` | Use a different T3 userdata directory. |
 | `--interval SECONDS` | Live refresh interval (default 0.5). |
 | `--max-steps N` | Recent activity entries to keep per thread (default 20). |
+
+## Multi-Machine Setup (Mac Mini Hub + MacBook Shipper)
+
+To aggregate telemetry from both a Mac Mini and a MacBook into one SQLite store on the Mac Mini (the hub), run a periodic shipper on the MacBook that streams incremental gzipped-JSON deltas over non-interactive SSH into `t3-top --ingest` on the hub.
+
+### 1. One-time migration (optional)
+
+If you already have history in `~/.t3-telemetry/telemetry.sqlite` on your MacBook and want to seed the Mac Mini store first, create a consistent SQLite backup before copying—never `cp` a live WAL-mode database while `t3-top` is writing:
+
+```bash
+sqlite3 ~/.t3-telemetry/telemetry.sqlite ".backup /tmp/telemetry-backup.sqlite"
+ssh mac-mini "mkdir -p ~/.t3-telemetry"
+scp /tmp/telemetry-backup.sqlite mac-mini:~/.t3-telemetry/telemetry.sqlite
+rm /tmp/telemetry-backup.sqlite
+```
+
+### 2. Mac Mini hub setup
+
+Generate and load the `launchd` agent so the Mac Mini keeps recording 5h and weekly quota readings in the background:
+
+```bash
+t3-top --print-launchd hub > ~/Library/LaunchAgents/com.t3-telemetry.hub-quota-poll.plist
+launchctl load -w ~/Library/LaunchAgents/com.t3-telemetry.hub-quota-poll.plist
+```
+
+### 3. MacBook shipper setup
+
+Non-interactive SSH on macOS does not load `~/.zshrc`, so pass the full path to `t3-top` on the Mac Mini via `--remote-cmd` (find it with `ssh mac-mini 'zsh -lc "which t3-top"'`):
+
+```bash
+t3-top --print-launchd shipper \
+  --push mac-mini \
+  --remote-cmd "/Users/you/.local/bin/t3-top --ingest" \
+  > ~/Library/LaunchAgents/com.t3-telemetry.shipper.plist
+launchctl load -w ~/Library/LaunchAgents/com.t3-telemetry.shipper.plist
+```
+
+The shipper runs `t3-top --sync --push mac-mini` every 30 seconds, skips SSH when there are no new local deltas, and advances its cursor only after the remote `--ingest` succeeds. To force a full backfill of all local host records at any time, run:
+
+```bash
+t3-top --sync --push mac-mini --push-full --remote-cmd "/Users/you/.local/bin/t3-top --ingest"
+```
+
+### 4. Viewing the unified dashboard from the MacBook
+
+Open the hub's TUI over SSH (with optional shell alias):
+
+```bash
+ssh -t mac-mini /Users/you/.local/bin/t3-top
+
+# Optional ~/.zshrc alias:
+alias t3-hub='ssh -t mac-mini /Users/you/.local/bin/t3-top'
+```
 
 ## Usage
 
