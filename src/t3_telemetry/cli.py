@@ -507,7 +507,7 @@ def run_live_loop(
             poller = default_poller(t3_dir)
         else:
             poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
-    limits_reader = LimitsReader(t3_dir, agy=poller)
+    limits_reader = LimitsReader(t3_dir, agy=poller, store=store)
     limits_version = -1
     limits: list[LimitRow] | None = None
     last_limits_read: float | None = None
@@ -1899,7 +1899,7 @@ def main(argv: list[str] | None = None) -> int:
                 poller = default_poller(t3_dir)
             if poller is not None:
                 poller.poll_once()
-            rows = LimitsReader(t3_dir, agy=poller).read(now)
+            rows = LimitsReader(t3_dir, agy=poller, store=store).read(now)
             if args.json:
                 print(json.dumps([r.to_dict(now) for r in rows], indent=2))
             else:

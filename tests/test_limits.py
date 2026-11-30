@@ -453,3 +453,41 @@ def test_weekly_pace_tracks_seven_day_window():
     expired = LimitRow("c", "codex", "Codex", weekly_used=0.7, weekly_resets_at=NOW)
     for line in (limits_strip([expired], NOW, 100), *limit_lines([expired], NOW, 100)):
         assert not any(arrow in line.plain for arrow in "↑↓→")
+
+
+def test_limits_reader_uses_stored_quota_readings(tmp_path):
+    from t3_telemetry.quota_log import QuotaReading
+    from t3_telemetry.store import TelemetryStore
+
+    t3, _, codex, claude = make_dirs(tmp_path)
+    (t3 / "settings.json").write_text(json.dumps({
+        "providers": {
+            "antigravity_gemini_main": {"driver": "antigravity", "displayName": "Gemini - Main"},
+        }
+    }))
+    store = TelemetryStore(tmp_path / "telemetry.sqlite")
+    store.insert_quota_readings([
+        QuotaReading("claudeAgent", "all", "5h", 0.06, NOW + timedelta(hours=3), NOW - timedelta(minutes=1), "live"),
+        QuotaReading("claudeAgent", "all", "weekly", 0.13, NOW + timedelta(days=6), NOW - timedelta(minutes=1), "live"),
+        QuotaReading("codex", "all", "5h", 0.12, NOW + timedelta(hours=4), NOW - timedelta(minutes=2), "t3_log"),
+        QuotaReading("codex", "all", "weekly", 0.62, NOW + timedelta(days=1), NOW - timedelta(minutes=2), "t3_log"),
+        # Bogus epoch 3p row should be ignored in favor of the valid gemini pool row.
+        QuotaReading("antigravity_gemini_main", "3p", "5h", 0.0, datetime(1970, 1, 1, tzinfo=timezone.utc), NOW - timedelta(minutes=1), "agy_poll"),
+        QuotaReading("antigravity_gemini_main", "gemini", "5h", 0.228, NOW + timedelta(hours=3), NOW - timedelta(minutes=2), "agy_poll"),
+        QuotaReading("antigravity_gemini_main", "gemini", "weekly", 0.596, NOW + timedelta(days=3), NOW - timedelta(minutes=2), "agy_poll"),
+    ], min_gap_seconds=0)
+
+    class _PendingPoller:
+        def result(self, _instance):
+            return None
+
+    rows = {
+        r.instance_id: r
+        for r in LimitsReader(t3, codex_home=codex, claude_home=claude, agy=_PendingPoller(), store=store).read(NOW)
+    }
+    store.close()
+    assert rows["claudeAgent"].used == 0.06 and rows["claudeAgent"].weekly_used == 0.13
+    assert rows["codex"].used == 0.12 and rows["codex"].weekly_used == 0.62
+    assert rows["antigravity_gemini_main"].used == 0.228
+    assert rows["antigravity_gemini_main"].weekly_used == 0.596
+    assert rows["antigravity_gemini_main"].note is None
