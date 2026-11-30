@@ -4255,3 +4255,156 @@ def test_inspector_shows_current_turn():
         created_at=None, usage=None, measure="tokens", width=60, height=20, now=now, turn=done))
     assert "turn 1 · completed in 1m40s · 8m ago" in line
     assert _current_turn_summary(None, "t") is None
+
+
+def test_cli_ingest_plain_gzip_and_invalid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    import sys
+    from types import SimpleNamespace
+    from t3_telemetry.sync_remote import BUNDLE_VERSION, encode_bundle
+
+    store_path = tmp_path / "hub.sqlite"
+    bundle = {
+        "version": BUNDLE_VERSION,
+        "source_host": "macbook",
+        "exported_at": "2026-11-20T10:00:00.000000Z",
+        "sessions": [{
+            "session_key": "claude:s1",
+            "provider": "claude",
+            "native_id": "s1",
+            "title": "From MacBook",
+            "origin_hint": "cli",
+            "host": "macbook",
+        }],
+        "steps": [],
+        "turns": [],
+        "turn_items": [],
+        "t3_threads": [],
+        "t3_bindings": [],
+        "quota_readings": [],
+    }
+
+    # Plain JSON over stdin, even with a missing --t3-dir (must produce zero stderr noise)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(encode_bundle(bundle, compress=False))))
+    rc = main(["--store", str(store_path), "--t3-dir", str(tmp_path / "missing-t3"), "--ingest"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    data = json.loads(captured.out)
+    assert data["source_host"] == "macbook"
+    assert data["sessions"] == 1
+
+    # Gzipped bundle over stdin
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(encode_bundle(bundle, compress=True))))
+    rc = main(["--store", str(store_path), "--t3-dir", str(tmp_path / "missing-t3"), "--ingest"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    assert json.loads(captured.out)["sessions"] == 1
+
+    # Invalid payload returns exit code 2
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"not-a-bundle")))
+    rc = main(["--store", str(store_path), "--ingest"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "invalid ingest bundle" in captured.err
+
+
+def test_cli_sync_push_and_missing_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    import t3_telemetry.cli as cli_mod
+    from t3_telemetry.sync_remote import IngestStats, PushResult
+
+    monkeypatch.delenv("T3_TELEMETRY_PUSH_TARGET", raising=False)
+    monkeypatch.delenv("T3_TELEMETRY_REMOTE_CMD", raising=False)
+    monkeypatch.delenv("T3_TELEMETRY_HOST", raising=False)
+
+    # --push-full without target returns 2
+    rc = main(["--store", str(tmp_path / "s.sqlite"), "--t3-dir", str(tmp_path), "--push-full"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "requires a target" in captured.err
+
+    calls: list[dict] = []
+
+    def fake_push(store, target, *, source_host, remote_cmd="t3-top --ingest", full=False, **kw):
+        calls.append({"target": target, "source_host": source_host, "remote_cmd": remote_cmd, "full": full})
+        return PushResult(
+            target=target,
+            source_host=source_host,
+            skipped=False,
+            stats=IngestStats(source_host=source_host, sessions=2, steps=5),
+        )
+
+    monkeypatch.setattr(cli_mod, "push_to_remote", fake_push)
+    rc = main([
+        "--store", str(tmp_path / "s.sqlite"),
+        "--t3-dir", str(tmp_path),
+        "--sync",
+        "--push", "mac-mini",
+        "--remote-cmd", "/opt/t3-top --ingest",
+        "--host", "macbook",
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert calls == [{"target": "mac-mini", "source_host": "macbook", "remote_cmd": "/opt/t3-top --ingest", "full": False}]
+    assert "push target=mac-mini host=macbook sessions=2 steps=5" in captured.out
+
+    # --json output emits valid JSON only
+    rc = main([
+        "--store", str(tmp_path / "s.sqlite"),
+        "--t3-dir", str(tmp_path),
+        "--sync",
+        "--push", "mac-mini",
+        "--host", "macbook",
+        "--json",
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0
+    parsed = json.loads(captured.out)
+    assert parsed["target"] == "mac-mini"
+    assert parsed["skipped"] is False
+    assert parsed["stats"]["steps"] == 5
+
+    # SSH error returns 1
+    def failing_push(*a, **kw):
+        raise RuntimeError("SSH push to mac-mini failed (exit 255): refused")
+
+    monkeypatch.setattr(cli_mod, "push_to_remote", failing_push)
+    rc = main(["--store", str(tmp_path / "s.sqlite"), "--t3-dir", str(tmp_path), "--no-store", "--push", "mac-mini"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "refused" in captured.err
+
+
+def test_cli_print_launchd_shipper_and_hub(capsys, monkeypatch: pytest.MonkeyPatch):
+    import plistlib
+
+    monkeypatch.delenv("T3_TELEMETRY_PUSH_TARGET", raising=False)
+    monkeypatch.delenv("T3_TELEMETRY_REMOTE_CMD", raising=False)
+    monkeypatch.delenv("T3_TELEMETRY_HOST", raising=False)
+
+    rc = main([
+        "--print-launchd", "shipper",
+        "--push", "mac-mini",
+        "--remote-cmd", "/opt/bin/t3-top --ingest",
+        "--host", "macbook",
+    ])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    shipper = plistlib.loads(captured.out.encode("utf-8"))
+    assert shipper["Label"] == "com.t3-telemetry.shipper"
+    assert shipper["StartInterval"] == 30
+    assert shipper["RunAtLoad"] is True
+    assert shipper["ProgramArguments"][1:] == [
+        "--sync", "--push", "mac-mini", "--remote-cmd", "/opt/bin/t3-top --ingest", "--host", "macbook",
+    ]
+
+    rc = main(["--print-launchd", "hub"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert captured.err == ""
+    hub = plistlib.loads(captured.out.encode("utf-8"))
+    assert hub["Label"] == "com.t3-telemetry.hub-quota-poll"
+    assert hub["KeepAlive"] is True
+    assert hub["RunAtLoad"] is True
+    assert hub["ProgramArguments"][1:] == ["--quota-poll"]

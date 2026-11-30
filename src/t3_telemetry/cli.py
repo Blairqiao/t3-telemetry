@@ -8,7 +8,10 @@ from concurrent.futures import Future
 from contextlib import closing, nullcontext
 import json
 import math
+import os
 from pathlib import Path
+import plistlib
+import shutil
 import sqlite3
 import sys
 import threading
@@ -52,6 +55,7 @@ from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL, split_model_reasoning
 from t3_telemetry.reasoning_report import ReasoningCache, ReasoningReport, ReasoningScope, build_period_reasoning_report, build_reasoning_report, render_reasoning_report
 from t3_telemetry.reasoning_screen import reasoning_frame
 from t3_telemetry.store import TelemetryStore, session_rows
+from t3_telemetry.sync_remote import decode_bundle, ingest_bundle, push_to_remote
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state, sqlite_file_stamp
 from t3_telemetry.thread_view import SESSION_PREFIX, build_session_node, build_thread_node, resolve_thread_node, list_root_nodes
 
@@ -234,7 +238,90 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Print empirical prompt-cache TTL calibration by provider and model, then exit. "
                              "With --json, print JSON.")
     parser.add_argument("--offline", action="store_true", help="Make no network requests: no live 5h or weekly limits from agy, claude or codex. Env: T3_TELEMETRY_OFFLINE=1.")
+    parser.add_argument(
+        "--push",
+        type=str,
+        default=None,
+        help="Push local telemetry deltas over SSH to TARGET (e.g. mac-mini; env: T3_TELEMETRY_PUSH_TARGET).",
+    )
+    parser.add_argument(
+        "--push-full",
+        action="store_true",
+        help="Ignore the saved push cursor and send all local host telemetry.",
+    )
+    parser.add_argument(
+        "--remote-cmd",
+        type=str,
+        default=None,
+        help="Remote command run over SSH during --push (env: T3_TELEMETRY_REMOTE_CMD; default: 't3-top --ingest').",
+    )
+    parser.add_argument(
+        "--ingest",
+        action="store_true",
+        help="Read a telemetry bundle from stdin, merge it into the store, print JSON stats, and exit.",
+    )
+    parser.add_argument(
+        "--host",
+        type=str,
+        default=None,
+        help="Host name stamped on locally synced records (env: T3_TELEMETRY_HOST; default: local hostname).",
+    )
+    parser.add_argument(
+        "--print-launchd",
+        choices=("shipper", "hub"),
+        default=None,
+        help="Print a ready-to-install macOS launchd plist for the MacBook shipper or Mac Mini hub and exit.",
+    )
     return parser
+
+
+def _resolved_binary() -> str:
+    argv0 = sys.argv[0] if sys.argv else "t3-top"
+    found = shutil.which(argv0)
+    if found:
+        return str(Path(found).resolve())
+    return str(Path(argv0).expanduser().resolve())
+
+
+def render_launchd_plist(
+    role: str,
+    *,
+    binary: str,
+    target: str | None = None,
+    remote_cmd: str | None = None,
+    host: str | None = None,
+    interval: int = 30,
+) -> str:
+    """Render a macOS launchd plist XML document for the shipper or hub role."""
+    logs_dir = Path.home() / "Library" / "Logs"
+    if role == "shipper":
+        program_args = [binary, "--sync", "--push", target or "mac-mini"]
+        if remote_cmd:
+            program_args.extend(["--remote-cmd", remote_cmd])
+        if host:
+            program_args.extend(["--host", host])
+        log_path = str(logs_dir / "t3-telemetry-shipper.log")
+        plist: dict[str, object] = {
+            "Label": "com.t3-telemetry.shipper",
+            "ProgramArguments": program_args,
+            "StartInterval": interval,
+            "RunAtLoad": True,
+            "StandardOutPath": log_path,
+            "StandardErrorPath": log_path,
+        }
+    elif role == "hub":
+        log_path = str(logs_dir / "t3-telemetry-hub.log")
+        plist = {
+            "Label": "com.t3-telemetry.hub-quota-poll",
+            "ProgramArguments": [binary, "--quota-poll"],
+            "KeepAlive": True,
+            "RunAtLoad": True,
+            "StandardOutPath": log_path,
+            "StandardErrorPath": log_path,
+        }
+    else:
+        raise ValueError(f"Unknown launchd role: {role!r}")
+    return plistlib.dumps(plist).decode("utf-8")
 
 
 def t3_state_problem(t3_dir: Path) -> str | None:
@@ -271,12 +358,12 @@ def _synced_store(args: argparse.Namespace, t3_dir: Path) -> tuple[TelemetryStor
     try:
         snapshot = _read_t3_or_empty(t3_dir)
         if not args.no_store:
-            collector = Collector(store, default_roots(t3_dir))
+            collector = Collector(store, default_roots(t3_dir), host=paths.local_host(getattr(args, "host", None)))
             if args.sync or store.get_meta("last_sync_at") is None:
                 stats = _sync_with_progress(collector, snapshot)
             else:
                 stats = collector.sync(snapshot)
-            if args.sync:
+            if args.sync and not getattr(args, "json", False):
                 print(f"files_seen={stats.files_seen} files_read={stats.files_read} steps_written={stats.steps_written} errors={stats.errors}")
         return store, snapshot
     except BaseException:
@@ -362,7 +449,11 @@ def run_live_loop(
 
     store_path = paths.store_path(args.store)
     store = TelemetryStore(store_path)
-    collector = None if args.no_store else (_collector or Collector(store, default_roots(t3_dir)))
+    collector = (
+        None
+        if args.no_store
+        else (_collector or Collector(store, default_roots(t3_dir), host=paths.local_host(getattr(args, "host", None))))
+    )
     if _adapter is None and collector is not None and store.get_meta("last_sync_at") is None:
         # First run: backfill before the full-screen view opens, with visible progress,
         # so the Usage section doesn't start from partial totals.
@@ -1693,6 +1784,35 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.print_launchd:
+        plist_xml = render_launchd_plist(
+            args.print_launchd,
+            binary=_resolved_binary(),
+            target=paths.push_target(args.push),
+            remote_cmd=args.remote_cmd or (os.environ.get("T3_TELEMETRY_REMOTE_CMD") or None),
+            host=args.host or (os.environ.get("T3_TELEMETRY_HOST") or None),
+        )
+        print(plist_xml, end="")
+        return 0
+
+    if args.ingest:
+        raw = sys.stdin.buffer.read()
+        try:
+            payload = decode_bundle(raw)
+        except ValueError as exc:
+            print(f"t3-top: invalid ingest bundle: {exc}", file=sys.stderr)
+            return 2
+        store = TelemetryStore(paths.store_path(args.store))
+        try:
+            stats = ingest_bundle(store, payload)
+        except (ValueError, KeyError, TypeError) as exc:
+            print(f"t3-top: invalid ingest bundle: {exc}", file=sys.stderr)
+            return 2
+        finally:
+            store.close()
+        print(json.dumps(stats.to_dict()))
+        return 0
+
     t3_dir = paths.t3_dir(args.t3_dir)
     rate_catalog = configure_rate_catalog(t3_dir)
     if args.quota_poll:
@@ -1784,6 +1904,47 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 for renderable in render_ttl_report(profiles, console.width, by_model=by_model):
                     console.print(renderable)
+            return 0
+        finally:
+            store.close()
+
+    if args.push is not None or args.push_full:
+        target = paths.push_target(args.push)
+        if not target:
+            print("t3-top: --push-full requires a target (--push TARGET or T3_TELEMETRY_PUSH_TARGET)", file=sys.stderr)
+            return 2
+        source_host = paths.local_host(args.host)
+        remote_cmd = paths.remote_ingest_cmd(args.remote_cmd)
+        store, _ = _synced_store(args, t3_dir)
+        try:
+            try:
+                result = push_to_remote(
+                    store,
+                    target,
+                    source_host=source_host,
+                    remote_cmd=remote_cmd,
+                    full=args.push_full,
+                )
+            except (RuntimeError, OSError) as exc:
+                print(f"t3-top: {exc}", file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps({
+                    "target": result.target,
+                    "source_host": result.source_host,
+                    "skipped": result.skipped,
+                    "stats": result.stats.to_dict() if result.stats is not None else None,
+                }, indent=2))
+            elif result.skipped:
+                print(f"push target={result.target} host={result.source_host} skipped=true")
+            else:
+                s = result.stats
+                assert s is not None
+                print(
+                    f"push target={result.target} host={result.source_host} "
+                    f"sessions={s.sessions} steps={s.steps} turns={s.turns} items={s.items} "
+                    f"threads={s.threads} bindings={s.bindings} quota={s.quota_readings}"
+                )
             return 0
         finally:
             store.close()
