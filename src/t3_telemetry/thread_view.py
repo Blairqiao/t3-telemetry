@@ -517,6 +517,7 @@ def _merged_app_threads(snapshot: T3StateSnapshot, store: TelemetryStore) -> dic
 
     for tid in missing_ids:
         row = store_threads[tid]
+        row_keys = set(row.keys())
         bound = sessions_by_thread.get(tid, ())
         model = next((s.model for s in bound if s.model), None)
         thinking = next(
@@ -546,7 +547,13 @@ def _merged_app_threads(snapshot: T3StateSnapshot, store: TelemetryStore) -> dic
             relationship_to_parent=None,
             created_at=row["created_at"],
             updated_at=updated_at,
-            host=(row["host"] if "host" in row.keys() else None) or next((s.host for s in bound if s.host), None),
+            archived_at=row["archived_at"] if "archived_at" in row_keys else None,
+            deleted_at=row["deleted_at"] if "deleted_at" in row_keys else None,
+            settled_at=row["settled_at"] if "settled_at" in row_keys else None,
+            settled_override=row["settled_override"] if "settled_override" in row_keys else None,
+            unsettled_at=row["unsettled_at"] if "unsettled_at" in row_keys else None,
+            snoozed_until=row["snoozed_until"] if "snoozed_until" in row_keys else None,
+            host=(row["host"] if "host" in row_keys else None) or next((s.host for s in bound if s.host), None),
         )
     return merged
 

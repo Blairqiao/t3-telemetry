@@ -470,3 +470,50 @@ def test_running_unbound_native_child_and_explicit_terminal_session_turn(tmp_pat
     )
     assert ext_node is not None
     assert ext_node.status == "completed"
+
+
+def test_list_root_threads_restores_lifecycle_fields_from_store(tmp_path):
+    from datetime import datetime, timezone
+    from t3_telemetry.db_t3 import T3StateSnapshot
+    from t3_telemetry.thread_view import list_root_threads
+
+    store = TelemetryStore(tmp_path / "store.db")
+    store.replace_t3_graph(
+        [
+            {
+                "thread_id": "t-settled",
+                "title": "Settled Remote",
+                "driver": "claudeAgent",
+                "settled_at": "2026-11-30T01:00:00Z",
+                "host": "macbook",
+            },
+            {
+                "thread_id": "t-archived",
+                "title": "Archived Remote",
+                "driver": "codex",
+                "archived_at": "2026-11-30T01:00:00Z",
+                "host": "macbook",
+            },
+            {
+                "thread_id": "t-deleted",
+                "title": "Deleted Remote",
+                "driver": "codex",
+                "deleted_at": "2026-11-30T01:00:00Z",
+                "host": "macbook",
+            },
+            {
+                "thread_id": "t-active",
+                "title": "Active Remote",
+                "driver": "claudeAgent",
+                "host": "macbook",
+            },
+        ],
+        [],
+    )
+    roots = {r.thread_id: r for r in list_root_threads(T3StateSnapshot(), store)}
+    assert set(roots) == {"t-settled", "t-archived", "t-active"}
+    now = datetime(2026, 11, 30, 2, 0, 0, tzinfo=timezone.utc)
+    assert roots["t-settled"].is_inactive(now) is True
+    assert roots["t-archived"].is_inactive(now) is True
+    assert roots["t-active"].is_inactive(now) is False
+    store.close()

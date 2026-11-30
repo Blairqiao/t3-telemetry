@@ -17,7 +17,7 @@ from t3_telemetry.reasoning import extract_model_reasoning_level
 if TYPE_CHECKING:
     from t3_telemetry.quota_log import QuotaReading
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 
@@ -210,7 +210,9 @@ CREATE INDEX IF NOT EXISTS turn_items_session_status_started ON turn_items(sessi
 CREATE INDEX IF NOT EXISTS turn_items_turn_status_started ON turn_items(session_key, turn_id, status, started_at, item_id);
 CREATE TABLE IF NOT EXISTS t3_threads (
   thread_id TEXT PRIMARY KEY, title TEXT, parent_thread_id TEXT, root_thread_id TEXT,
-  driver TEXT, provider_instance_id TEXT, created_at TEXT, updated_at TEXT, host TEXT
+  driver TEXT, provider_instance_id TEXT, created_at TEXT, updated_at TEXT,
+  archived_at TEXT, deleted_at TEXT, settled_at TEXT, settled_override TEXT,
+  unsettled_at TEXT, snoozed_until TEXT, host TEXT
 );
 CREATE TABLE IF NOT EXISTS t3_bindings (
   session_key TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT
@@ -345,6 +347,14 @@ class TelemetryStore:
                     thread_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(t3_threads)")}
                     if "host" not in thread_columns:
                         self.conn.execute("ALTER TABLE t3_threads ADD COLUMN host TEXT")
+                if row is not None and int(row[0]) < 10:
+                    thread_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(t3_threads)")}
+                    for col in ("archived_at", "deleted_at", "settled_at", "settled_override", "unsettled_at", "snoozed_until"):
+                        if col not in thread_columns:
+                            self.conn.execute(f"ALTER TABLE t3_threads ADD COLUMN {col} TEXT")
+                    # Recreate sync_changes triggers on t3_threads so updates to the new columns are tracked.
+                    self.conn.execute("DROP TRIGGER IF EXISTS sync_changes_t3_threads_ai")
+                    self.conn.execute("DROP TRIGGER IF EXISTS sync_changes_t3_threads_au")
                 _install_sync_change_tracking(self.conn)
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
@@ -881,17 +891,25 @@ class TelemetryStore:
             self._upsert_t3_graph(threads, bindings)
 
     def _upsert_t3_graph(self, threads: list[dict], bindings: list[dict]) -> None:
-        columns = ("thread_id", "title", "parent_thread_id", "root_thread_id", "driver",
-                   "provider_instance_id", "created_at", "updated_at", "host")
+        columns = (
+            "thread_id", "title", "parent_thread_id", "root_thread_id", "driver",
+            "provider_instance_id", "created_at", "updated_at",
+            "archived_at", "deleted_at", "settled_at", "settled_override",
+            "unsettled_at", "snoozed_until", "host",
+        )
         for thread in threads:
             self.conn.execute("""
                 INSERT INTO t3_threads (thread_id, title, parent_thread_id, root_thread_id, driver,
-                  provider_instance_id, created_at, updated_at, host)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                  provider_instance_id, created_at, updated_at, archived_at, deleted_at,
+                  settled_at, settled_override, unsettled_at, snoozed_until, host)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(thread_id) DO UPDATE SET title=excluded.title,
                   parent_thread_id=excluded.parent_thread_id, root_thread_id=excluded.root_thread_id,
                   driver=excluded.driver, provider_instance_id=excluded.provider_instance_id,
                   created_at=excluded.created_at, updated_at=excluded.updated_at,
+                  archived_at=excluded.archived_at, deleted_at=excluded.deleted_at,
+                  settled_at=excluded.settled_at, settled_override=excluded.settled_override,
+                  unsettled_at=excluded.unsettled_at, snoozed_until=excluded.snoozed_until,
                   host=COALESCE(excluded.host, t3_threads.host)
                 WHERE t3_threads.title IS NOT excluded.title
                   OR t3_threads.parent_thread_id IS NOT excluded.parent_thread_id
@@ -900,6 +918,12 @@ class TelemetryStore:
                   OR t3_threads.provider_instance_id IS NOT excluded.provider_instance_id
                   OR t3_threads.created_at IS NOT excluded.created_at
                   OR t3_threads.updated_at IS NOT excluded.updated_at
+                  OR t3_threads.archived_at IS NOT excluded.archived_at
+                  OR t3_threads.deleted_at IS NOT excluded.deleted_at
+                  OR t3_threads.settled_at IS NOT excluded.settled_at
+                  OR t3_threads.settled_override IS NOT excluded.settled_override
+                  OR t3_threads.unsettled_at IS NOT excluded.unsettled_at
+                  OR t3_threads.snoozed_until IS NOT excluded.snoozed_until
                   OR t3_threads.host IS NOT COALESCE(excluded.host, t3_threads.host)
             """, tuple(thread.get(c) for c in columns))
         for binding in bindings:

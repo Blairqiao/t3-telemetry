@@ -171,6 +171,12 @@ def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot, *, host: s
             "provider_instance_id": t.provider_instance_id,
             "created_at": t.created_at,
             "updated_at": t.updated_at,
+            "archived_at": t.archived_at,
+            "deleted_at": t.deleted_at,
+            "settled_at": t.settled_at,
+            "settled_override": t.settled_override,
+            "unsettled_at": t.unsettled_at,
+            "snoozed_until": t.snoozed_until,
             "host": host,
         }
         for t in raw_threads

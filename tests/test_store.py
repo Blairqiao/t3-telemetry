@@ -170,7 +170,7 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store = TelemetryStore(path)
     assert "turn_id" in {row[1] for row in store.conn.execute("PRAGMA table_info(steps)")}
     assert store.conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
-    assert store.get_meta("schema_version") == "9"
+    assert store.get_meta("schema_version") == "10"
     store.set_file(tmp_path / "new", "claude", 1, 2, 3, None)
     store.close()
     store = TelemetryStore(path)
@@ -200,7 +200,7 @@ def test_v3_migration_through_v7_clears_file_checkpoints(tmp_path):
     store = TelemetryStore(path)
     assert store.get_file(tmp_path / "agy.db") is None
     assert store.get_file(tmp_path / "codex.jsonl") is None
-    assert store.get_meta("schema_version") == "9"
+    assert store.get_meta("schema_version") == "10"
     store.close()
 
 
@@ -227,7 +227,7 @@ def test_v4_migration_cleans_claude_and_synthetic(tmp_path):
     remaining_steps = store.steps_for(["claude:s1"])
     assert len(remaining_steps) == 1
     assert remaining_steps[0]["model"] == "claude-opus-5-5"
-    assert store.get_meta("schema_version") == "9"
+    assert store.get_meta("schema_version") == "10"
     store.close()
 
 
@@ -364,7 +364,7 @@ def test_v6_migration_backfills_suffixes_and_preserves_history(tmp_path):
     store.close()
 
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "9"
+    assert store.get_meta("schema_version") == "10"
     assert store.get_file(source) is None
     session, = store.sessions()
     assert (session.session_key, session.reasoning_level) == (key, None)
@@ -433,7 +433,7 @@ def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
 
     # First migration open: adds columns, invalidates file cursors, preserves usage and quota.
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "9"
+    assert store.get_meta("schema_version") == "10"
     assert store.get_file(source) is None
     assert store.get_quota_file(quota_file) == (50, 60, 50)
     assert len(store.quota_readings()) == 1
@@ -446,7 +446,7 @@ def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
 
     # Second open: already v8, idempotent and keeps new file cursor intact.
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "9"
+    assert store.get_meta("schema_version") == "10"
     assert store.get_file(source) == (100, 200, 100)
     assert len(store.all_steps()) == 1
     store.close()
@@ -686,7 +686,7 @@ def test_v8_to_v9_migration_adds_host_columns_and_preserves_files(tmp_path):
     thread_cols = {row[1] for row in store.conn.execute("PRAGMA table_info(t3_threads)")}
     assert "host" in session_cols
     assert "host" in thread_cols
-    assert store.get_meta("schema_version") == "9"
+    assert store.get_meta("schema_version") == "10"
     # Migration < 9 must NOT delete files checkpoints.
     assert [tuple(r) for r in store.conn.execute("SELECT path, offset FROM files").fetchall()] == [("/logs/a.jsonl", 100)]
     assert store.conn.execute("SELECT host FROM sessions WHERE session_key='claude:a'").fetchone()[0] is None
@@ -754,3 +754,54 @@ def test_paths_host_and_push_helpers(monkeypatch):
     monkeypatch.setenv("T3_TELEMETRY_REMOTE_CMD", "/opt/t3-top --ingest")
     assert paths.remote_ingest_cmd() == "/opt/t3-top --ingest"
     assert paths.remote_ingest_cmd("/custom/t3-top --ingest") == "/custom/t3-top --ingest"
+
+
+def test_v9_to_v10_migration_adds_thread_lifecycle_columns_and_rebuilds_triggers(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "v9.sqlite"
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta VALUES ('schema_version', '9');
+        CREATE TABLE t3_threads (
+            thread_id TEXT PRIMARY KEY, title TEXT, parent_thread_id TEXT, root_thread_id TEXT,
+            driver TEXT, provider_instance_id TEXT, created_at TEXT, updated_at TEXT, host TEXT
+        );
+        INSERT INTO t3_threads (thread_id, title, host) VALUES ('t-old', 'Old Thread', 'macbook');
+        CREATE TABLE sync_changes (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            table_name TEXT NOT NULL,
+            record_key TEXT NOT NULL,
+            sub_key TEXT NOT NULL DEFAULT '',
+            UNIQUE(table_name, record_key, sub_key)
+        );
+        CREATE TRIGGER sync_changes_t3_threads_au
+        AFTER UPDATE ON t3_threads
+        WHEN OLD.title IS NOT NEW.title
+        BEGIN
+          INSERT INTO sync_changes (table_name, record_key, sub_key)
+          VALUES ('t3_threads', NEW.thread_id, '');
+        END;
+    """)
+    conn.commit()
+    conn.close()
+
+    store = TelemetryStore(path)
+    thread_cols = {row[1] for row in store.conn.execute("PRAGMA table_info(t3_threads)")}
+    for col in ("archived_at", "deleted_at", "settled_at", "settled_override", "unsettled_at", "snoozed_until"):
+        assert col in thread_cols
+    assert store.get_meta("schema_version") == "10"
+
+    # Clear any prior sync_changes and verify updating settled_at triggers sync_changes.
+    with store.conn:
+        store.conn.execute("DELETE FROM sync_changes")
+    store.replace_t3_graph(
+        [{"thread_id": "t-old", "title": "Old Thread", "settled_at": "2026-11-30T00:00:00Z"}],
+        [],
+    )
+    changes = store.conn.execute(
+        "SELECT table_name, record_key FROM sync_changes WHERE table_name='t3_threads'"
+    ).fetchall()
+    assert [tuple(r) for r in changes] == [("t3_threads", "t-old")]
+    store.close()

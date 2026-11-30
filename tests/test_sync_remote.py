@@ -514,3 +514,52 @@ def test_concurrent_pushes_share_one_export_and_acknowledgment(tmp_path):
     assert len(calls) == 1
     spoke.close()
     hub.close()
+
+
+def test_sync_preserves_and_updates_thread_lifecycle_fields(tmp_path):
+    from t3_telemetry.db_t3 import T3StateSnapshot
+    from t3_telemetry.models import AppThreadRecord
+    from t3_telemetry.t3_mirror import mirror_t3_graph
+    from t3_telemetry.thread_view import list_root_threads
+
+    hub = TelemetryStore(tmp_path / "hub.sqlite")
+    spoke = TelemetryStore(tmp_path / "spoke.sqlite")
+    calls: list[list[str]] = []
+    pipe = _pipe_runner(hub, calls)
+
+    snap = T3StateSnapshot()
+    snap.threads["th-mb"] = AppThreadRecord(
+        thread_id="th-mb",
+        project_id="proj-1",
+        title="Active MB Thread",
+        default_provider="claudeAgent",
+        provider_instance_id="claude",
+        model="claude-opus-4-6",
+        thinking_level=None,
+        active_provider_thread_id=None,
+        parent_thread_id=None,
+        root_thread_id="th-mb",
+        relationship_to_parent=None,
+        created_at="2026-11-29T10:00:00Z",
+        updated_at="2026-11-29T10:05:00Z",
+    )
+    mirror_t3_graph(spoke, snap, host="macbook")
+    push_to_remote(spoke, "mac-mini", source_host="macbook", runner=pipe)
+
+    roots = list_root_threads(T3StateSnapshot(), hub)
+    assert len(roots) == 1
+    assert not roots[0].is_inactive()
+
+    # Now mark the thread settled on the spoke and push the delta.
+    snap.threads["th-mb"].settled_at = "2026-11-29T10:06:00Z"
+    mirror_t3_graph(spoke, snap, host="macbook")
+    res = push_to_remote(spoke, "mac-mini", source_host="macbook", runner=pipe)
+    assert not res.skipped
+
+    roots_after = list_root_threads(T3StateSnapshot(), hub)
+    assert len(roots_after) == 1
+    assert roots_after[0].settled_at == "2026-11-29T10:06:00Z"
+    assert roots_after[0].is_inactive()
+
+    spoke.close()
+    hub.close()
