@@ -75,11 +75,11 @@ class Collector:
                 session.native_id,
                 title=title,
                 cwd=cwd,
-                host=session.host or self.host,
+                host=self.host,
             )
             for session in self.store.sessions()
             if session.provider == "antigravity" and not session.title and not session.cwd
-            and session.native_id in names
+            and session.host in (None, self.host) and session.native_id in names
             for title, cwd in [names[session.native_id]]
         ]
         if updates:
