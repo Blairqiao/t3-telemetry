@@ -445,7 +445,15 @@ def test_incremental_sync_captures_historical_inserts_and_updates_without_advanc
     assert hub.t3_threads()["th-old"]["title"] == "Old Thread Renamed"
     assert hub.bindings()["claude:hist-no-step"] == "th-old"
 
-    # Re-mirroring identical unchanged graph rows must NOT trigger a non-empty delta.
+    # An unchanged collector replay of historical rows must stay idle.
+    spoke.upsert_sessions([spoke.sessions_by_key()["claude:existing"]])
+    spoke.upsert_steps([
+        StepRecord(
+            "claude:existing", "ev-old", old_ts, model="claude-opus-4-6",
+            input_tokens=50, output_tokens=10, tool_names=["Read", "Edit"], turn_id="t-old",
+            reasoning_level="high",
+        ),
+    ])
     spoke.replace_t3_graph(
         [{"thread_id": "th-old", "title": "Old Thread Renamed", "created_at": old_ts, "updated_at": old_ts, "host": "macbook"}],
         [
@@ -460,5 +468,49 @@ def test_incremental_sync_captures_historical_inserts_and_updates_without_advanc
     assert res_idle2.skipped
     assert len(calls) == 3
 
+    spoke.close()
+    hub.close()
+
+
+def test_concurrent_pushes_share_one_export_and_acknowledgment(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    spoke_path = tmp_path / "spoke.sqlite"
+    hub = TelemetryStore(tmp_path / "hub.sqlite")
+    spoke = TelemetryStore(spoke_path)
+    spoke.upsert_sessions([SessionRecord("claude:one", "claude", "one", host="macbook")])
+    calls: list[list[str]] = []
+    entered_transport = Event()
+    release_transport = Event()
+    second_started = Event()
+    pipe = _pipe_runner(hub, calls)
+
+    def first_transport(*args, **kwargs):
+        entered_transport.set()
+        assert release_transport.wait(5)
+        return pipe(*args, **kwargs)
+
+    def second_push():
+        second = TelemetryStore(spoke_path)
+        try:
+            second_started.set()
+            return push_to_remote(second, "mac-mini", source_host="macbook", runner=pipe)
+        finally:
+            second.close()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(push_to_remote, spoke, "mac-mini", source_host="macbook", runner=first_transport)
+        try:
+            assert entered_transport.wait(5)
+            second = executor.submit(second_push)
+            assert second_started.wait(5)
+            with pytest.raises(TimeoutError):
+                second.result(timeout=0.1)
+        finally:
+            release_transport.set()
+        assert not first.result(timeout=5).skipped
+        assert second.result(timeout=5).skipped
+    assert len(calls) == 1
     spoke.close()
     hub.close()

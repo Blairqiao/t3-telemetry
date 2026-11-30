@@ -378,6 +378,8 @@ def test_v7_migration_rereads_local_files_and_preserves_historical_session_witho
     store.upsert_sessions([SessionRecord("claude:gone", "claude", "gone", model="claude-opus-4-6")])
     store.upsert_steps([StepRecord("claude:gone", "old1", "2026-10-01T00:00:00Z", model="claude-opus-4-6", input_tokens=99)])
     with store.conn:
+        store.conn.execute("DROP TRIGGER sync_changes_sessions_au")
+        store.conn.execute("DROP TRIGGER sync_changes_steps_au")
         store.conn.execute("ALTER TABLE sessions DROP COLUMN speed")
         store.conn.execute("ALTER TABLE steps DROP COLUMN speed")
         store.conn.execute("ALTER TABLE steps DROP COLUMN cache_write_1h")

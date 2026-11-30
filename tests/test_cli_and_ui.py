@@ -4410,8 +4410,9 @@ def test_cli_print_launchd_shipper_and_hub(capsys, monkeypatch: pytest.MonkeyPat
     assert hub["ProgramArguments"][1:] == ["--quota-poll"]
 
 
+@pytest.mark.parametrize("width", [110, 80])
 def test_hub_lists_and_opens_imported_app_threads_with_subagent_rollup(
-    synthetic_t3_dir: Path, tmp_path: Path, capsys,
+    synthetic_t3_dir: Path, tmp_path: Path, capsys, width: int,
 ):
     from t3_telemetry.db_t3 import read_t3_state
     from t3_telemetry.live_activity import build_live_index
@@ -4538,7 +4539,7 @@ def test_hub_lists_and_opens_imported_app_threads_with_subagent_rollup(
     args.store = str(hub_store_path)
     args.no_store = True
     live_capture = CaptureLive()
-    adapter = ScriptedAdapter(["ENTER", "3", "q"], initial_size=(61, 110))
+    adapter = ScriptedAdapter(["ENTER", "3", "q"], initial_size=(61, width))
     run_live_loop(
         args,
         _adapter=adapter,
@@ -4547,7 +4548,7 @@ def test_hub_lists_and_opens_imported_app_threads_with_subagent_rollup(
     )
     def _render(frame) -> str:
         buf = io.StringIO()
-        Console(file=buf, width=110, height=61, force_terminal=False).print(frame)
+        Console(file=buf, width=width, height=61, force_terminal=False).print(frame)
         return buf.getvalue()
 
     rendered_frames = [_render(frame) for frame in live_capture.updates]

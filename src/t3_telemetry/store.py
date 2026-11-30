@@ -227,119 +227,52 @@ CREATE TABLE IF NOT EXISTS quota_files (
 );
 """
 
-_SYNC_CHANGE_DDL: tuple[str, ...] = (
-    """
-    CREATE TABLE IF NOT EXISTS sync_changes (
-      seq INTEGER PRIMARY KEY AUTOINCREMENT,
-      table_name TEXT NOT NULL,
-      record_key TEXT NOT NULL,
-      sub_key TEXT NOT NULL DEFAULT '',
-      UNIQUE(table_name, record_key, sub_key)
-    )
-    """,
-    "CREATE INDEX IF NOT EXISTS sync_changes_table_seq ON sync_changes(table_name, seq)",
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_sessions_ai AFTER INSERT ON sessions
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'sessions' AND record_key = NEW.session_key AND sub_key = '';
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('sessions', NEW.session_key, '');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_sessions_au AFTER UPDATE ON sessions
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'sessions' AND record_key = NEW.session_key AND sub_key = '';
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('sessions', NEW.session_key, '');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_steps_ai AFTER INSERT ON steps
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'steps' AND record_key = NEW.session_key AND sub_key = NEW.event_id;
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('steps', NEW.session_key, NEW.event_id);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_steps_au AFTER UPDATE ON steps
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'steps' AND record_key = NEW.session_key AND sub_key = NEW.event_id;
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('steps', NEW.session_key, NEW.event_id);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_turns_ai AFTER INSERT ON turns
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'turns' AND record_key = NEW.session_key AND sub_key = NEW.turn_id;
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('turns', NEW.session_key, NEW.turn_id);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_turns_au AFTER UPDATE ON turns
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'turns' AND record_key = NEW.session_key AND sub_key = NEW.turn_id;
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('turns', NEW.session_key, NEW.turn_id);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_turn_items_ai AFTER INSERT ON turn_items
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'turn_items' AND record_key = NEW.session_key AND sub_key = NEW.item_id;
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('turn_items', NEW.session_key, NEW.item_id);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_turn_items_au AFTER UPDATE ON turn_items
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 'turn_items' AND record_key = NEW.session_key AND sub_key = NEW.item_id;
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('turn_items', NEW.session_key, NEW.item_id);
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_threads_ai AFTER INSERT ON t3_threads
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 't3_threads' AND record_key = NEW.thread_id AND sub_key = '';
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('t3_threads', NEW.thread_id, '');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_threads_au AFTER UPDATE ON t3_threads
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 't3_threads' AND record_key = NEW.thread_id AND sub_key = '';
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('t3_threads', NEW.thread_id, '');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_bindings_ai AFTER INSERT ON t3_bindings
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 't3_bindings' AND record_key = NEW.session_key AND sub_key = '';
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('t3_bindings', NEW.session_key, '');
-    END
-    """,
-    """
-    CREATE TRIGGER IF NOT EXISTS sync_changes_t3_bindings_au AFTER UPDATE ON t3_bindings
-    BEGIN
-      DELETE FROM sync_changes WHERE table_name = 't3_bindings' AND record_key = NEW.session_key AND sub_key = '';
-      INSERT INTO sync_changes (table_name, record_key, sub_key)
-      VALUES ('t3_bindings', NEW.session_key, '');
-    END
-    """,
-)
+_SYNC_CHANGE_KEYS = {
+    "sessions": ("session_key", None),
+    "steps": ("session_key", "event_id"),
+    "turns": ("session_key", "turn_id"),
+    "turn_items": ("session_key", "item_id"),
+    "t3_threads": ("thread_id", None),
+    "t3_bindings": ("session_key", None),
+}
+
+
+def _install_sync_change_tracking(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS sync_changes (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          table_name TEXT NOT NULL,
+          record_key TEXT NOT NULL,
+          sub_key TEXT NOT NULL DEFAULT '',
+          UNIQUE(table_name, record_key, sub_key)
+        )
+    """)
+    for table, (key, sub_key) in _SYNC_CHANGE_KEYS.items():
+        record = f"NEW.{key}"
+        sub_record = f"NEW.{sub_key}" if sub_key else "''"
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
+        changed = " OR ".join(f'OLD."{col}" IS NOT NEW."{col}"' for col in columns)
+        for operation, suffix, condition in (
+            ("INSERT", "ai", ""),
+            ("UPDATE", "au", f"WHEN {changed}"),
+        ):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS sync_changes_{table}_{suffix}
+                AFTER {operation} ON {table}
+                {condition}
+                BEGIN
+                  DELETE FROM sync_changes
+                  WHERE table_name = '{table}' AND record_key = {record} AND sub_key = {sub_record};
+                  INSERT INTO sync_changes (table_name, record_key, sub_key)
+                  VALUES ('{table}', {record}, {sub_record});
+                END
+            """)
 
 
 class TelemetryStore:
     def __init__(self, path: Path, *, read_only: bool = False):
         path = Path(path)
+        self.path = path.resolve()
         self.lock = Lock()
         if read_only:
             self.conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
@@ -412,8 +345,7 @@ class TelemetryStore:
                     thread_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(t3_threads)")}
                     if "host" not in thread_columns:
                         self.conn.execute("ALTER TABLE t3_threads ADD COLUMN host TEXT")
-                for ddl in _SYNC_CHANGE_DDL:
-                    self.conn.execute(ddl)
+                _install_sync_change_tracking(self.conn)
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
     def close(self) -> None:
