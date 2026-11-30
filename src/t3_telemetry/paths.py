@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import socket
 
 
 def _env_path(*names: str) -> Path | None:
@@ -70,3 +71,34 @@ def t3_state_db(t3_userdata: Path) -> Path:
 def t3_rates_path(t3_userdata: Path | None = None) -> Path:
     """The ``usage-model-rates.json`` file alongside the selected T3 state database."""
     return t3_state_db(t3_dir(t3_userdata)).parent / "usage-model-rates.json"
+
+
+def local_host(flag: str | None = None) -> str:
+    """Host name for locally synced records: ``--host``, ``T3_TELEMETRY_HOST``, or local hostname."""
+    if flag is not None and flag.strip():
+        return flag.strip()
+    env = os.environ.get("T3_TELEMETRY_HOST")
+    if env and env.strip():
+        return env.strip()
+    name = socket.gethostname().split(".")[0].strip()
+    return name or "local"
+
+
+def push_target(flag: str | None = None) -> str | None:
+    """SSH target for ``--push``: ``--push``, ``T3_TELEMETRY_PUSH_TARGET``, or ``None``."""
+    if flag is not None and flag.strip():
+        return flag.strip()
+    env = os.environ.get("T3_TELEMETRY_PUSH_TARGET")
+    if env and env.strip():
+        return env.strip()
+    return None
+
+
+def remote_ingest_cmd(flag: str | None = None) -> str:
+    """Remote ingest command over SSH: ``--remote-cmd``, ``T3_TELEMETRY_REMOTE_CMD``, or ``t3-top --ingest``."""
+    if flag is not None and flag.strip():
+        return flag.strip()
+    env = os.environ.get("T3_TELEMETRY_REMOTE_CMD")
+    if env and env.strip():
+        return env.strip()
+    return "t3-top --ingest"

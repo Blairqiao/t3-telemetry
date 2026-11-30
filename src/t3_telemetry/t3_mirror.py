@@ -158,7 +158,7 @@ def _resolve_t3_codex_speed(row, snapshot: T3StateSnapshot) -> str | None:
     return next(iter(speeds))
 
 
-def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
+def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot, *, host: str | None = None) -> None:
     """Mirror snapshot app threads and provider session bindings into store."""
     raw_threads = snapshot.threads.values() if isinstance(snapshot.threads, dict) else snapshot.threads
     threads = [
@@ -171,6 +171,7 @@ def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
             "provider_instance_id": t.provider_instance_id,
             "created_at": t.created_at,
             "updated_at": t.updated_at,
+            "host": host,
         }
         for t in raw_threads
     ]
@@ -190,7 +191,7 @@ def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
         if provider is None:
             # No parser for this harness: keep its usage visible as "Other"
             # from the turn totals T3 itself recorded.
-            session, steps = _fallback_session(snapshot, pt)
+            session, steps = _fallback_session(snapshot, pt, host=host)
             if steps:
                 fallback_sessions.append(session)
                 fallback_steps.extend(steps)
@@ -268,7 +269,7 @@ def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot) -> None:
 FALLBACK_PROVIDER = "other"
 
 
-def _fallback_session(snapshot: T3StateSnapshot, pt) -> tuple[SessionRecord, list[StepRecord]]:
+def _fallback_session(snapshot: T3StateSnapshot, pt, *, host: str | None = None) -> tuple[SessionRecord, list[StepRecord]]:
     """Build an ``other:`` session from T3's recorded turn usage for an unparsed harness."""
     app = snapshot.threads.get(pt.thread_id)
     model = getattr(app, "model", None) if app else None
@@ -295,5 +296,6 @@ def _fallback_session(snapshot: T3StateSnapshot, pt) -> tuple[SessionRecord, lis
         title=app.title if app else None, model=model, origin_hint="t3",
         first_ts=steps[0].ts if steps else None, last_ts=steps[-1].ts if steps else None,
         reasoning_level=normalize_reasoning_level(getattr(app, "thinking_level", None)),
+        host=host,
     )
     return session, steps

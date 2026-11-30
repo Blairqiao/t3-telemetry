@@ -652,3 +652,28 @@ def test_codex_speed_backfill_rejects_time_only_and_unrelated_overlapping_runs(t
         "exact-turn-node-linked": "ultrafast",
     }
     store.close()
+
+
+def test_mirror_t3_graph_stamps_host_on_threads_and_fallback_sessions(tmp_path: Path):
+    from t3_telemetry.models import ProviderTurnRecord
+
+    snap = T3StateSnapshot()
+    snap.threads["t-mini"] = _make_app_thread("t-mini", title="Mini Thread", default_provider="customDriver")
+    snap.provider_threads["pt-other"] = _make_provider_thread(
+        "pt-other", "t-mini", driver="customDriver", provider_instance_id="custom_inst", native_id="nat-1"
+    )
+    snap.provider_turns_by_thread["t-mini"] = [
+        ProviderTurnRecord(
+            "turn-1", "t-mini", "pt-other", "customDriver", "nt-1", 1, "completed",
+            "2026-11-10T10:00:00Z", "2026-11-10T10:01:00Z",
+            input_tokens=10, output_tokens=5,
+        )
+    ]
+
+    store = TelemetryStore(tmp_path / "store.db")
+    mirror_t3_graph(store, snap, host="mini")
+
+    assert store.t3_threads()["t-mini"]["host"] == "mini"
+    fallback = store.sessions_by_key()["other:pt-other"]
+    assert fallback.host == "mini"
+    store.close()
