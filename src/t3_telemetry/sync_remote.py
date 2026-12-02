@@ -761,4 +761,25 @@ def _push_locked(
         raise RuntimeError(f"Invalid ingest response from {target}: {stdout_text!r}") from exc
 
     store.set_meta(f"{PUSH_CURSOR_PREFIX}{target}", json.dumps(next_cursor))
+    prune_sync_changes(store)
     return PushResult(target=target, source_host=source_host, skipped=False, stats=stats)
+
+
+def prune_sync_changes(store: TelemetryStore) -> int:
+    """Drop change-log rows every push target has acknowledged; return how many went.
+
+    Only incremental exports read ``sync_changes``, from their cursor's
+    ``last_change_seq`` on. A host with no cursors (a hub) needs none of it, and a new
+    target's first push is a full export. AUTOINCREMENT keeps later sequence numbers
+    above the deleted ones.
+    """
+    with store.lock, store.conn:
+        floors = []
+        for (raw,) in store.conn.execute("SELECT value FROM meta WHERE key LIKE ?", (f"{PUSH_CURSOR_PREFIX}%",)):
+            cursor = _parse_cursor(raw)
+            seq = cursor.get("last_change_seq") if cursor is not None else None
+            if isinstance(seq, int) and not isinstance(seq, bool):
+                floors.append(seq)
+        if floors:
+            return store.conn.execute("DELETE FROM sync_changes WHERE seq <= ?", (min(floors),)).rowcount
+        return store.conn.execute("DELETE FROM sync_changes").rowcount

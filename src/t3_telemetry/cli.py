@@ -53,7 +53,7 @@ from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL, split_model_reasoning
 from t3_telemetry.reasoning_report import ReasoningCache, ReasoningReport, ReasoningScope, build_period_reasoning_report, build_reasoning_report, render_reasoning_report
 from t3_telemetry.reasoning_screen import reasoning_frame
 from t3_telemetry.store import TelemetryStore, session_rows
-from t3_telemetry.sync_remote import decode_bundle, ingest_bundle, push_to_remote
+from t3_telemetry.sync_remote import decode_bundle, ingest_bundle, prune_sync_changes, push_to_remote
 from t3_telemetry.db_t3 import T3StateSnapshot, read_t3_state, sqlite_file_stamp
 from t3_telemetry.thread_view import (
     SESSION_PREFIX, build_session_node, build_thread_node, list_root_nodes, list_root_threads,
@@ -154,6 +154,8 @@ ASLEEP_INTERVAL_SECONDS = 5.0
 ACTIVE_SYNC_SECONDS = 5.0
 IDLE_SYNC_SECONDS = 30.0
 QUOTA_POLL_SECONDS = 60
+# The quota poll prunes the sync change log about hourly (a hub never pushes, so nothing else would).
+PRUNE_EVERY_ROUNDS = 60
 
 
 def validate_positive_interval(value: str) -> float:
@@ -1843,6 +1845,11 @@ def run_quota_poll(
                     if error is not None or instance in reported:
                         out(f"{datetime.now():%H:%M:%S} {instance}: {error or 'ok'}")
                     reported[instance] = error
+            if rounds % PRUNE_EVERY_ROUNDS == 0:
+                try:
+                    prune_sync_changes(store)
+                except sqlite3.Error as exc:
+                    out(f"{datetime.now():%H:%M:%S} change-log prune failed: {exc}")
             rounds += 1
             if max_rounds is None or rounds < max_rounds:
                 sleep(QUOTA_POLL_SECONDS)

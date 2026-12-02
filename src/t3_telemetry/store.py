@@ -21,6 +21,7 @@ SCHEMA_VERSION = 10
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 QUOTA_RESET_JITTER_SECONDS = 5.0
+WAL_SIZE_LIMIT = 64 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -288,6 +289,8 @@ class TelemetryStore:
         with self.lock:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA busy_timeout=5000")
+            # A checkpoint otherwise leaves the WAL at its largest size (hundreds of MB after a backfill).
+            self.conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
             self.conn.executescript(_SCHEMA)
             with self.conn:
                 self.conn.execute("BEGIN IMMEDIATE")

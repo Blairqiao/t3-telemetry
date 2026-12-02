@@ -563,3 +563,36 @@ def test_sync_preserves_and_updates_thread_lifecycle_fields(tmp_path):
 
     spoke.close()
     hub.close()
+
+
+def test_prune_sync_changes_keeps_rows_a_push_target_still_needs(tmp_path):
+    from t3_telemetry.sync_remote import prune_sync_changes
+
+    store = TelemetryStore(tmp_path / "spoke.sqlite")
+    ts = "2026-11-19T08:00:00.000000Z"
+    for name in ("a", "b", "c"):
+        store.upsert_sessions([SessionRecord(f"claude:{name}", "claude", name, first_ts=ts, last_ts=ts)])
+    seqs = [row[0] for row in store.conn.execute("SELECT seq FROM sync_changes ORDER BY seq")]
+    store.set_meta(f"{PUSH_CURSOR_PREFIX}hub", json.dumps({"last_exported_at": ts, "last_change_seq": seqs[1]}))
+    store.set_meta(f"{PUSH_CURSOR_PREFIX}old", json.dumps({"last_exported_at": ts}))  # pre-change-log cursor
+    assert prune_sync_changes(store) == 2
+    assert [row[0] for row in store.conn.execute("SELECT seq FROM sync_changes")] == seqs[2:]
+
+    store.conn.execute("DELETE FROM meta WHERE key LIKE ?", (f"{PUSH_CURSOR_PREFIX}%",))
+    store.conn.commit()
+    assert prune_sync_changes(store) == 1  # no target left: a future first push is a full export
+    store.upsert_sessions([SessionRecord("claude:d", "claude", "d", first_ts=ts, last_ts=ts)])
+    assert store.conn.execute("SELECT MIN(seq) FROM sync_changes").fetchone()[0] > seqs[-1]
+    store.close()
+
+
+def test_push_prunes_acknowledged_changes(tmp_path):
+    spoke = TelemetryStore(tmp_path / "spoke.sqlite")
+    hub = TelemetryStore(tmp_path / "hub.sqlite")
+    ts = "2026-11-19T08:00:00.000000Z"
+    spoke.upsert_sessions([SessionRecord("claude:a", "claude", "a", first_ts=ts, last_ts=ts, host="macbook")])
+    now = datetime(2026, 11, 20, 10, tzinfo=timezone.utc)
+    push_to_remote(spoke, "mac-mini", source_host="macbook", runner=_pipe_runner(hub, [], now=now), now=now)
+    assert spoke.conn.execute("SELECT COUNT(*) FROM sync_changes").fetchone()[0] == 0
+    spoke.close()
+    hub.close()
