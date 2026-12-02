@@ -69,6 +69,16 @@ def session_accounts(
     bindings = store.bindings()
     threads = store.t3_threads()
     defaults = {"claude": "claudeAgent", "codex": "codex"}
+    def thread_instance(session_key: str, provider: str) -> str | None:
+        thread = threads.get(bindings.get(session_key))
+        instance = thread["provider_instance_id"] if thread is not None else None
+        if instance and (
+            (provider == "antigravity" and instance.startswith("antigravity"))
+            or (provider == "codex" and instance.startswith("codex"))
+        ):
+            return instance
+        return None
+
     direct = {}
     for key, source in files.items():
         session = sessions.get(key)
@@ -81,16 +91,20 @@ def session_accounts(
             if account is None and path.resolve().is_relative_to(cli_dir):
                 account = cli_account
         elif session.provider == "codex":
-            thread = threads.get(bindings.get(key))
-            instance = thread["provider_instance_id"] if thread is not None else None
-            if instance and instance.startswith("codex"):
-                account = instance
+            account = thread_instance(key, "codex") or account
         if account is not None:
             direct[key] = account
 
-    accounts = direct.copy()
     for key, session in sessions.items():
         if key in files:
+            continue
+        instance = thread_instance(key, session.provider)
+        if instance is not None:
+            direct[key] = instance
+
+    accounts = direct.copy()
+    for key, session in sessions.items():
+        if key in files or key in direct:
             continue
         parent = session.parent_session_key
         for _ in range(5):
