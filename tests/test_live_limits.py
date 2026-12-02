@@ -164,6 +164,16 @@ def test_live_clients_set_noop_browser(monkeypatch):
     assert seen == [("claude", NOOP_BROWSER), ("codex", NOOP_BROWSER)]
 
 
+def test_parse_codex_rate_limits_follows_the_main_limit_over_sub_limits():
+    result = codex_result(10)
+    sub = {"limitId": "codex_other", "primary": {"usedPercent": 70, "windowDurationMins": 300,
+                                                 "resetsAt": int(RESET.timestamp())}}
+    result["rateLimitsByLimitId"]["codex_other"] = sub
+    assert parse_codex_rate_limits(result, NOW).used == pytest.approx(.1)
+    # A sub-limit stands in only when the main limit has no 5h window.
+    assert parse_codex_rate_limits({"rateLimits": None, "rateLimitsByLimitId": {"x": sub}}, NOW).used == .7
+
+
 def test_tools_are_found_and_started_without_a_login_path(monkeypatch, tmp_path):
     """launchd runs the hub poller with PATH=/usr/bin:/bin:/usr/sbin:/sbin."""
     from t3_telemetry.live_limits import find_claude, find_codex, tool_env

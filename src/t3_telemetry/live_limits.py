@@ -197,20 +197,27 @@ def codex_rpc(argv: list[str], env: dict[str, str], cwd: str, timeout: float) ->
 
 
 def parse_codex_rate_limits(result: object, now: datetime) -> Observation | None:
+    """The account's main limit (``rateLimits``), as rollouts and T3's logs record it.
+
+    ``rateLimitsByLimitId`` can hold per-model sub-limits; they only stand in when
+    the main limit lacks a window, so live and file readings track the same limit.
+    """
     if not isinstance(result, dict):
         return None
     candidates = [result.get("rateLimits")]
     by_id = result.get("rateLimitsByLimitId")
     if isinstance(by_id, dict):
         candidates.extend(by_id.values())
-    windows = [w for c in candidates if (w := _five_hour_window(c, "windowDurationMins", "usedPercent", "resetsAt"))]
-    if not windows:
+
+    def first(minutes: int) -> tuple[float, datetime] | None:
+        return next((w for c in candidates
+                     if (w := _five_hour_window(c, "windowDurationMins", "usedPercent", "resetsAt", minutes))), None)
+
+    found = first(300)
+    if found is None:
         return None
-    used, resets = max(windows, key=lambda w: w[0])
-    weeks = [w for c in candidates
-             if (w := _five_hour_window(c, "windowDurationMins", "usedPercent", "resetsAt", WEEK_MINUTES))]
-    weekly = max(weeks, key=lambda w: w[0]) if weeks else None
-    return Observation(used, resets, now, weekly[0] if weekly else None, weekly[1] if weekly else None)
+    weekly = first(WEEK_MINUTES)
+    return Observation(found[0], found[1], now, weekly[0] if weekly else None, weekly[1] if weekly else None)
 
 
 class CodexRateLimitsClient:
