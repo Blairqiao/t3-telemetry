@@ -42,21 +42,43 @@ def _version_key(path: Path) -> tuple:
     return tuple(int(p) if p.isdigit() else p for p in path.parent.parent.name.replace("-", ".").split("."))
 
 
+def install_dirs() -> list[Path]:
+    """Where user CLIs live when PATH is launchd's bare ``/usr/bin:/bin:/usr/sbin:/sbin``."""
+    home = Path.home()
+    return [home / ".local" / "bin", home / ".npm-global" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+
+
+def _find_tool(name: str) -> str | None:
+    found = shutil.which(name)
+    if found:
+        return found
+    return next((str(path) for path in (d / name for d in install_dirs()) if path.exists()), None)
+
+
+def tool_env(binary: str) -> dict[str, str]:
+    """The environment for a CLI run: its own folder and the usual install folders on PATH.
+
+    npm installs ``codex`` as a ``#!/usr/bin/env node`` script, so under launchd it
+    can't start unless ``node``'s folder is on PATH too.
+    """
+    parts = [part for part in os.environ.get("PATH", "").split(os.pathsep) if part]
+    for folder in (str(Path(binary).parent), *(str(d) for d in install_dirs())):
+        if folder not in parts:
+            parts.append(folder)
+    return dict(os.environ, PATH=os.pathsep.join(parts), BROWSER=NOOP_BROWSER)
+
+
 def find_claude(override: str | None = None) -> str | None:
     if override:
         return str(Path(override).expanduser())
-    found = shutil.which("claude")
-    if found:
-        return found
-    fallback = Path.home() / ".local" / "bin" / "claude"
-    return str(fallback) if fallback.exists() else None
+    return _find_tool("claude")
 
 
 def find_codex(override: str | None = None) -> str | None:
-    """PATH first, then the newest Codex T3 manages under ``~/.t3/tools/codex/<version>/bin``."""
+    """PATH, the usual install folders, then the newest Codex T3 manages under ``~/.t3/tools/codex``."""
     if override:
         return str(Path(override).expanduser())
-    found = shutil.which("codex")
+    found = _find_tool("codex")
     if found:
         return found
     managed = sorted((Path.home() / ".t3" / "tools" / "codex").glob("*/bin/codex"), key=_version_key)
@@ -107,7 +129,7 @@ class ClaudeUsageClient:
         try:
             code, out, err = run(
                 [claude, *CLAUDE_ARGS],
-                dict(os.environ, BROWSER=NOOP_BROWSER),
+                tool_env(claude),
                 tempfile.gettempdir(),
                 TIMEOUT_SECONDS,
             )
@@ -204,7 +226,7 @@ class CodexRateLimitsClient:
         try:
             result = rpc(
                 [codex, "app-server"],
-                dict(os.environ, BROWSER=NOOP_BROWSER),
+                tool_env(codex),
                 tempfile.gettempdir(),
                 TIMEOUT_SECONDS,
             )

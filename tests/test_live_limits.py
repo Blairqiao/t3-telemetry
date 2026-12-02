@@ -115,6 +115,7 @@ def test_find_codex_prefers_newest_t3_managed(monkeypatch, isolated_home):
     from t3_telemetry.live_limits import find_codex
 
     monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr("t3_telemetry.live_limits.install_dirs", lambda: [])
     for version in ("0.156.1", "0.166.0", "0.99.0"):
         binary = isolated_home / ".t3" / "tools" / "codex" / version / "bin" / "codex"
         binary.parent.mkdir(parents=True)
@@ -161,3 +162,21 @@ def test_live_clients_set_noop_browser(monkeypatch):
     assert isinstance(ClaudeUsageClient(run_claude).fetch("claudeAgent", NOW), Observation)
     assert isinstance(CodexRateLimitsClient(run_codex).fetch("codex", NOW), Observation)
     assert seen == [("claude", NOOP_BROWSER), ("codex", NOOP_BROWSER)]
+
+
+def test_tools_are_found_and_started_without_a_login_path(monkeypatch, tmp_path):
+    """launchd runs the hub poller with PATH=/usr/bin:/bin:/usr/sbin:/sbin."""
+    from t3_telemetry.live_limits import find_claude, find_codex, tool_env
+
+    npm, brew = tmp_path / "npm" / "bin", tmp_path / "brew" / "bin"
+    npm.mkdir(parents=True)
+    brew.mkdir(parents=True)
+    (npm / "codex").write_text("#!/usr/bin/env node\n")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    monkeypatch.setattr("t3_telemetry.live_limits.install_dirs", lambda: [npm, brew])
+    assert find_codex() == str(npm / "codex")
+    assert find_claude() is None
+    env = tool_env(str(npm / "codex"))
+    assert env["PATH"].split(":") == ["/usr/bin", "/bin", str(npm), str(brew)]
+    assert env["BROWSER"]

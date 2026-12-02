@@ -124,11 +124,9 @@ def load_agy_config(path: Path | None = None) -> tuple[dict[str, Path], str | No
 def find_agy(override: str | None = None) -> str | None:
     if override:
         return str(Path(override).expanduser())
-    found = shutil.which("agy")
-    if found:
-        return found
-    fallback = Path.home() / ".local" / "bin" / "agy"
-    return str(fallback) if fallback.exists() else None
+    from t3_telemetry.live_limits import _find_tool
+
+    return _find_tool("agy")
 
 
 def subprocess_runner(argv: list[str], env: dict[str, str], cwd: str, timeout: float) -> tuple[int, str, str]:
@@ -320,7 +318,9 @@ class AgyQuotaClient:
             if not home.is_dir():
                 return "agy HOME missing"
             _unlock_keychain(home)
-        env = dict(os.environ, HOME=str(home), BROWSER=NOOP_BROWSER)
+        from t3_telemetry.live_limits import tool_env
+
+        env = dict(tool_env(agy), HOME=str(home))
         try:
             run = self.runner or subprocess_runner
             code, out, err = run([agy, *USAGE_ARGS], env, tempfile.gettempdir(), TIMEOUT_SECONDS)
