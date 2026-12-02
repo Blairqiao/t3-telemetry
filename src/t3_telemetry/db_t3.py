@@ -16,6 +16,7 @@ from t3_telemetry.models import (
     SubagentLinkRecord,
     normalize_speed,
 )
+from t3_telemetry import paths
 from t3_telemetry.reasoning import normalize_reasoning_level
 
 # Bounds for message text associated with provider turns.
@@ -46,9 +47,12 @@ def sqlite_file_stamp(db_path: Path | str) -> tuple[int, int, int, int] | None:
 
 
 def connect_readonly_sqlite(db_path: Path | str) -> sqlite3.Connection:
-    """Open a read-only SQLite connection using URI mode."""
-    resolved = Path(db_path).resolve()
-    return sqlite3.connect(f"file:{resolved}?mode=ro", uri=True, timeout=1.0)
+    """Open a read-only SQLite connection using URI mode.
+
+    ``as_uri`` percent-encodes the path: a raw ``?``, ``#`` or ``%`` in a folder name
+    would otherwise be read as URI syntax and open the wrong file or fail.
+    """
+    return sqlite3.connect(paths.readonly_uri(db_path), uri=True, timeout=1.0)
 
 
 def parse_iso_duration(started_at: str | None, completed_at: str | None) -> float:

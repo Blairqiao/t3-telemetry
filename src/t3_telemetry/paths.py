@@ -102,3 +102,8 @@ def remote_ingest_cmd(flag: str | None = None) -> str:
     if env and env.strip():
         return env.strip()
     return "t3-top --ingest"
+
+
+def readonly_uri(db_path: Path | str) -> str:
+    """A ``mode=ro`` SQLite URI with the path percent-encoded (``?``, ``#`` and ``%`` are URI syntax)."""
+    return f"{Path(db_path).resolve().as_uri()}?mode=ro"

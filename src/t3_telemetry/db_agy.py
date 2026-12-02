@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from t3_telemetry.models import ConversationTelemetry, ModelStep, NativeLaunchRecord, ToolCallDetail
-from t3_telemetry.paths import antigravity_app_dirs, antigravity_cli_dir
+from t3_telemetry.paths import antigravity_app_dirs, antigravity_cli_dir, readonly_uri
 from t3_telemetry.protobuf import decode_gen_metadata_model, decode_step_metadata
 
 UUID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
@@ -361,7 +361,7 @@ def read_agy_conversation(
 
     if db_path is not None and db_path.exists():
         try:
-            uri = f"file:{db_path.resolve()}?mode=ro"
+            uri = readonly_uri(db_path)
             conn = sqlite3.connect(uri, uri=True, timeout=1.0)
             cursor = conn.cursor()
 
@@ -512,7 +512,7 @@ def read_agy_cli_names(cli_dir: Path | None = None) -> dict[str, tuple[str | Non
     if not db_path.is_file():
         return {}
     try:
-        conn = sqlite3.connect(f"file:{db_path.resolve()}?mode=ro", uri=True)
+        conn = sqlite3.connect(readonly_uri(db_path), uri=True)
         try:
             rows = conn.execute("SELECT conversation_id, title, workspace_uris FROM conversation_summaries").fetchall()
         finally:

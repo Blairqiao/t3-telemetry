@@ -91,3 +91,19 @@ def test_t3_rates_path_directory_and_explicit_db(tmp_path: Path, isolated_home: 
     dot_json_dir = tmp_path / "userdata.json"
     assert paths.t3_rates_path(dot_json_dir) == dot_json_dir / "usage-model-rates.json"
     assert rates_path(dot_json_dir) == dot_json_dir / "usage-model-rates.json"
+
+
+def test_readonly_uri_survives_uri_characters_in_folder_names(tmp_path: Path):
+    import sqlite3
+
+    from t3_telemetry.db_t3 import connect_readonly_sqlite
+
+    db = tmp_path / "odd #1 ?x %20" / "state.sqlite"
+    db.parent.mkdir()
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE t (v)")
+        conn.execute("INSERT INTO t VALUES (7)")
+    conn.close()
+    reader = connect_readonly_sqlite(db)
+    assert reader.execute("SELECT v FROM t").fetchone() == (7,)
+    reader.close()
