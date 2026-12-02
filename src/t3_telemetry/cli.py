@@ -1836,7 +1836,7 @@ def run_quota_poll(
             poller.poll_once()
             out(f"{datetime.now():%H:%M:%S} recorded {historical_inserted + live_inserted} readings")
             # A failing account keeps its last reading on screen, so say when one starts or stops failing.
-            for instance in poller.instances():
+            for instance in poller.instances() if hasattr(poller, "instances") else ():
                 result = poller.result(instance)
                 error = result.error if result is not None else None
                 if reported.get(instance) != error:

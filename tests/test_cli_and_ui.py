@@ -2889,6 +2889,36 @@ def test_run_quota_poll_records_new_rows_per_round(tmp_path, monkeypatch):
     store.close()
 
 
+def test_run_quota_poll_reports_accounts_that_start_and_stop_failing(tmp_path, monkeypatch):
+    from t3_telemetry import cli
+    from t3_telemetry.agy_quota import AgyResult
+    from t3_telemetry.store import TelemetryStore
+
+    monkeypatch.setattr(cli, "ingest_quota_files", lambda *_args: 0)
+    errors = iter([("codex not installed", None), ("codex not installed", None), (None, None)])
+
+    class Poller:
+        on_result = None
+        current = (None, None)
+
+        def poll_once(self):
+            self.current = next(errors)
+
+        def instances(self):
+            return ["codex", "claudeAgent"]
+
+        def result(self, instance):
+            return AgyResult(None, self.current[0] if instance == "codex" else self.current[1])
+
+    output = []
+    store = TelemetryStore(tmp_path / "store.db")
+    assert cli.run_quota_poll(store, Poller(), tmp_path, sleep=lambda _s: None, max_rounds=3,
+                              out=output.append) == 0
+    notes = [line.split(" ", 1)[1] for line in output if " recorded " not in line]
+    assert notes == ["codex: codex not installed", "codex: ok"]
+    store.close()
+
+
 def test_run_quota_poll_keeps_polling_when_history_ingest_fails(tmp_path, monkeypatch):
     import sqlite3
     from datetime import datetime, timedelta, timezone
@@ -4464,6 +4494,7 @@ def test_cli_sync_push_and_missing_target(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_cli_print_launchd_shipper_and_hub(capsys, monkeypatch: pytest.MonkeyPatch):
+    import os
     import plistlib
 
     monkeypatch.delenv("T3_TELEMETRY_PUSH_TARGET", raising=False)
@@ -4496,6 +4527,8 @@ def test_cli_print_launchd_shipper_and_hub(capsys, monkeypatch: pytest.MonkeyPat
     assert hub["KeepAlive"] is True
     assert hub["RunAtLoad"] is True
     assert hub["ProgramArguments"][1:] == ["--quota-poll"]
+    # launchd's own PATH can't find npm's codex or the node it runs on.
+    assert hub["EnvironmentVariables"]["PATH"] == os.environ["PATH"]
 
 
 @pytest.mark.parametrize("width", [110, 80])
