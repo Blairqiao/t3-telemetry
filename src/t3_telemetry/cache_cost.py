@@ -174,10 +174,21 @@ def detect_cold_rewrite(
         return 0.0
 
     tier = normalize_speed(speed) or "standard"
+    # Only the previous context could have stayed cached; the part of it this step already
+    # read is warm. Tokens past it are new content (a pasted file, a tool result), billed
+    # the same warm or cold, so they never count toward the penalty.
+    rewarmable = max(0, prev_ctx - cr)
     if family == "Claude":
         if cw < COLD_EVENT_MIN_TOKENS or (cw / prompt) < COLD_EVENT_MIN_SHARE:
             return 0.0
-        warm_cost = step_cost(model, ts, inp, cr + cw, 0, out, speed=tier)
+        rewritten = min(cw, rewarmable)
+        if rewritten < COLD_EVENT_MIN_TOKENS:
+            return 0.0
+        still_written = cw - rewritten
+        warm_cost = step_cost(
+            model, ts, inp, cr + rewritten, still_written, out,
+            speed=tier, cache_write_1h=min(cache_write_1h, still_written),
+        )
         return max(0.0, cost.total - warm_cost.total)
 
     if (
@@ -186,11 +197,14 @@ def detect_cold_rewrite(
         or (inp / prompt) < COLD_EVENT_MIN_SHARE
     ):
         return 0.0
+    reread = min(inp, rewarmable)
+    if reread < COLD_EVENT_MIN_TOKENS:
+        return 0.0
     warm_cost = step_cost(
         model,
         ts,
-        0,
-        cr + inp,
+        inp - reread,
+        cr + reread,
         cw,
         out,
         speed=tier,

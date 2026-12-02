@@ -252,6 +252,26 @@ def test_detect_cold_rewrite_claude():
     assert penalty_small == 0.0
 
 
+def test_cold_rewrite_counts_only_the_previous_context():
+    """New content written after a gap costs the same warm or cold; only the old prefix is penalty."""
+    t0 = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(minutes=65)
+    counts = (0, 0, 100_000, 1_000)  # 20k old context rewritten plus 80k new
+    cost = step_cost("claude-sonnet-5-5", t1, *counts)
+    penalty = detect_cold_rewrite(t0, 20_000, t1, "Claude", "claude-sonnet-5-5", counts, cost)
+    assert penalty == pytest.approx(20_000 * 2.4 / 1_000_000)
+    # A previous context too small to matter, or one already read from cache, is no cold rewrite.
+    assert detect_cold_rewrite(t0, 5_000, t1, "Claude", "claude-sonnet-5-5", counts, cost) == 0.0
+    read = (0, 30_000, 70_000, 1_000)
+    assert detect_cold_rewrite(t0, 35_000, t1, "Claude", "claude-sonnet-5-5", read,
+                               step_cost("claude-sonnet-5-5", t1, *read)) == 0.0
+
+    codex = (60_000, 0, 0, 1_000)
+    codex_cost = step_cost("gpt-6.1-sol", t1, *codex)
+    assert detect_cold_rewrite(t0, 20_000, t1, "Codex", "gpt-6.1-sol", codex, codex_cost) == pytest.approx(
+        20_000 * 1.9 / 1_000_000)
+
+
 def test_detect_cold_rewrite_non_claude():
     t0 = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
     t1 = t0 + timedelta(minutes=20)  # gap > 5m
