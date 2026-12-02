@@ -264,14 +264,15 @@ def test_parse_all_agy_buckets_and_fetch(tmp_path):
         ("gemini", "5h", "gemini-5h"),
         ("3p", "5h", "3p-5h"),
         ("3p", "weekly", "3p-weekly"),
-        ("gemini", "weekly", "gemini-argon-wtu-weekly"),
-    ]
+    ]  # the less-used Argon weekly bucket shares gemini/weekly and would collide in the store
     assert readings[0].used == pytest.approx(1 - 0.840200662612915, abs=1e-12)
     assert all(r.source == "agy_poll" and r.instance_id == "agy-main"
                and r.observed_at == NOW and r.resets_at == RESET_DT for r in readings)
     run, _ = recording_runner((0, json.dumps(payload), ""))
     client = AgyQuotaClient(tmp_path, run, homes={"agy-main": Path.home()}, binary="/bin/agy")
     assert client.fetch("agy-main", NOW).readings == tuple(readings)
+    data["groups"][-1]["buckets"][0]["remaining_fraction"] = 0.5
+    assert [r.bucket_id for r in parse_quota_buckets(data, "agy-main", NOW)][0] == "gemini-argon-wtu-weekly"
 
 
 def test_poller_callback_runs_for_successes_outside_lock(tmp_path):

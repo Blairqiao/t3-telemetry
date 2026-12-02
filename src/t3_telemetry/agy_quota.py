@@ -230,11 +230,16 @@ def agy_pool(group: dict) -> str:
 
 
 def parse_quota_buckets(data: dict, instance_id: str, now: datetime) -> list[QuotaReading]:
-    """Collect every enabled bucket with a recognized window and reset."""
+    """The most-used enabled bucket per pool and window.
+
+    A store row is keyed by pool and window, not bucket, so a second bucket in the same
+    pool and window would be dropped on insert. The most-used one is the binding limit,
+    as in ``parse_quota_summary``.
+    """
     groups = data.get("groups")
     if not isinstance(groups, list):
         return []
-    readings = []
+    readings: dict[tuple[str, str], QuotaReading] = {}
     now = now.astimezone(timezone.utc)
     for group in groups:
         if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
@@ -248,9 +253,11 @@ def parse_quota_buckets(data: dict, instance_id: str, now: datetime) -> list[Quo
             if reading is not None:
                 used, resets = reading
                 bid = _bucket_field(bucket, "id", "bucketId")
-                readings.append(QuotaReading(instance_id, pool, window, used, resets, now,
-                                             "agy_poll", bid if isinstance(bid, str) else None))
-    return readings
+                held = readings.get((pool, window))
+                if held is None or used > held.used:
+                    readings[pool, window] = QuotaReading(instance_id, pool, window, used, resets, now,
+                                                          "agy_poll", bid if isinstance(bid, str) else None)
+    return list(readings.values())
 
 
 def parse_quota_summary(data: dict, now: datetime) -> Observation | None:
