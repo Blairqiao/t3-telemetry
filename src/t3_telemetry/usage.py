@@ -880,7 +880,7 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     start = min(w.start.astimezone(timezone.utc) for w in windows.values())
     end = max(w.end.astimezone(timezone.utc) for w in windows.values())
     period_steps = store.all_steps() if hasattr(store, "all_steps") else store.steps_between(utc_iso(start), utc_iso(end))
-    today_local = now.astimezone(now.tzinfo).date()
+    today_local = _to_local(now, now.tzinfo).date()
     steps: list[UsageStep] = []
     for step in period_steps:
         t = datetime.fromisoformat(step["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
@@ -937,7 +937,8 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             life.first_ts = t
         if life.last_ts is None or t > life.last_ts:
             life.last_ts = t
-        offset = (today_local - t.astimezone(now.tzinfo).date()).days
+        # The system zone's fixed offset is today's; earlier days need their own DST offset.
+        offset = (today_local - _to_local(t, now.tzinfo).date()).days
         if 0 <= offset < RECENT_DAYS:
             life.recent_days[RECENT_DAYS - 1 - offset] += sum(counts)
         if sum(counts):

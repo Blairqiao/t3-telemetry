@@ -807,6 +807,30 @@ def test_period_window_resolves_dst_for_system_fixed_offset_zone(monkeypatch):
         time_module.tzset()
 
 
+def test_recent_days_use_each_days_own_dst_offset(monkeypatch, tmp_path):
+    """00:30 EDT on Nov 1 is 23:30 Oct 31 at November's fixed -05:00; it belongs to Nov 1."""
+    import time as time_module
+    from datetime import timezone
+
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import build_store_usage_report
+
+    monkeypatch.setenv("TZ", "America/New_York")
+    time_module.tzset()
+    try:
+        store = TelemetryStore(tmp_path / "dst.sqlite")
+        store.upsert_sessions([SessionRecord("claude:a", "claude", "a")])
+        step = datetime(2026, 11, 1, 0, 30, tzinfo=ZoneInfo("America/New_York"))
+        store.upsert_steps([StepRecord("claude:a", "s1", utc_iso(step), input_tokens=10)])
+        now = datetime(2026, 11, 2, 12, tzinfo=ZoneInfo("America/New_York")).astimezone()
+        life = build_store_usage_report(store, now).all_time["session:claude:a"]
+        assert life.recent_days[-2] == 10
+        store.close()
+    finally:
+        monkeypatch.undo()
+        time_module.tzset()
+
+
 def test_usage_report_cache_snapshots(tmp_path):
     from t3_telemetry.prices import step_cost
     from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
