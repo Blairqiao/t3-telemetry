@@ -45,7 +45,13 @@ class HomeChat:
         return (self.provider or "other",)
 
 
-def home_chats(roots, external=(), history: Mapping[str, ChatModelHistory] | None = None) -> list[HomeChat]:
+def home_chats(
+    roots,
+    external=(),
+    history: Mapping[str, ChatModelHistory] | None = None,
+    *,
+    now: datetime | None = None,
+) -> list[HomeChat]:
     chats: list[HomeChat] = []
     for r in roots:
         title = getattr(r, "title", None) or r.thread_id
@@ -63,7 +69,7 @@ def home_chats(roots, external=(), history: Mapping[str, ChatModelHistory] | Non
                 last_active=last_active,
                 created_at=getattr(r, "created_at", None),
                 reasoning=getattr(r, "thinking_level", None),
-                settled=bool(r.is_inactive()) if hasattr(r, "is_inactive") else bool(getattr(r, "settled", False)),
+                settled=bool(r.is_inactive(now)) if hasattr(r, "is_inactive") else bool(getattr(r, "settled", False)),
                 host=getattr(r, "host", None),
             )
         )

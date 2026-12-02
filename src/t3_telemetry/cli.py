@@ -38,6 +38,7 @@ from t3_telemetry.cache_cost import (
     format_cache_badge,
     render_ttl_report,
     ttl_profiles_to_dict,
+    within_alert_idle_window,
 )
 from datetime import datetime, timezone, timedelta
 from t3_telemetry.usage import filter_period_stats, period_keys, period_spark, PROVIDER_ORDER, ROLLING_PERIODS, UsageCache, UsageReport, PERIOD_LABELS, node_cost, read_store_usage_report, stats_for_node
@@ -321,6 +322,9 @@ def render_launchd_plist(
         }
     else:
         raise ValueError(f"Unknown launchd role: {role!r}")
+    # launchd starts jobs with PATH=/usr/bin:/bin:/usr/sbin:/sbin, where the quota poller
+    # can't find codex (an npm script that also needs node) or other user-installed CLIs.
+    plist["EnvironmentVariables"] = {"PATH": os.environ.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"}
     return plistlib.dumps(plist).decode("utf-8")
 
 
@@ -671,6 +675,7 @@ def run_live_loop(
         return effort_cache.get(scope=scope, baseline=nav.reasoning_baseline, force=force) if scope else None
 
     def compute_signature(roots, node, nav, size, frame_now: datetime | None = None):
+        ref_now = frame_now or last_frame_now
         roots_sig = tuple(
             (
                 r.thread_id,
@@ -682,6 +687,7 @@ def run_live_loop(
                 ),
                 r.model,
                 r.updated_at,
+                bool(r.is_inactive(ref_now)) if hasattr(r, "is_inactive") else bool(getattr(r, "settled", False)),
             )
             for r in roots
         )
@@ -712,7 +718,6 @@ def run_live_loop(
             nav.reasoning_scope, nav.reasoning_detail_scroll, nav.reasoning_unit,
             nav.reasoning_baseline, nav.reasoning_expanded,
         )
-        ref_now = frame_now or last_frame_now
         on_home = not (nav.stack or nav.period or nav.quota_view or nav.reasoning_view)
         live_ages = (
             tuple(
@@ -1427,8 +1432,12 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
             # running row can still read cold; only an agent mid-inference counts as warm.
             generating = status == "running" and not (act is not None and act.current_tool)
             est = estimate_cache(snapshots[root.thread_id], effective_now, running=generating, ttl_profiles=ttl_profiles)
-            badges.append(format_cache_badge(est))
-            cold_tints.append(est.status == "cold" and bool(badges[-1].plain))
+            if within_alert_idle_window(root, est):
+                badges.append(format_cache_badge(est))
+                cold_tints.append(est.status == "cold" and bool(badges[-1].plain))
+            else:
+                badges.append(Text(""))
+                cold_tints.append(False)
         else:
             badges.append(Text(""))
             cold_tints.append(False)
@@ -1638,7 +1647,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     external = usage.external if usage is not None else []
     history = getattr(usage, "chat_history", None)
     nav.reconcile_roots(roots, external, history)
-    all_provider_chats = home_roots(home_chats(roots, external, history), nav.home_provider, scope="all")
+    all_provider_chats = home_roots(home_chats(roots, external, history, now=now), nav.home_provider, scope="all")
     t3_provider_chats = [c for c in all_provider_chats if c.origin == "T3"]
     chats = t3_provider_chats if nav.home_chat_scope == "t3" else all_provider_chats
 
@@ -1814,6 +1823,7 @@ def run_quota_poll(
     try:
         codex_dirs = default_roots(t3_dir).codex_dirs
         rounds = 0
+        reported: dict[str, str | None] = {}
         while max_rounds is None or rounds < max_rounds:
             live_inserted = 0
             try:
@@ -1825,6 +1835,14 @@ def run_quota_poll(
                 out(f"{datetime.now():%H:%M:%S} history ingest failed: {exc}")
             poller.poll_once()
             out(f"{datetime.now():%H:%M:%S} recorded {historical_inserted + live_inserted} readings")
+            # A failing account keeps its last reading on screen, so say when one starts or stops failing.
+            for instance in poller.instances():
+                result = poller.result(instance)
+                error = result.error if result is not None else None
+                if reported.get(instance) != error:
+                    if error is not None or instance in reported:
+                        out(f"{datetime.now():%H:%M:%S} {instance}: {error or 'ok'}")
+                    reported[instance] = error
             rounds += 1
             if max_rounds is None or rounds < max_rounds:
                 sleep(QUOTA_POLL_SECONDS)

@@ -661,6 +661,13 @@ def format_cache_badge(est: CacheEstimate) -> Text:
     return Text(f"{rem} → {cost_str}", style=f"bold {CHART_YELLOW}")
 
 
+def within_alert_idle_window(chat: Any, est: CacheEstimate) -> bool:
+    """Return True if *est* is recent enough to surface as an active cache alert or row warning."""
+    origin = getattr(chat, "origin", "T3")
+    max_idle_hours = ALERT_MAX_IDLE_HOURS if origin == "T3" else EXTERNAL_ALERT_MAX_IDLE_HOURS
+    return est.idle_minutes <= max_idle_hours * 60.0
+
+
 def cache_alert_items(
     chats: Sequence[Any],
     cache_snapshots: Mapping[str, ChatCacheSnapshot],
@@ -678,11 +685,9 @@ def cache_alert_items(
         if getattr(chat, "settled", False):
             continue
         est = estimate_cache(cache_snapshots[tid], now, running=False, ttl_profiles=ttl_profiles)
-        origin = getattr(chat, "origin", "T3")
-        max_idle_hours = ALERT_MAX_IDLE_HOURS if origin == "T3" else EXTERNAL_ALERT_MAX_IDLE_HOURS
         if (
             est.status in ("expiring", "cold")
-            and est.idle_minutes <= max_idle_hours * 60.0
+            and within_alert_idle_window(chat, est)
             and (est.cold_turn_usd or 0.0) >= ALERT_MIN_COLD_USD
         ):
             results.append((chat, est))
