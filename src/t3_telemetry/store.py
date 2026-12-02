@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 SCHEMA_VERSION = 10
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
+QUOTA_RESET_JITTER_SECONDS = 5.0
 
 
 @dataclass(slots=True)
@@ -825,7 +826,10 @@ class TelemetryStore:
                     WHERE instance_id=? AND pool=? AND win=?
                     ORDER BY observed_at DESC, rowid DESC LIMIT 1
                 """, key).fetchone()
-                if (latest and latest["observed_at"] <= observed and latest["resets_at"] == reset
+                # Live clients report one reset a second or so apart from poll to poll.
+                if (latest and latest["observed_at"] <= observed
+                        and abs((datetime.fromisoformat(latest["resets_at"]) - datetime.fromisoformat(reset))
+                                .total_seconds()) <= QUOTA_RESET_JITTER_SECONDS
                         and abs(latest["used"] - reading.used) <= 1e-12):
                     gap = datetime.fromisoformat(observed) - datetime.fromisoformat(latest["observed_at"])
                     if gap.total_seconds() < min_gap_seconds:

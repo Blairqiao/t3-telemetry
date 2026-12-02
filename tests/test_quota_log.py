@@ -115,3 +115,22 @@ def test_record_observation_prefers_attached_buckets(tmp_path):
         ("codex", "all", "5h", "live", None),
     ]
     store.close()
+
+
+def test_live_readings_with_jittered_resets_dedupe(tmp_path):
+    """Claude's /usage reports one reset a second or so apart from poll to poll."""
+    from t3_telemetry.quota_log import whole_second
+
+    store = TelemetryStore(tmp_path / "store.db")
+    jitters = (0.98, 0.02, -0.4, 0.61)
+    for minute, jitter in enumerate(jitters):
+        record_observation(store, "claudeAgent", Observation(
+            0.07, FIVE_HOUR_RESET + timedelta(seconds=jitter), NOW + timedelta(minutes=minute),
+            0.4, WEEKLY_RESET + timedelta(seconds=-jitter),
+        ))
+    rows = store.quota_readings()
+    assert [(row["win"], row["resets_at"]) for row in rows] == [
+        ("5h", utc_iso(FIVE_HOUR_RESET + timedelta(seconds=1))), ("weekly", utc_iso(WEEKLY_RESET - timedelta(seconds=1))),
+    ]
+    assert whole_second(FIVE_HOUR_RESET + timedelta(seconds=0.4)) == FIVE_HOUR_RESET
+    store.close()

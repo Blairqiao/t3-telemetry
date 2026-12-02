@@ -1,7 +1,7 @@
 """Normalize provider quota observations for durable storage."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from t3_telemetry.limits import Observation, parse_codex_rollout_line, parse_t3_log_line
@@ -24,16 +24,22 @@ class QuotaReading:
     bucket_id: str | None = None
 
 
+def whole_second(moment: datetime) -> datetime:
+    """Round to the nearest second: live clients report one reset with sub-second jitter."""
+    moment = moment.astimezone(timezone.utc)
+    return (moment + timedelta(microseconds=500_000)).replace(microsecond=0)
+
+
 def readings_from_observation(instance_id: str, obs: Observation, source: str,
                               pool: str = POOL_ALL) -> list[QuotaReading]:
     readings = []
     observed_at = obs.observed_at.astimezone(timezone.utc)
     if obs.resets_at > obs.observed_at:
         readings.append(QuotaReading(instance_id, pool, "5h", obs.used,
-                                     obs.resets_at.astimezone(timezone.utc), observed_at, source))
+                                     whole_second(obs.resets_at), observed_at, source))
     if obs.weekly_used is not None and obs.weekly_resets_at is not None:
         readings.append(QuotaReading(instance_id, pool, "weekly", obs.weekly_used,
-                                     obs.weekly_resets_at.astimezone(timezone.utc), observed_at, source))
+                                     whole_second(obs.weekly_resets_at), observed_at, source))
     return readings
 
 
