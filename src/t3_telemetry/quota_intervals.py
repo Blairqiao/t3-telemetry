@@ -165,15 +165,19 @@ class _Usage:
     unpriced: bool
 
 
-def build_intervals(
-    readings: list[Row], steps: list[Row], accounts: dict[str, str], *,
-    lag: timedelta = timedelta(0), min_delta: float = 0.02,
+PoolUsage = dict[tuple[str, str], tuple[list[datetime], list[_Usage]]]
+
+
+def pool_usage(
+    steps: list[Row], accounts: dict[str, str], *,
     extra_pools: dict[str, tuple[str, ...]] | None = None,
     argon_split_until: dict[str, datetime] | None = None,
-) -> list[Interval]:
-    """``argon_split_until`` maps an account to its last separate Argon reading;
-    Argon steps before it drew on the retired Argon cap, not the Gemini pool."""
-    groups = group_readings(readings)
+) -> PoolUsage:
+    """Each (account, pool)'s priced steps, oldest first, with their timestamps for bisecting.
+
+    ``argon_split_until`` maps an account to its last separate Argon reading;
+    Argon steps before it drew on the retired Argon cap, not the Gemini pool.
+    """
     extras_by_model = defaultdict(set)
     for pool, models in (extra_pools or {}).items():
         for model in models:
@@ -210,16 +214,36 @@ def build_intervals(
         for pool in pools:
             usage[account, pool].append(_Usage(ts, model, counts, cost.total, cost.unpriced_tokens > 0))
 
-    timestamps = {}
+    prepared: PoolUsage = {}
     for key, records in usage.items():
         records.sort(key=lambda record: record.ts)
-        timestamps[key] = [record.ts for record in records]
+        prepared[key] = ([record.ts for record in records], records)
+    return prepared
+
+
+def build_intervals(
+    readings: list[Row], steps: list[Row], accounts: dict[str, str], *,
+    lag: timedelta = timedelta(0), min_delta: float = 0.02,
+    extra_pools: dict[str, tuple[str, ...]] | None = None,
+    argon_split_until: dict[str, datetime] | None = None,
+    usage: PoolUsage | None = None,
+    groups: dict[PoolKey, list[QuotaReading]] | None = None,
+) -> list[Interval]:
+    """Quota deltas between consecutive readings, with the steps that ran in between.
+
+    Pass ``usage`` from ``pool_usage`` to reuse priced steps across calls (``steps``,
+    ``extra_pools`` and ``argon_split_until`` are then ignored), and ``groups`` from
+    ``group_readings`` to skip re-parsing ``readings``.
+    """
+    if groups is None:
+        groups = group_readings(readings)
+    if usage is None:
+        usage = pool_usage(steps, accounts, extra_pools=extra_pools, argon_split_until=argon_split_until)
 
     intervals = []
     for (account, pool, win), group in groups.items():
         precise = all(row.source == "agy_poll" for row in group)
-        times = timestamps.get((account, pool), ())
-        records = usage.get((account, pool), ())
+        times, records = usage.get((account, pool), ((), ()))
         observations = unique_observations(group)
         start = observations[0]
         for idx in range(1, len(observations)):
@@ -246,8 +270,7 @@ def build_intervals(
             tokens = defaultdict(int)
             costs = defaultdict(float)
             unpriced = set()
-            for idx in range(first, last):
-                record = records[idx]
+            for record in records[first:last]:
                 for kind, count in zip(KINDS, record.counts):
                     if count:
                         tokens[record.model, kind] += count

@@ -23,7 +23,9 @@ from t3_telemetry.limits import read_settings_instances
 from t3_telemetry.quota_fit import (
     Estimate, Headroom, ModelFit, PoolFit, cost_squared_error, fit_pool, headroom, rows_for_fit,
 )
-from t3_telemetry.quota_intervals import Interval, PoolKey, argon_split_until, build_intervals, session_accounts
+from t3_telemetry.quota_intervals import (
+    Interval, PoolKey, argon_split_until, build_intervals, group_readings, pool_usage, session_accounts,
+)
 from t3_telemetry.store import TelemetryStore, utc_iso
 from t3_telemetry.ui import format_tokens
 
@@ -85,17 +87,20 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
     accounts = session_accounts(store, t3_dir, agy_homes=load_agy_config()[0],
                                 home=Path.home(), cli_dir=paths.antigravity_cli_dir())
 
-    intervals = build_intervals(readings, steps, accounts, argon_split_until=split)
+    # Pricing every step dominates the build; the lag search below reuses one pass.
+    usage = pool_usage(steps, accounts, argon_split_until=split)
+    grouped = group_readings(readings)
+    intervals = build_intervals(readings, steps, accounts, usage=usage, groups=grouped)
     groups = _group_intervals(intervals, now, days)
     intervals = [interval for group in groups.values() for interval in group]
     lag = 0
     precise_pools = {key for key, group in groups.items() if group[0].precise}
     if precise_pools and steps:
-        precise_readings = [row for row in readings if (row["instance_id"], row["pool"], row["win"]) in precise_pools]
         best_error = fsum(cost_squared_error(rows_for_fit(groups[key])) for key in sorted(precise_pools))
         for candidate in LAG_CANDIDATES[1:]:
             shifted = _group_intervals(build_intervals(
-                precise_readings, steps, accounts, lag=timedelta(seconds=candidate), argon_split_until=split,
+                [], steps, accounts, lag=timedelta(seconds=candidate), usage=usage,
+                groups={key: group for key, group in grouped.items() if key in precise_pools},
             ), now, days)
             error = fsum(cost_squared_error(rows_for_fit(group)) for group in shifted.values())
             if error < best_error:
@@ -129,7 +134,7 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
         else:
             fits.append(fit)
 
-    remaining = headroom(readings, fits, intervals, now)
+    remaining = headroom(readings, fits, intervals, now, groups=grouped)
     remaining.sort(key=lambda row: pool_order((row.instance_id, row.pool, row.win)))
     return QuotaReport(now, days, fits, collecting, remaining,
                        sum(step["session_key"] not in accounts for step in steps))

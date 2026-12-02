@@ -388,10 +388,10 @@ def _burn_per_hour(window: list, win: str, high: float, now: datetime) -> float 
 
 
 def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval],
-             now: datetime) -> list[Headroom]:
+             now: datetime, *, groups: dict | None = None) -> list[Headroom]:
     by_pool = {(fit.instance_id, fit.pool, fit.win): fit for fit in fits}
     result = []
-    for key, group in group_readings(readings).items():
+    for key, group in (groups if groups is not None else group_readings(readings)).items():
         observations = unique_observations(group)
         last = observations[-1]
         if last.resets_at <= now:
