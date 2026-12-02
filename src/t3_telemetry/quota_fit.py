@@ -353,28 +353,53 @@ class Headroom:
     left: dict[str, tuple[float | None, int | None]]
 
 
+# How long each window runs, and how far back its burn rate looks. A weekly projection
+# from one hour swings by hours between refreshes; a day covers the daily rhythm.
+WINDOW_LENGTH = {"5h": timedelta(hours=5), "weekly": timedelta(days=7)}
+BURN_LOOKBACK = {"5h": timedelta(hours=1), "weekly": timedelta(hours=24)}
+MIN_BURN_SPAN = timedelta(minutes=10)
+
+
+def _burn_per_hour(window: list, win: str, high: float, now: datetime) -> float | None:
+    """Quota used per hour over the lookback, from in-window readings oldest first.
+
+    The baseline is the highest reading at the lookback's start; a window that opened
+    inside the lookback started at zero. Readings older than the lookback give no rate.
+    """
+    last = window[-1]
+    lookback = BURN_LOOKBACK.get(win, BURN_LOOKBACK["5h"])
+    cutoff = now - lookback
+    if last.observed_at < cutoff:
+        return None
+    length = WINDOW_LENGTH.get(win)
+    opened = last.resets_at - length if length is not None else None
+    if opened is not None and cutoff <= opened <= window[0].observed_at:
+        start, base = opened, 0.0
+    else:
+        before = [row.used for row in window if row.observed_at <= cutoff]
+        if before:
+            start, base = cutoff, max(before)
+        else:
+            start, base = window[0].observed_at, window[0].used
+    span = last.observed_at - start
+    if span < MIN_BURN_SPAN:
+        return None
+    return max(0.0, (high - base) / (span.total_seconds() / 3600))
+
+
 def headroom(readings: list[Row], fits: list[PoolFit], intervals: list[Interval],
              now: datetime) -> list[Headroom]:
     by_pool = {(fit.instance_id, fit.pool, fit.win): fit for fit in fits}
-    recent_cutoff = now - timedelta(hours=1)
     result = []
     for key, group in group_readings(readings).items():
         observations = unique_observations(group)
         last = observations[-1]
         if last.resets_at <= now:
             continue
-        high = 0.0
-        first_ts: datetime | None = None
-        first_high = 0.0
-        for row in observations:
-            if abs(row.resets_at - last.resets_at) > RESET_TOLERANCE:
-                continue
-            high = max(high, row.used)
-            if first_ts is None and row.observed_at >= recent_cutoff:
-                first_ts = row.observed_at
-                first_high = high
-        hours = (last.observed_at - first_ts).total_seconds() / 3600 if first_ts is not None else 0.0
-        burn = max(0.0, (high - first_high) / hours) if hours >= 1 / 6 else None
+        window = [row for row in observations if abs(row.resets_at - last.resets_at) <= RESET_TOLERANCE]
+        # Usage within one window only grows; lower readings are stale replicas or rounding.
+        high = max(row.used for row in window)
+        burn = _burn_per_hour(window, key[2], high, now)
         remaining = max(0.0, 1 - high)
         blocks_at = None
         if burn is not None and burn > 0:

@@ -156,7 +156,8 @@ def test_headroom_burn_spans_sources_with_slightly_different_reset_times():
 
 def test_headroom_ignores_expired_windows_and_short_or_stale_burn_samples():
     readings = []
-    for pool, reset, minutes in [("argon", 0, (60, 0)), ("gemini", 120, (9, 0)), ("3p", 120, (90, 70))]:
+    # Weekly burn looks back a day, so the 3p sample is stale only once it is over a day old.
+    for pool, reset, minutes in [("argon", 0, (60, 0)), ("gemini", 120, (9, 0)), ("3p", 120, (26 * 60, 25 * 60))]:
         readings.extend(
             {"instance_id": "agy", "pool": pool, "win": "weekly", "source": "agy_poll",
              "used": used, "resets_at": (NOW + timedelta(minutes=reset)).isoformat(),
@@ -180,6 +181,34 @@ def test_headroom_ignores_oscillating_dips_in_active_window():
     assert row.used == pytest.approx(0.228)
     assert row.burn_per_hour == pytest.approx(0.0)
     assert row.blocks_at is None
+
+
+def test_headroom_burn_starts_from_zero_when_the_window_opened_inside_the_lookback():
+    reset = NOW + timedelta(hours=4, minutes=30)  # opened 30 minutes ago
+    readings = [
+        {"instance_id": "claudeAgent", "pool": "all", "win": "5h", "source": "live",
+         "used": used, "resets_at": reset.isoformat(), "observed_at": (NOW - timedelta(minutes=minute)).isoformat()}
+        for used, minute in [(0.04, 20), (0.05, 0)]
+    ]
+    row, = headroom(readings, [], [], NOW)
+    assert row.burn_per_hour == pytest.approx(0.1)
+
+
+def test_weekly_burn_uses_a_day_so_the_projection_holds_between_refreshes():
+    reset = NOW + timedelta(days=3)
+    # Steady 1%/h for a day, then a burst of 3% in the last ten minutes.
+    readings = [
+        {"instance_id": "claudeAgent", "pool": "all", "win": "weekly", "source": "live",
+         "used": used, "resets_at": reset.isoformat(), "observed_at": ts.isoformat()}
+        for used, ts in [*((0.2 + 0.01 * h, NOW - timedelta(hours=24 - h)) for h in range(24)),
+                         (0.44, NOW - timedelta(minutes=10)), (0.47, NOW)]
+    ]
+    later = [*readings[:-1], {**readings[-1], "used": 0.47,
+                              "observed_at": (NOW + timedelta(minutes=2)).isoformat()}]
+    row, = headroom(readings, [], [], NOW)
+    shifted, = headroom(later, [], [], NOW + timedelta(minutes=2))
+    assert row.burn_per_hour == pytest.approx(0.27 / 24)
+    assert abs(shifted.blocks_at - row.blocks_at) < timedelta(minutes=30)
 
 
 def test_tiny_exposure_or_zero_lower_bound_stays_low_confidence():
