@@ -491,3 +491,64 @@ def test_limits_reader_uses_stored_quota_readings(tmp_path):
     assert rows["antigravity_gemini_main"].used == 0.228
     assert rows["antigravity_gemini_main"].weekly_used == 0.596
     assert rows["antigravity_gemini_main"].note is None
+
+
+def _held_rows(store, t3, codex, claude, now):
+    class _NoPoller:
+        def result(self, _instance):
+            return None
+
+    return {r.instance_id: r for r in
+            LimitsReader(t3, codex_home=codex, claude_home=claude, agy=_NoPoller(), store=store).read(now)}
+
+
+def test_rows_hold_the_window_peak_over_a_stale_newer_reading(tmp_path):
+    """agy's server alternates between a fresh and a stale replica; the row keeps the peak."""
+    from t3_telemetry.quota_log import QuotaReading
+    from t3_telemetry.store import TelemetryStore
+
+    t3, _, codex, claude = make_dirs(tmp_path)
+    store = TelemetryStore(tmp_path / "telemetry.sqlite")
+    reset, week = NOW + timedelta(hours=3), NOW + timedelta(days=3)
+    store.insert_quota_readings([
+        QuotaReading("claudeAgent", "all", "5h", 0.13, reset, NOW - timedelta(minutes=5), "live"),
+        QuotaReading("claudeAgent", "all", "weekly", 0.41, week, NOW - timedelta(minutes=5), "live"),
+        QuotaReading("claudeAgent", "all", "5h", 0.12, reset + timedelta(seconds=1), NOW - timedelta(minutes=1), "t3_log"),
+        QuotaReading("claudeAgent", "all", "weekly", 0.40, week, NOW - timedelta(minutes=1), "t3_log"),
+    ], min_gap_seconds=0)
+    row = _held_rows(store, t3, codex, claude, NOW)["claudeAgent"]
+    assert (row.used, row.weekly_used) == (0.13, 0.41)
+    assert row.observed_at == NOW - timedelta(minutes=1)
+    store.close()
+
+
+def test_rows_let_a_lower_reading_through_after_the_hold_or_a_new_window(tmp_path):
+    from t3_telemetry.limits import HOLD
+    from t3_telemetry.quota_log import QuotaReading
+    from t3_telemetry.store import TelemetryStore
+
+    t3, _, codex, claude = make_dirs(tmp_path)
+    store = TelemetryStore(tmp_path / "telemetry.sqlite")
+    reset = NOW + timedelta(hours=3)
+    store.insert_quota_readings([
+        QuotaReading("claudeAgent", "all", "5h", 0.30, reset, NOW - HOLD - timedelta(minutes=2), "live"),
+        QuotaReading("claudeAgent", "all", "5h", 0.20, reset, NOW - timedelta(minutes=1), "live"),
+        QuotaReading("codex", "all", "5h", 0.90, NOW - timedelta(minutes=3), NOW - timedelta(minutes=4), "live"),
+        QuotaReading("codex", "all", "5h", 0.0, NOW + timedelta(hours=5), NOW - timedelta(minutes=1), "live"),
+    ], min_gap_seconds=0)
+    rows = _held_rows(store, t3, codex, claude, NOW)
+    assert rows["claudeAgent"].used == 0.20
+    assert rows["codex"].used == 0.0
+    store.close()
+
+
+def test_reader_holds_peak_across_refreshes_without_a_store(tmp_path):
+    t3, logs, codex, claude = make_dirs(tmp_path)
+    log = logs / "events.a.log"
+    log.write_text(claude_log_line(0.43, ts="2026-11-09T11:50:00.000Z") + "\n")
+    reader = LimitsReader(t3, codex_home=codex, claude_home=claude)
+    assert reader.read(NOW)[0].used == 0.43
+    with log.open("a") as fh:
+        fh.write(claude_log_line(0.42, ts="2026-11-09T11:55:00.000Z") + "\n")
+    row = reader.read(NOW)[0]
+    assert row.used == 0.43 and row.observed_at == datetime(2026, 11, 9, 11, 55, tzinfo=timezone.utc)

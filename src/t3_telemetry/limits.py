@@ -22,6 +22,12 @@ window while that window is still running.
 A 5h window lasts five hours, so a file not modified in the last five hours can't
 describe the current one and is skipped. Files are read incrementally: each
 refresh parses only the bytes appended since the last one.
+
+Usage inside one window only grows, but the sources disagree briefly: agy's
+server alternates between a fresh and a stale replica, and Claude's live
+``/usage`` and its log events round the same window a point apart. A row
+therefore shows the highest reading of its window from the last
+``HOLD`` minutes instead of whichever reading arrived last.
 """
 
 from __future__ import annotations
@@ -44,6 +50,10 @@ if TYPE_CHECKING:
 WINDOW = timedelta(hours=5)
 WINDOW_MINUTES = 300
 WEEK_MINUTES = 7 * 24 * 60
+# How long a higher reading of the same window outranks a lower, newer one.
+HOLD = timedelta(minutes=15)
+# Sources report the same window reset a few seconds or milliseconds apart.
+SAME_RESET = timedelta(seconds=120)
 OFFLINE_NOTE = "off (--offline)"
 FETCHING_NOTE = "fetching…"
 
@@ -131,6 +141,11 @@ def _parse_ts(value: Any) -> datetime | None:
             return None
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
     return None
+
+
+def utc_since(moment: datetime) -> str:
+    """The store's timestamp format, for ``observed_at >= ?`` queries."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _fraction(value: Any, scale: float) -> float | None:
@@ -290,6 +305,8 @@ class LimitsReader:
         self.claude_home = claude_home or paths.claude_home()
         self._offsets: dict[Path, int] = {}
         self._latest: dict[str, Observation] = {}
+        # (instance, "5h" | "weekly") -> observed_at -> (used, resets_at), pruned to recent readings.
+        self._held_readings: dict[tuple[str, str], dict[datetime, tuple[float, datetime]]] = {}
 
     # -- file scanning -------------------------------------------------
     def _recent(self, files: Iterable[Path], cutoff: float) -> list[Path]:
@@ -323,9 +340,42 @@ class LimitsReader:
         self._offsets[path] = offset + end + 1
         return chunk[: end + 1].decode("utf-8", errors="replace").splitlines()
 
+    def _remember(self, instance: str, win: str, observed_at: datetime, used: float | None,
+                  resets_at: datetime | None) -> None:
+        if used is None or resets_at is None:
+            return
+        history = self._held_readings.setdefault((instance, win), {})
+        history[observed_at] = (used, resets_at)
+        newest = max(history)
+        for stamp in [stamp for stamp in history if stamp < newest - HOLD]:
+            del history[stamp]
+
+    def _remember_observation(self, instance: str, obs: Observation) -> None:
+        self._remember(instance, "5h", obs.observed_at, obs.used, obs.resets_at)
+        self._remember(instance, "weekly", obs.observed_at, obs.weekly_used, obs.weekly_resets_at)
+
+    def _held(self, instance: str, win: str, observed_at: datetime, used: float | None,
+              resets_at: datetime | None) -> float | None:
+        """The highest reading of this window from the ``HOLD`` before ``observed_at``."""
+        if used is None or resets_at is None:
+            return used
+        history = self._held_readings.get((instance, win), {})
+        peaks = (value for stamp, (value, resets) in history.items()
+                 if observed_at - HOLD <= stamp <= observed_at and abs(resets - resets_at) <= SAME_RESET)
+        return max(used, max(peaks, default=used))
+
+    def _steady(self, instance: str, obs: Observation) -> Observation:
+        self._remember_observation(instance, obs)
+        used = self._held(instance, "5h", obs.observed_at, obs.used, obs.resets_at)
+        weekly = self._held(instance, "weekly", obs.observed_at, obs.weekly_used, obs.weekly_resets_at)
+        if used == obs.used and weekly == obs.weekly_used:
+            return obs
+        return replace(obs, used=used, weekly_used=weekly)
+
     def _note(self, instance: str, obs: Observation | None) -> None:
         if obs is None:
             return
+        self._remember_observation(instance, obs)
         prev = self._latest.get(instance)
         if prev is None or obs.observed_at >= prev.observed_at:
             self._latest[instance] = obs.with_weekly_from(prev)
@@ -345,7 +395,7 @@ class LimitsReader:
     def _refresh_from_store(self, now: datetime) -> None:
         if self.store is None:
             return
-        since = (now.astimezone(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        since = utc_since(now - timedelta(days=7))
         try:
             rows = self.store.latest_quota_readings(since)
         except Exception:
@@ -361,17 +411,21 @@ class LimitsReader:
                 float(row["used"]),
                 resets_at,
             )
+        chosen: dict[str, dict[str, str | None]] = {}
         for instance, pools in by_instance.items():
             provider = provider_key(instance, instance)
             preferred = ("gemini", "all") if provider == "antigravity" else ("all",)
             pool_order = [p for p in preferred if p in pools] + [p for p in sorted(pools) if p not in preferred]
             win_5h = None
             win_weekly = None
+            pool_of_5h = pool_of_weekly = None
             for pool in pool_order:
                 if win_5h is None and "5h" in pools[pool]:
                     win_5h = pools[pool]["5h"]
+                    pool_of_5h = pool
                 if win_weekly is None and "weekly" in pools[pool]:
                     win_weekly = pools[pool]["weekly"]
+                    pool_of_weekly = pool
                 if win_5h is not None and win_weekly is not None:
                     break
             if win_5h is not None:
@@ -379,6 +433,21 @@ class LimitsReader:
                 w_used = win_weekly[1] if win_weekly is not None else None
                 w_resets = win_weekly[2] if win_weekly is not None else None
                 self._note(instance, Observation(used, resets_at, obs_at, weekly_used=w_used, weekly_resets_at=w_resets))
+                chosen[instance] = {"5h": pool_of_5h, "weekly": pool_of_weekly}
+        # Earlier readings inside the hold window, so a reader that just started (or one
+        # following another host's poller through the store) holds the same peak.
+        try:
+            recent = self.store.quota_readings(utc_since(now - HOLD))
+        except Exception:
+            return
+        for row in recent:
+            pools = chosen.get(row["instance_id"])
+            if pools is None or pools.get(row["win"]) != row["pool"]:
+                continue
+            obs_at = _parse_ts(row["observed_at"])
+            resets_at = _parse_ts(row["resets_at"])
+            if obs_at is not None and resets_at is not None and resets_at > obs_at:
+                self._remember(row["instance_id"], row["win"], obs_at, float(row["used"]), resets_at)
 
     def refresh(self, now: datetime | None = None) -> None:
         now = now or datetime.now(timezone.utc)
@@ -434,6 +503,7 @@ class LimitsReader:
                     else:
                         obs = obs.with_weekly_from(result.observation)
                 if obs is not None:
+                    obs = self._steady(instance, obs)
                     rows.append(LimitRow(instance, provider, label, obs.used, obs.resets_at, obs.observed_at,
                                          weekly_used=obs.weekly_used, weekly_resets_at=obs.weekly_resets_at))
                 elif self.agy is None:
@@ -450,6 +520,8 @@ class LimitsReader:
                     obs = live.observation.with_weekly_from(obs)
                 else:
                     obs = obs.with_weekly_from(live.observation)
+            if obs is not None:
+                obs = self._steady(instance, obs)
             rows.append(LimitRow(instance, provider, label,
                                  obs.used if obs else None,
                                  obs.resets_at if obs else None,
