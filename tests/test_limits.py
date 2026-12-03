@@ -167,7 +167,7 @@ def test_limit_lines_states():
         LimitRow("agy", "antigravity", "Gemini - Main", note="not available offline"),
     ]
     text = [line.plain for line in limit_lines(rows, NOW, 100)]
-    assert "43%" in text[0] and "resets 14:10 · in 2h 10m" in text[0] and "as of 11:55" in text[0]
+    assert "57%" in text[0] and "resets 14:10 · in 2h 10m" in text[0] and "as of 11:55" in text[0]
     for line in text[1:3]:  # Reset window and no reading: empty bar, reset unknown.
         assert "--% ░░░░░░░░░░" in line and "reset time unknown" in line
     assert "not available offline" in text[3]
@@ -186,7 +186,7 @@ def test_home_frame_shows_limits_section():
     console = Console(file=io.StringIO(), width=100, height=30, color_system=None)
     console.print(_browser_frame([], None, NavigationState(), 30, 100, now=NOW, limits=rows))
     out = console.file.getvalue()
-    assert "Limits" in out and "43%" in out
+    assert "Limits" in out and "57%" in out
     assert out.index("Limits") < out.index("Chats")
 
 
@@ -272,25 +272,25 @@ def test_limits_strip_widths():
         LimitRow("agy", "antigravity", "Gemini - Main", 0.74, resets + timedelta(hours=2), NOW),
     ]
 
-    # Wide (120): each label, 43% and 2h 10m present, suffix present
+    # Wide (120): each label, 57% remaining and 2h 10m present, suffix present
     wide = limits_strip(rows, NOW, 120, suffix="Mon 9 Nov")
     assert wide.cell_len <= 120
     assert "Claude" in wide.plain
     assert "Codex" in wide.plain
     assert "Gemini - Main" in wide.plain
-    assert "43%" in wide.plain
+    assert "57%" in wide.plain
     assert "2h10m" in wide.plain
     assert wide.plain.endswith("Mon 9 Nov")
 
-    # Narrow (60): no countdown, still every percentage
+    # Narrow (60): no countdown, still every remaining percentage
     narrow = limits_strip(rows, NOW, 60, suffix="Mon 9 Nov")
     assert narrow.cell_len <= 60
     assert "Claude" in narrow.plain
     assert "Codex" in narrow.plain
     assert "Gemini - Main" in narrow.plain
-    assert "43%" in narrow.plain
+    assert "57%" in narrow.plain
     assert "50%" in narrow.plain
-    assert "74%" in narrow.plain
+    assert "26%" in narrow.plain
     assert "2h10m" not in narrow.plain
 
     # Very narrow (30): length <= 30
@@ -408,28 +408,28 @@ def test_limit_lines_weekly_column():
         LimitRow("agy", "antigravity", "Gemini", 0.1, NOW + timedelta(hours=1), NOW),
     ]
     wide = [line.plain for line in limit_lines(rows, NOW, 120)]
-    assert "week  20%" in wide[0] and "Fri 14:00 · in 4d 02h" in wide[0]
+    assert "week  80%" in wide[0] and "Fri 14:00 · in 4d 02h" in wide[0]
     assert wide[0].index("week") == wide[1].index("week")  # columns line up
     assert "week --%" in wide[1]  # expired weekly window: no guess
     assert "week" not in wide[2]  # no weekly reading at all
     for width in range(20, 121):
         assert all(line.cell_len <= width for line in limit_lines(rows, NOW, width))
     narrow = limit_lines(rows, NOW, 50)[0].plain
-    assert "2h 10m" in narrow and "20%" in narrow
+    assert "2h 10m" in narrow and "80%" in narrow
 
 
 def test_limits_strip_weekly():
     row = LimitRow("claude", "claude", "Claude", 0.43, NOW + timedelta(hours=2), NOW,
                    weekly_used=0.2, weekly_resets_at=NOW + timedelta(days=3))
-    assert limits_strip([row], NOW, 100).plain.startswith("Claude 43% ↓ 2h00m (wk 20% ↓)")
-    assert limits_strip([row], NOW, 24).plain == "Claude 43% ↓ (wk 20% ↓)"
-    assert limits_strip([row], NOW, 12).plain == "Claude 43% ↓"
+    assert limits_strip([row], NOW, 100).plain.startswith("Claude 57% ↓ 2h00m (wk 80% ↓)")
+    assert limits_strip([row], NOW, 24).plain == "Claude 57% ↓ (wk 80% ↓)"
+    assert limits_strip([row], NOW, 12).plain == "Claude 57% ↓"
 
 
 def test_limit_lines_divider_before_weekly():
     row = LimitRow("claudeAgent", "claude", "Claude", 0.43, NOW + timedelta(hours=2), NOW,
                    weekly_used=0.2, weekly_resets_at=NOW + timedelta(days=4))
-    assert "2h 00m  │ week  20%" in limit_lines([row], NOW, 120)[0].plain
+    assert "2h 00m  │ week  80%" in limit_lines([row], NOW, 120)[0].plain
     assert "  │ week" not in limit_lines([LimitRow("c", "codex", "Codex", 0.1, NOW + timedelta(hours=1), NOW)], NOW, 120)[0].plain
 
 
@@ -449,9 +449,10 @@ def test_weekly_pace_tracks_seven_day_window():
     for used, arrow in ((0.7, "↑"), (0.3, "↓"), (0.5, "→")):
         row = LimitRow("c", "codex", "Codex", weekly_used=used,
                        weekly_resets_at=NOW + timedelta(days=3.5))
-        assert f"(wk {round(used * 100)}% {arrow})" in limits_strip([row], NOW, 100).plain
+        left_pct = round((1.0 - used) * 100)
+        assert f"(wk {left_pct}% {arrow})" in limits_strip([row], NOW, 100).plain
         line = limit_lines([row], NOW, 100)[0].plain
-        assert f"week  {round(used * 100)}%" in line
+        assert f"week  {left_pct}%" in line
         assert line.count("│") == 2  # weekly divider + embedded weekly pace marker
     expired = LimitRow("c", "codex", "Codex", weekly_used=0.7, weekly_resets_at=NOW)
     assert not any(arrow in limits_strip([expired], NOW, 100).plain for arrow in "↑↓→")

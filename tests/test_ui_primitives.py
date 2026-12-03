@@ -14,6 +14,7 @@ from t3_telemetry.ui import (
     CHART_BLUE,
     CHART_NEUTRAL,
     MODEL_DOT,
+    PROVIDER_SHAPES,
     PROVIDER_STYLES,
     ROW_POINTER,
     SELECTED_ROW_STYLE,
@@ -26,10 +27,13 @@ from t3_telemetry.ui import (
     inspector_lines,
     magnitude_text,
     model_pill,
+    provider_shape,
     renderable_lines,
     short_model,
     sparkline,
     tab_title,
+    usage_card_lines,
+    usage_row_line,
 )
 
 
@@ -422,30 +426,43 @@ def test_kind_legend_lines_and_kpi_lines_hierarchy_rebalance():
 
 
 def test_model_pill():
+    assert PROVIDER_SHAPES == {"Antigravity": "◆", "Claude": "●", "Codex": "▲", "Other": "○"}
+    assert provider_shape("Antigravity") == "◆"
+    assert provider_shape("Claude") == "●"
+    assert provider_shape("Codex") == "▲"
+    assert provider_shape("Other") == "○"
+    assert provider_shape("antigravity") == "◆"
+    assert provider_shape(None) == "○"
+    assert provider_shape("nonexistent") == "○"
+
     pill = model_pill("claude-opus-5-5", "Claude")
     assert "[" not in pill.plain and "]" not in pill.plain
-    assert pill.plain == f"{MODEL_DOT} opus-5.5"
+    assert pill.plain == "● opus-5.5"
     assert pill.style == PROVIDER_STYLES["Claude"]
 
     pill_codex = model_pill("gpt-6-astra", "Codex")
     assert "[" not in pill_codex.plain and "]" not in pill_codex.plain
-    assert pill_codex.plain == f"{MODEL_DOT} astra-6"
+    assert pill_codex.plain == "▲ astra-6"
     assert pill_codex.style == PROVIDER_STYLES["Codex"]
+
+    pill_agy = model_pill("gemini-4-neon", "Antigravity")
+    assert pill_agy.plain == "◆ neon-4"
+    assert pill_agy.style == PROVIDER_STYLES["Antigravity"]
 
     pill_none = model_pill(None, "Other")
     assert "[" not in pill_none.plain and "]" not in pill_none.plain
-    assert pill_none.plain == f"{MODEL_DOT} unknown"
+    assert pill_none.plain == "○ unknown"
     assert pill_none.style == PROVIDER_STYLES["Other"]
 
     pill_unknown_family = model_pill("m", "nonexistent")
     assert "[" not in pill_unknown_family.plain and "]" not in pill_unknown_family.plain
-    assert pill_unknown_family.plain == f"{MODEL_DOT} m"
+    assert pill_unknown_family.plain == "○ m"
     assert pill_unknown_family.style == CHART_NEUTRAL
 
 
 def test_row_selection_constants_and_header_right_badge():
-    assert SELECTED_ROW_STYLE == "on #262626"
-    assert ROW_POINTER == "▎"
+    assert SELECTED_ROW_STYLE == "bold cyan"
+    assert ROW_POINTER == "▶"
 
     now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
     date_badge = header_right_badge(now, None)
@@ -490,7 +507,7 @@ def test_inspector_lines():
         recent_days=[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],
     )
 
-    # 1. Uses its content height and keeps each line within the requested width.
+    # 1. Honors exact requested fixed height and keeps each line within the requested width.
     lines = inspector_lines(
         title="My Thread",
         status="running",
@@ -504,8 +521,8 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    # Reasoning shares the model row when it fits.
-    assert len(lines) == 9
+    # Fixed height == requested height; reasoning shares the model row.
+    assert len(lines) == 18
     assert any("Claude" in l.plain and "reasoning: high" in l.plain for l in lines)
     for l in lines:
         assert l.cell_len == 60
@@ -517,7 +534,8 @@ def test_inspector_lines():
     assert "opus-5.5" in full_text
     assert "Cache hit" in full_text
     assert "Total" in full_text
-    assert "created Nov 14 · active now · steps 1,204" in full_text
+    assert "active now · 1,204 steps" in full_text
+    assert "created Nov 14" not in full_text
     assert "Model history" not in full_text and "thinking tokens" not in full_text
     assert "Last 14 days" not in full_text
     assert "■ Cache hit" in full_text
@@ -545,7 +563,7 @@ def test_inspector_lines():
     for l in lines_clipped:
         assert l.cell_len == 50
 
-    # 4. usage=None shows No usage recorded
+    # 4. usage=None shows No usage recorded and still keeps exact fixed height
     lines_none = inspector_lines(
         title="My Thread",
         status="running",
@@ -559,7 +577,7 @@ def test_inspector_lines():
         height=10,
         now=now,
     )
-    assert len(lines_none) == 6
+    assert len(lines_none) == 10
     full_none = "\n".join(l.plain for l in lines_none)
     assert "No usage recorded" in full_none
 
@@ -577,7 +595,7 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    assert len(lines_usd) == 9
+    assert len(lines_usd) == 18
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
     total = next(line for line in lines_usd if "Total cost" in line.plain)
@@ -587,7 +605,7 @@ def test_inspector_lines():
 
 
 def test_short_inspector_keeps_all_four_kinds_beside_the_live_line():
-    """At 80 columns the legend wraps; the live line must not push Output out of the box."""
+    """At 80 columns the legend wraps; the streamlined Inspector keeps all four kinds visible."""
     from t3_telemetry.live_activity import LiveActivity
 
     now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
@@ -604,10 +622,9 @@ def test_short_inspector_keeps_all_four_kinds_beside_the_live_line():
         live_activity=act,
     )
     roomy = "\n".join(line.plain for line in inspector_lines(**common, height=20))
-    assert "reasoning" in roomy and "created Nov 14" in roomy
+    assert "reasoning" in roomy and "created Nov 14" not in roomy
 
-    # Eight content rows plus borders need 10; one row short, the created/steps row goes.
-    # Reasoning rides on the model row, so it stays.
+    # Streamlined Inspector: title + model/reasoning + live line + bar + total + 2-row legend = 7 content rows (+2 borders = 9)
     lines = inspector_lines(**common, height=9)
     text = "\n".join(line.plain for line in lines)
     assert len(lines) == 9
@@ -675,7 +692,8 @@ def test_inspector_lines_cache_estimate():
         now=now,
         cache_estimate=None,
     )
-    assert len(with_cache) == len(without_cache) + 1
+    # Fixed height stays identical regardless of whether cache estimate is present.
+    assert len(with_cache) == len(without_cache) == 18
     assert any("Cache expiring 5m" in line.plain for line in with_cache)
     assert not any("Cache expiring" in line.plain for line in without_cache)
 
@@ -706,7 +724,7 @@ def test_inspector_lines_cache_estimate():
         now=now,
         cache_estimate=unknown_est,
     )
-    assert len(with_unknown) == len(without_cache)
+    assert len(with_unknown) == len(without_cache) == 18
 
 
 def test_tab_title():
@@ -888,26 +906,72 @@ def test_pace_runout_seconds():
 def test_limit_bar_pace_marker_and_backward_compat():
     from t3_telemetry.ui import limit_bar
 
-    # Backward compatible without elapsed
+    # Decreasing quota bar: 0% used is 100% full, 100% used is 0% full.
+    assert limit_bar(0.0, 10).plain == "██████████"
+    assert limit_bar(1.0, 10).plain == "░░░░░░░░░░"
     plain_bar = limit_bar(0.5, 10)
     assert plain_bar.cell_len == 10
     assert plain_bar.plain == "█████░░░░░"
     assert "│" not in plain_bar.plain
 
-    # elapsed=0.0, 0.5, 1.0 behind pace -> bold bright_white marker
-    for elapsed, expected_idx in ((0.0, 0), (0.5, 4), (1.0, 9)):
+    # Right-to-left remaining-time pace marker: elapsed=0.0 -> 9, 0.5 -> 4, 1.0 -> 0.
+    # Under pace (20% used => 80% remaining) at 50% and 100% elapsed -> bold bright_white marker.
+    for elapsed, expected_idx in ((0.0, 9), (0.5, 4), (1.0, 0)):
         bar = limit_bar(0.2, 10, elapsed=elapsed)
         assert bar.cell_len == 10
         assert bar.plain[expected_idx] == "│"
         if elapsed >= 0.5:
             assert any(s.start == expected_idx and s.style == "bold bright_white" for s in bar.spans)
 
-    # Over pace: 80% used at 30% elapsed -> marker inside filled region is bold bright_red
-    over = limit_bar(0.8, 10, elapsed=0.3)
+    # Over pace: 40% used (60% left) at 30% elapsed (70% time left) -> marker at col 6, bold bright_red
+    over = limit_bar(0.4, 10, elapsed=0.3)
     assert over.cell_len == 10
-    marker_pos = round(0.3 * 9)  # 3
+    marker_pos = round(0.7 * 9)  # 6
     assert over.plain[marker_pos] == "│"
     assert any(s.start == marker_pos and s.style == "bold bright_red" for s in over.spans)
+
+
+def test_usage_card_lines_and_usage_row_line():
+    stats = UsageStats()
+    stats.add("claude-sonnet-4-5", None, input=2_000, cache_read=40_000, cache_write=1_000, output=1_500, subagent=False)
+
+    card = usage_card_lines(
+        stats,
+        "tokens",
+        26,
+        title="Today",
+        date_label="Nov 14",
+        spark=[0, 100, 300, None],
+        focused=False,
+        selected=False,
+    )
+    assert len(card) == 6
+    assert all(line.cell_len == 26 and line.no_wrap is True for line in card)
+    plain_card = "\n".join(line.plain for line in card)
+    assert "Today" in plain_card and "Nov 14" in plain_card and "44.5k" in plain_card
+
+    loading_card = usage_card_lines(
+        None,
+        "usd",
+        24,
+        title="This week",
+        date_label="",
+        spark=[],
+        focused=False,
+        selected=False,
+    )
+    assert len(loading_card) == 6
+    assert all(line.cell_len == 24 for line in loading_card)
+    assert "…" in "\n".join(line.plain for line in loading_card)
+
+    row_plain = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=False)
+    assert row_plain.cell_len == 60 and row_plain.no_wrap is True
+    assert "▶" not in row_plain.plain and "Today" in row_plain.plain and "44.5k" in row_plain.plain
+
+    row_sel = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=True)
+    assert row_sel.cell_len == 60
+    assert row_sel.plain.startswith("▶ Today")
+    assert any(SELECTED_ROW_STYLE in str(s.style) for s in row_sel.spans)
 
 
 def test_limit_lines_embedded_marker_and_runout_forecast():

@@ -34,10 +34,9 @@ from t3_telemetry.tui import window_start
 from t3_telemetry.usage import PROVIDER_ORDER, SCOPE_ORDER, ModelUsage, PeriodUsage, TokenBreakdown, UsageStats, cache_hit_pct, node_cost, pricing_state, stats_for_node, step_usd, turn_cost
 
 
-# Focused selection: subtle dark surface highlight + slim left accent bar so status colors
-# and provider/model hues stay legible on the selected row.
-SELECTED_ROW_STYLE = "on #262626"
-ROW_POINTER = "▎"
+# Focused selection: crisp bold cyan row highlight + triangular pointer.
+SELECTED_ROW_STYLE = "bold cyan"
+ROW_POINTER = "▶"
 
 
 def get_status_style(status: str | None) -> str:
@@ -92,6 +91,12 @@ CHART_VIOLET = "#af87ff"
 CHART_NEUTRAL = "#a8a8a8"
 
 PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
+PROVIDER_SHAPES: dict[str, str] = {
+    "Antigravity": "◆",
+    "Claude": "●",
+    "Codex": "▲",
+    "Other": "○",
+}
 _REASONING_STYLES = {
     "minimal": CHART_BLUE,
     "low": CHART_AQUA,
@@ -149,10 +154,19 @@ def subagent_count(n: int) -> str:
     return f"{n} sub" if n == 1 else f"{n} subs"
 
 
+def provider_shape(family: str | None) -> str:
+    """Return the distinct geometric marker for a provider family."""
+    if not family:
+        return PROVIDER_SHAPES["Other"]
+    if family in PROVIDER_SHAPES:
+        return PROVIDER_SHAPES[family]
+    return PROVIDER_SHAPES.get(family_label(family.lower()), PROVIDER_SHAPES["Other"])
+
+
 def model_pill(model: str | None, family: str | None = None) -> Text:
-    """Formatted model badge with provider dot and short model name."""
+    """Formatted model badge with provider shape and short model name."""
     style = PROVIDER_STYLES.get(family, CHART_NEUTRAL)
-    return Text(f"{MODEL_DOT} {short_model(split_model_reasoning(model)[0])}", style=style)
+    return Text(f"{provider_shape(family)} {short_model(split_model_reasoning(model)[0])}", style=style)
 
 
 def model_provider_line(model: str | None, family: str | None, provider_label: str | None = None) -> Text:
@@ -645,7 +659,7 @@ def _provider_model_rows(
     if len(providers) > max_rows:
         visible = providers[:max_rows - 1]
         return [
-            PeriodModelRow(p, f"bold {PROVIDER_STYLES[p]}", provider_usage(p), provider=p.lower()) for p in visible
+            PeriodModelRow(f"{provider_shape(p)} {p}", f"bold {PROVIDER_STYLES[p]}", provider_usage(p), provider=p.lower()) for p in visible
         ] + [PeriodModelRow(f"+{len(providers) - len(visible)} more providers", "dim", None)]
     remaining = max_rows - len(providers)
     rows: list[PeriodModelRow] = []
@@ -653,20 +667,21 @@ def _provider_model_rows(
         models = stats.provider_models.get(p, {})
         usage = provider_usage(p)
         style = f"bold {PROVIDER_STYLES[p]}"
+        shape = provider_shape(p)
         if len(models) == 1:
             name = next(iter(models))
-            rows.append(PeriodModelRow(f"{p} · {name}", style, usage, model_key(p, name), p.lower()))
+            rows.append(PeriodModelRow(f"{shape} {p} · {name}", style, usage, model_key(p, name), p.lower()))
         elif expanded and len(models) >= 2 and len(models) <= remaining:
-            rows.append(PeriodModelRow(f"▾ {p} · {len(models)} models", style, None))
+            rows.append(PeriodModelRow(f"▾ {shape} {p} · {len(models)} models", style, None))
             ordered = sorted(models.items(), key=lambda item: _model_sort_key(item, measure))
             for i, (name, model) in enumerate(ordered):
                 rows.append(PeriodModelRow(f"  {'└' if i == len(ordered) - 1 else '├'} {name}",
                                            "", model, model_key(p, name), p.lower()))
             remaining -= len(models)
         elif len(models) >= 2:
-            rows.append(PeriodModelRow(f"▸ {p} · {len(models)} models", style, usage, provider=p.lower()))
+            rows.append(PeriodModelRow(f"▸ {shape} {p} · {len(models)} models", style, usage, provider=p.lower()))
         else:
-            rows.append(PeriodModelRow(p, style, usage, provider=p.lower()))
+            rows.append(PeriodModelRow(f"{shape} {p}", style, usage, provider=p.lower()))
     return rows
 
 
@@ -930,7 +945,7 @@ def build_period_model_table(
         is_selected = selected is not None and row.key == selected
         name = Text(row.label, style=row.style)
         if selected is not None:
-            name = Text.assemble(("▶ " if is_selected else "  ", "bold cyan"), name)
+            name = Text.assemble((f"{ROW_POINTER} " if is_selected else "  ", "bold cyan"), name)
         if row.usage is None:
             table.add_row(name)
             continue
@@ -2297,6 +2312,129 @@ def format_output_rate(output_tps: float | None, rate_basis: str | None = None, 
     return f"{prefix}{val} {label}" if label else f"{prefix}{val}"
 
 
+def usage_card_lines(
+    stats: UsageStats | None,
+    measure: str,
+    width: int,
+    *,
+    title: str,
+    date_label: str,
+    spark: Sequence[float | None],
+    focused: bool,
+    selected: bool,
+    spark_states: Sequence[str] | None = None,
+) -> list[Text]:
+    """Usage card for period summaries (6 lines, boxed): Mix then total, then sparkline."""
+    iw = max(0, width - 4)
+
+    title_str = f"{ROW_POINTER} {title}" if selected else title
+    if selected and focused:
+        title_style = "bold cyan"
+    elif selected:
+        title_style = "bold"
+    else:
+        title_style = "dim"
+    box_title = Text(title_str, style=title_style)
+
+    if stats is not None:
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_obj = getattr(stats, "cost", None)
+        values = _kind_values_of(tokens_obj, cost_obj, measure)
+        line1 = kind_bar_line(values, iw)
+        cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+        tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+        unpriced_total = getattr(cost_obj, "unpriced_tokens", 0) if cost_obj else 0
+        if measure == "usd":
+            total_str = format_cost_value(cost_total, tokens_total, unpriced_total)
+        else:
+            total_str = format_tokens(tokens_total)
+        line2 = magnitude_text(total_str)
+    else:
+        line1 = Text("░" * iw, style="dim")
+        line2 = magnitude_text("…")
+
+    line3 = sparkline(spark, iw, states=spark_states if measure == "usd" else None)
+
+    # A blank row between the total and the sparkline keeps the sparkline separate.
+    return boxed(
+        [line1, line2, Text(""), line3],
+        width=width,
+        title=box_title,
+        note=date_label,
+        focused=selected and focused,
+        height=6,
+    )
+
+
+DATE_LABEL_WIDTH = 13  # "Nov 09–Nov 15"
+
+
+def usage_row_line(
+    label: str,
+    date_label: str,
+    stats: UsageStats | None,
+    measure: str,
+    width: int,
+    *,
+    pointed: bool,
+    focused: bool,
+) -> Text:
+    """Compact usage row for narrow layouts."""
+    line = Text()
+    pointer_style = "bold cyan" if focused else "dim"
+    line.append(f"{ROW_POINTER} " if pointed else "  ", style=pointer_style)
+    line.append(label.ljust(11))
+
+    if stats is not None:
+        cost_obj = getattr(stats, "cost", None)
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_total = getattr(cost_obj, "total", 0.0) if cost_obj else 0.0
+        tokens_total = getattr(tokens_obj, "total", 0) if tokens_obj else 0
+        unpriced_total = getattr(cost_obj, "unpriced_tokens", 0) if cost_obj else 0
+        if measure == "usd":
+            total_str = format_cost_value(cost_total, tokens_total, unpriced_total)
+        else:
+            total_str = format_tokens(tokens_total)
+    else:
+        total_str = "…"
+    total_text = magnitude_text(total_str)
+
+    if date_label and (line.cell_len + len(date_label) + total_text.cell_len + 2 <= width):
+        # Pad to the widest label ("Nov 09–Nov 15") so every row's bar starts in the same column.
+        padded = date_label.ljust(DATE_LABEL_WIDTH)
+        if line.cell_len + len(padded) + total_text.cell_len + 2 > width:
+            padded = date_label
+        line.append(padded, style="dim")
+
+    left_len = line.cell_len
+    gap = width - left_len - total_text.cell_len
+
+    if gap >= 6:
+        bar_w = gap - 2
+        tokens_obj = getattr(stats, "tokens", None)
+        cost_obj = getattr(stats, "cost", None)
+        values = _kind_values_of(tokens_obj, cost_obj, measure) if stats is not None else {}
+        bar = kind_bar_line(values, bar_w)
+        line.append(" ")
+        line.append_text(bar)
+        line.append(" ")
+    else:
+        line.append(" " * max(0, gap))
+
+    line.append_text(total_text)
+
+    if line.cell_len > width:
+        line.truncate(width, overflow="ellipsis")
+    elif line.cell_len < width:
+        line.append(" " * (width - line.cell_len))
+    line.no_wrap = True
+
+    if pointed and focused:
+        line.stylize(SELECTED_ROW_STYLE)
+
+    return line
+
+
 def _inspector_breakdown_lines(tokens, cost, measure: str, width: int) -> list[Text]:
     values = _kind_values_of(tokens, cost, measure)
     token_total = getattr(tokens, "total", None)
@@ -2513,57 +2651,46 @@ def inspector_lines(
     live_activity: LiveActivity | None = None,
     turn: TurnSummary | None = None,
 ) -> list[Text]:
-    """Render the Inspector at its content height, up to the available rows."""
+    """Render the Inspector at a fixed height so navigating chats never resizes the layout."""
+    del created_at, turn
     iw = max(0, width - 4)
     content: list[Text] = []
 
-    # 1. title, bold, truncated
+    # 1. Title (bold, 1 line, truncated)
     line1 = Text(title, style="bold")
     line1.no_wrap = True
     line1.truncate(iw, overflow="ellipsis")
     content.append(line1)
 
-    # 2. Model, provider family, and reasoning level, on one row when it fits.
+    # 2. Model + provider shape + inline reasoning, strictly 1 line
     line2 = model_provider_line(model, family)
     line2.no_wrap = True
-    reasoning_row: Text | None = reasoning_line(model, reasoning)
-    if line2.cell_len + 3 + reasoning_row.cell_len <= iw:
-        line2.append(" · ", style="dim")
-        line2.append_text(reasoning_row)
-        reasoning_row = None
+    line2.append(" · ", style="dim")
+    line2.append_text(reasoning_line(model, reasoning))
+    line2.truncate(iw, overflow="ellipsis")
     content.append(line2)
-    if reasoning_row is not None:
-        content.append(reasoning_row)
 
-    metadata = Text(no_wrap=True)
-    if created_at:
-        try:
-            dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            metadata.append(f"created {dt:%b %d} · ", style="dim")
-        except (ValueError, TypeError):
-            pass
-    last_ts = getattr(usage, "last_ts", None)
-    if last_active and last_ts is None:
-        try:
-            last_ts = datetime.fromisoformat(last_active)
-        except ValueError:
-            pass
-    running = status == "running"
-    ago = "now" if running else format_ago(last_ts, now)
-    metadata.append(f"active {ago}", style=CHART_AQUA if running else "dim")
-    if usage is not None:
-        steps = getattr(usage, "steps", 0) or 0
-        metadata.append(f" · steps {steps:,}", style="dim")
-    content.append(metadata)
-
-    if turn is not None:
-        turn_row = turn_summary_line(turn, now)
-        turn_row.truncate(iw, overflow="ellipsis")
-        content.append(turn_row)
-
-    if live_activity is not None:
+    # 3. Single status/activity line
+    if status == "running" and live_activity is not None:
         content.append(live_status_line(live_activity, status, now, iw))
+    else:
+        metadata = Text(no_wrap=True)
+        last_ts = getattr(usage, "last_ts", None)
+        if last_active and last_ts is None:
+            try:
+                last_ts = datetime.fromisoformat(last_active)
+            except ValueError:
+                pass
+        running = status == "running"
+        ago = "now" if running else format_ago(last_ts, now)
+        metadata.append(f"active {ago}", style=CHART_AQUA if running else "dim")
+        if usage is not None:
+            steps = getattr(usage, "steps", 0) or 0
+            metadata.append(f" · {steps:,} steps", style="dim")
+        metadata.truncate(iw, overflow="ellipsis")
+        content.append(metadata)
 
+    # 4. Cache line (1 line, truncated) only when cache_estimate is warm/cooling/cold
     if cache_estimate is not None and cache_estimate.status != "unknown":
         cache_lines = format_session_cache_lines(cache_estimate, iw)
         if cache_lines:
@@ -2572,6 +2699,7 @@ def inspector_lines(
             cline.truncate(iw, overflow="ellipsis")
             content.append(cline)
 
+    # 5. Usage breakdown
     if usage is None:
         content.append(Text("No usage recorded", style="italic dim"))
     else:
@@ -2579,16 +2707,8 @@ def inspector_lines(
         cost = getattr(usage, "cost", None) or CostBreakdown()
         content.extend(_inspector_breakdown_lines(tokens, cost, measure, iw))
 
-    # Short Inspectors give up the reasoning and created/steps rows before any usage
-    # category, so all four kinds stay visible when the live line takes a row.
-    for optional in (reasoning_row, metadata):
-        if optional is None:
-            continue
-        if len(content) + 2 <= height:
-            break
-        content = [row for row in content if row is not optional]
-
-    return boxed(content, width, title="Inspector", note="lifetime", height=min(height, len(content) + 2))
+    content = content[: max(0, height - 2)]
+    return boxed(content, width, title="Inspector", note="lifetime", height=height)
 
 
 def wrap_cells(text: str, width: int) -> list[str]:
@@ -2904,15 +3024,17 @@ def pace_runout_seconds(
 def limit_bar(used: float, width: int = 10, *, elapsed: float | None = None) -> Text:
     if width <= 0:
         return Text("")
-    filled = max(0, min(width, round(used * width)))
+    remaining = max(0.0, min(1.0, 1.0 - used))
+    filled = max(0, min(width, round(remaining * width)))
     fill_style = _limit_color(used)
     if elapsed is None:
         bar = Text("█" * filled, style=fill_style)
         bar.append("░" * (width - filled), style="dim")
         return bar
-    clamped = max(0.0, min(1.0, elapsed))
-    marker_idx = max(0, min(width - 1, round(clamped * (width - 1))))
-    over_pace = used > clamped + 0.005 and marker_idx < filled
+    clamped_elapsed = max(0.0, min(1.0, elapsed))
+    time_remaining = 1.0 - clamped_elapsed
+    marker_idx = max(0, min(width - 1, round(time_remaining * (width - 1))))
+    over_pace = remaining < time_remaining - 0.005
     marker_style = "bold bright_red" if over_pace else "bold bright_white"
     bar = Text()
     for i in range(width):
@@ -2955,7 +3077,7 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
 
 
 def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week  20% ██│░░░  Sat 13:59 · in 4d 10h``."""
+    """The weekly window after the 5h part: ``│ week  80% ████│░  Sat 13:59 · in 4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
@@ -2965,8 +3087,9 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
         tail.append(f"{tag}--%", style="dim")
         return tail
     used = row.weekly_used
+    left_pct = round(max(0.0, min(1.0, 1.0 - used)) * 100)
     tail.append(tag, style="dim")
-    tail.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
+    tail.append(f"{left_pct:>3d}%", style=_limit_color(used))
     left = format_countdown((row.weekly_resets_at - now).total_seconds())
     if variant < 2:
         tail.append(" ")
@@ -2980,7 +3103,7 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
 
 
 def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
-    """One line per provider account: used share of the 5-hour window and when it resets,
+    """One line per provider account: remaining share of the 5-hour window and when it resets,
     then the weekly window when the provider reports one. Every row uses the same layout
     so the weekly column lines up; detail is dropped until the widest row fits."""
     if not rows:
@@ -2992,14 +3115,15 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
         state = row.state(now)
         if state == "current":
             used = row.used if row.used is not None else 0.0
+            left_pct = round(max(0.0, min(1.0, 1.0 - used)) * 100)
             elapsed = _window_elapsed(row.resets_at, now, WINDOW)
-            line.append(f"{round(used * 100):>3d}% ", style=_limit_color(used))
+            line.append(f"{left_pct:>3d}% ", style=_limit_color(used))
             line.append_text(limit_bar(used, 10, elapsed=elapsed))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
             # Server-side windows run on their own clock, so don't guess a time or a 0%.
             line.append(" --% ", style="dim")
-            line.append_text(limit_bar(0.0))
+            line.append("░" * 10, style="dim")
         else:
             line.append(row.note or "unavailable", style="dim")
         return line
@@ -3063,7 +3187,8 @@ def limits_strip(
                 seg = Text()
                 seg.append(f"{row.label} ", style="bold")
                 used = row.used if row.used is not None else 0.0
-                seg.append(f"{round(used * 100)}%", style=_limit_color(used))
+                left_pct = round(max(0.0, min(1.0, 1.0 - used)) * 100)
+                seg.append(f"{left_pct}%", style=_limit_color(used))
                 seg.append_text(_session_pace(row, now))
                 if with_countdown and row.resets_at is not None:
                     left = format_countdown((row.resets_at - now).total_seconds())
@@ -3077,8 +3202,9 @@ def limits_strip(
                 return Text(f"{row.label} ?", style="dim")
             if with_weekly and row.weekly_used is not None:
                 if row.weekly_current(now):
+                    wk_left_pct = round(max(0.0, min(1.0, 1.0 - row.weekly_used)) * 100)
                     seg.append(" (wk ", style="dim")
-                    seg.append(f"{round(row.weekly_used * 100)}%", style=_limit_color(row.weekly_used))
+                    seg.append(f"{wk_left_pct}%", style=_limit_color(row.weekly_used))
                     seg.append_text(_session_pace(row, now, weekly=True))
                     seg.append(")", style="dim")
                 else:
