@@ -434,3 +434,34 @@ def test_subagents_table_narrow_keeps_total_and_drops_detail_as_a_group():
         assert ("Uncached" in head) == expect_detail
         assert "Total" in head
         assert all(len(line) <= width for line in lines)
+
+
+def test_subagents_tab_selection_highlight_and_provider_shapes():
+    from t3_telemetry.session_screens import _subagents_tab_body
+
+    agy_child = ThreadTelemetryNode(
+        thread_id="c-agy", title="Agy Child", driver="antigravity", provider="antigravity",
+        provider_instance_id=None, model="gemini-4-neon", status="completed",
+    )
+    codex_child = ThreadTelemetryNode(
+        thread_id="c-codex", title="Codex Child", driver="codex", provider="codex",
+        provider_instance_id=None, model="gpt-6.1-sol", status="idle",
+    )
+    parent = ThreadTelemetryNode(
+        thread_id="p-claude", title="Claude Parent", driver="claude", provider="claude",
+        provider_instance_id=None, model="claude-opus-5-5", status="idle",
+        subagents=[agy_child, codex_child],
+    )
+    screen = ScreenState(
+        parent.thread_id, title=parent.title, focus="subagents",
+        child_ids=["c-agy", "c-codex"], selected_child_id="c-agy",
+    )
+    nav = NavigationState(stack=[screen], inspector=False)
+    lines = _subagents_tab_body(parent, nav, screen, 20, 120)
+    full = "\n".join(l.plain for l in lines)
+    assert "▶ Agy Child" in full
+    assert "◆ neon-4" in full
+    assert "▲ sol-6.1" in full
+    assert "● opus-5.5" in full
+    selected_line = next(l for l in lines if "▶ Agy Child" in l.plain)
+    assert any("bold cyan" in str(s.style) for s in selected_line.spans)

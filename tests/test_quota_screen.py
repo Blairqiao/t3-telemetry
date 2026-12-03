@@ -233,8 +233,8 @@ def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blo
     assert all(line.cell_len == width - 4 for line in body)
     text = "\n".join(line.plain for line in body)
 
-    # Providers each have their own panels.
-    assert "● Antigravity" in text and "● Claude" in text and "● Codex" in text
+    # Providers each have their own panels with distinct provider shapes.
+    assert "◆ Antigravity" in text and "● Claude" in text and "▲ Codex" in text
 
     # Both 5h and weekly sections appear with active-unit capacity, remaining, and relative usage.
     assert "5-hour quota" in text and "Weekly quota" in text
@@ -265,9 +265,9 @@ def test_quota_page_expanded_and_filters():
     exp_text = "\n".join(line.plain for line in _quota_body(report, nav_exp, 40, 116, now))
     assert "claude-haiku-5-5" in exp_text and "(low)" in exp_text
     assert "collecting (2/5)" in exp_text
-    assert "● Codex" in exp_text
+    assert "▲ Codex" in exp_text
     # Within Codex's panel, both 5h collecting and weekly weak fit are separated
-    codex_panel_section = exp_text.split("● Codex", 1)[1]
+    codex_panel_section = exp_text.split("▲ Codex", 1)[1]
     assert "5-hour quota" in codex_panel_section and "Weekly quota" in codex_panel_section
 
     # Window filter: 5h only vs weekly only.
@@ -610,9 +610,11 @@ def test_quota_model_selection_and_effort_toggle():
     first_key = nav.quota_model_keys[0]
     assert nav.quota_model_key == first_key
 
-    # First model has selection marker ▎
+    # First model has selection marker ▶ and bold cyan highlight
     text = "\n".join(line.plain for line in body)
-    assert f"▎ {first_key[3]}" in text
+    assert f"▶ {first_key[3]}" in text
+    sel_line = next(line for line in body if f"▶ {first_key[3]}" in line.plain)
+    assert any("bold cyan" in str(s.style) for s in sel_line.spans)
 
     # Moving down selects second model
     browser.handle_key("s")
@@ -620,8 +622,8 @@ def test_quota_model_selection_and_effort_toggle():
     assert nav.quota_model_key == second_key
     body = _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
     text = "\n".join(line.plain for line in body)
-    assert f"▎ {second_key[3]}" in text
-    assert f"▎ {first_key[3]}" not in text
+    assert f"▶ {second_key[3]}" in text
+    assert f"▶ {first_key[3]}" not in text
 
     # Moving up selects first model again
     browser.handle_key("w")

@@ -187,7 +187,7 @@ _HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("v", "Calendar / Rolling"),
             ("[ / ]", "Shift dates"),
             ("t", "Reset to now"),
-            ("g", "Graph split (prov/scope)"),
+            ("g", "Provider / scope graph"),
             ("m", "Expand model rows"),
             ("$ / c", "Toggle tokens / cost"),
             ("↑↓ / j k", "Scroll page"),

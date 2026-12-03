@@ -4,259 +4,214 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+from t3_telemetry.tui import NavigationState
 from t3_telemetry.usage import (
     HEATMAP_DAYS,
+    PERIODS,
+    ROLLING_PERIODS,
     HeatmapData,
-    ModelDashboardRow,
     PaceHighlights,
-    SpanUsageRow,
-    UsageDashboardData,
-    WindowSummary,
     build_store_usage_report,
 )
-from t3_telemetry.usage_screen import render_usage_body, usage_dashboard_lines
+from t3_telemetry.usage_screen import (
+    _heatmap_body,
+    _highlights_body,
+    _render_bottom_row,
+    render_usage_body,
+    usage_frame,
+)
 
 ZONE = ZoneInfo("America/Los_Angeles")
 NOW = datetime(2026, 11, 4, 20, 0, tzinfo=ZONE)  # Wednesday -> Thu..Sun are future cells
 
 
-def _sample_dashboard() -> UsageDashboardData:
-    end = date(2026, 11, 4)
-    daily = tuple(
-        (end - timedelta(days=HEATMAP_DAYS - 1 - i), (i % 5) * 250_000 if i % 3 != 0 else 0)
-        for i in range(HEATMAP_DAYS)
-    )
-    return UsageDashboardData(
-        days=14,
-        provider="all",
-        today=WindowSummary(
-            prompt_tokens=1_200_000,
-            input_tokens=200_000,
-            cache_read_tokens=900_000,
-            cache_creation_tokens=100_000,
-            output_tokens=150_000,
-            total_tokens=1_350_000,
-            cache_hit_pct=75.0,
-            cost_usd=2.45,
-            pricing_state="known",
-        ),
-        last_7d=WindowSummary(
-            prompt_tokens=9_500_000,
-            input_tokens=1_500_000,
-            cache_read_tokens=7_000_000,
-            cache_creation_tokens=1_000_000,
-            output_tokens=1_200_000,
-            total_tokens=10_700_000,
-            cache_hit_pct=73.7,
-            cost_usd=18.20,
-            pricing_state="known",
-        ),
-        last_30d=WindowSummary(
-            prompt_tokens=42_000_000,
-            input_tokens=6_000_000,
-            cache_read_tokens=32_000_000,
-            cache_creation_tokens=4_000_000,
-            output_tokens=5_000_000,
-            total_tokens=47_000_000,
-            cache_hit_pct=76.2,
-            cost_usd=81.50,
-            pricing_state="partial",
-        ),
-        models=(
-            ModelDashboardRow("Claude", "claude-opus-5-5", 12_000_000, 60.0, 24.0, "known", True),
-            ModelDashboardRow("Codex", "gpt-6.1-sol", 6_000_000, 30.0, 8.5, "known", True),
-            ModelDashboardRow("Antigravity", "gemini-4-neon", 2_000_000, 10.0, 1.2, "known", True),
-            ModelDashboardRow("Claude", "claude-haiku-5-5", 0, 0.0, 0.0, "known", False),
-        ),
-        spans=(
-            SpanUsageRow(date(2026, 10, 22), date(2026, 10, 23), 2_000_000, 300_000, 2_300_000, 4.10, "known"),
-            SpanUsageRow(date(2026, 10, 24), date(2026, 10, 25), 0, 0, 0, 0.0, "known"),
-            SpanUsageRow(date(2026, 10, 26), date(2026, 10, 27), 3_100_000, 400_000, 3_500_000, 6.00, "known"),
-            SpanUsageRow(date(2026, 10, 28), date(2026, 10, 29), 4_000_000, 500_000, 4_500_000, 7.50, "known"),
-            SpanUsageRow(date(2026, 10, 30), date(2026, 10, 31), 2_500_000, 300_000, 2_800_000, 4.80, "known"),
-            SpanUsageRow(date(2026, 11, 1), date(2026, 11, 2), 3_800_000, 500_000, 4_300_000, 7.00, "known"),
-            SpanUsageRow(date(2026, 11, 3), date(2026, 11, 4), 2_300_000, 300_000, 2_600_000, 4.30, "known"),
-        ),
-        heatmap=HeatmapData(
-            days=HEATMAP_DAYS,
-            end_date=end,
-            daily_totals=daily,
-            thresholds=(250_000, 500_000, 750_000),
-            current_streak=5,
-            longest_streak=12,
-            busiest_weekday=2,  # Wed
-        ),
-        pace=PaceHighlights(
-            window_days=14,
-            active_days=11,
-            daily_avg_tokens=1_818_182,
-            daily_avg_usd=3.06,
-            cost_per_1m_usd=1.68,
-            busiest_date=date(2026, 10, 29),
-            busiest_tokens=3_200_000,
-            busiest_usd=5.40,
-            cache_hit_pct=74.0,
-            subagent_share_pct=18.0,
-        ),
-        has_any_usage=True,
-    )
-
-
-@pytest.mark.parametrize("width", [50, 76, 96, 106, 130])
-def test_usage_dashboard_exact_widths(width):
-    data = _sample_dashboard()
-    lines = usage_dashboard_lines(data, width)
-    assert len(lines) > 0
-    for line in lines:
-        assert line.cell_len == width
-        assert line.no_wrap is True
-
-
-def test_usage_dashboard_side_by_side_at_106_and_stacked_at_76():
-    data = _sample_dashboard()
-
-    wide = usage_dashboard_lines(data, 106)
-    wide_plain = [l.plain for l in wide]
-    # KPI cards side by side
-    assert any("Today" in p and "Last 7d" in p and "Last 30d" in p for p in wide_plain)
-    # Row 2 side by side
-    assert any("Models (14 days)" in p and "Usage breakdown (14 days)" in p for p in wide_plain)
-    # Row 3 side by side
-    assert any("Activity heatmap" in p and "Highlights" in p for p in wide_plain)
-    # Fits completely in 106x56 without scrolling
-    vis_wide, max_scroll_wide = render_usage_body(data, 56, 106)
-    assert len(vis_wide) == 56
-    assert max_scroll_wide == 0
-    assert all(l.cell_len == 106 and l.no_wrap is True for l in vis_wide)
-
-    # Stacked at width=76
-    narrow = usage_dashboard_lines(data, 76)
-    narrow_plain = [l.plain for l in narrow]
-    assert not any("Models (14 days)" in p and "Usage breakdown (14 days)" in p for p in narrow_plain)
-    assert not any("Activity heatmap" in p and "Highlights" in p for p in narrow_plain)
-    assert any("Models (14 days)" in p for p in narrow_plain)
-    assert any("Usage breakdown (14 days)" in p for p in narrow_plain)
-
-    # Scrolls cleanly at 76x18 with clamping
-    vis0, max_scroll = render_usage_body(data, 18, 76, scroll=0)
-    assert max_scroll > 0
-    assert len(vis0) == 18
-    assert all(l.cell_len == 76 and l.no_wrap is True for l in vis0)
-
-    vis_neg, _ = render_usage_body(data, 18, 76, scroll=-5)
-    assert [l.plain for l in vis_neg] == [l.plain for l in vis0]
-
-    vis_end, _ = render_usage_body(data, 18, 76, scroll=9999)
-    vis_exact_end, _ = render_usage_body(data, 18, 76, scroll=max_scroll)
-    assert [l.plain for l in vis_end] == [l.plain for l in vis_exact_end]
-
-
-def test_usage_dashboard_content_sections_and_heatmap():
-    data = _sample_dashboard()
-    lines = usage_dashboard_lines(data, 106)
-    full = "\n".join(l.plain for l in lines)
-
-    # KPI values
-    assert "1.35M" in full
-    assert "~$2.45" in full
-    assert "75% cache hit" in full
-    assert "~$81.50+" in full  # partial pricing marker on 30d
-
-    # Models card
-    assert "● opus-5.5" in full
-    assert "▲ sol-6.1" in full
-    assert "◆ neon-4" in full
-    assert "● haiku-5.5" in full  # inactive lifetime model still shown
-    assert "Total" in full
-
-    # Usage breakdown card includes In/Out at 106w and formatted spans
-    assert "Dates" in full and "In" in full and "Out" in full
-    assert "22–23 Oct" in full
-    assert "3–4 Nov" in full
-
-    # Heatmap weekday rows, future hollow cells (end_date is Wed -> Thu..Sun are □), and streak/busiest footer
-    for wd in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"):
-        assert f"{wd} " in full
-    assert "■" in full
-    assert "□" in full
-    assert "5d streak (best 12d)" in full
-    assert "busiest Wed" in full
-
-    # Highlights pace & mix
-    assert "Pace (14 days)" in full
-    assert "Daily avg" in full
-    assert "Cost per 1M" in full
-    assert "Busiest" in full
-    assert "Thu 29 Oct" in full
-    assert "11/14" in full
-    assert "Mix" in full
-    assert "Cache hit" in full
-    assert "Subagents" in full
-    assert any(ch in full for ch in ("━", "╸", "─"))
-
-
-def test_usage_dashboard_empty_and_loading_states():
-    # Loading state
-    load_lines, max_s = render_usage_body(None, 20, 80, loading=True)
-    assert len(load_lines) == 20
-    assert max_s == 0
-    assert all(l.cell_len == 80 and l.no_wrap is True for l in load_lines)
-    assert "Loading usage…" in "\n".join(l.plain for l in load_lines)
-
-    # Empty store via UsageReport.dashboard()
+def _build_multi_provider_report():
     store = TelemetryStore(":memory:")
-    report = build_store_usage_report(store, NOW)
-    empty_data = report.dashboard(days=14, provider="claude")
-    empty_lines = usage_dashboard_lines(empty_data, 106)
-    empty_text = "\n".join(l.plain for l in empty_lines)
-    assert "Today" in empty_text
-    assert "No usage recorded for this provider yet." in empty_text
-    assert "Activity heatmap" not in empty_text
-    assert all(l.cell_len == 106 and l.no_wrap is True for l in empty_lines)
-    store.close()
-
-
-def test_usage_frame_header_flash_toast_and_scroll_clamping():
-    from t3_telemetry.tui import NavigationState
-    from t3_telemetry.usage_screen import usage_frame
-
-    store = TelemetryStore(":memory:")
-    store.upsert_sessions([SessionRecord(session_key="claude:s1", provider="claude", native_id="s1", title="S1", model="claude-opus-5-5")])
-    steps = [
-        StepRecord(
-            session_key="claude:s1",
-            event_id=f"ev-{i}",
-            ts=utc_iso(NOW - timedelta(days=i)),
-            model="claude-opus-5-5",
-            input_tokens=100_000,
-            cache_read_tokens=400_000,
-            output_tokens=20_000,
+    store.upsert_sessions([
+        SessionRecord("claude:m1", "claude", "m1", title="Claude Main", model="claude-opus-5-5"),
+        SessionRecord("claude:sub", "claude", "s1", parent_session_key="claude:m1", model="claude-sonnet-5-5"),
+        SessionRecord("codex:m1", "codex", "x1", title="Codex Main", model="gpt-6.1-sol"),
+        SessionRecord("antigravity:m1", "antigravity", "a1", title="Agy Main", model="gemini-4-neon"),
+    ])
+    steps = []
+    for i in range(14):
+        ts = utc_iso(NOW - timedelta(days=i, hours=2))
+        steps.append(
+            StepRecord(
+                "claude:m1", f"c-{i}", ts, model="claude-opus-5-5",
+                input_tokens=100_000, cache_read_tokens=400_000, cache_creation_tokens=25_000, output_tokens=20_000,
+            )
         )
-        for i in range(14)
-    ]
+        if i % 2 == 0:
+            steps.append(
+                StepRecord(
+                    "claude:sub", f"cs-{i}", ts, model="claude-sonnet-5-5",
+                    input_tokens=20_000, cache_read_tokens=80_000, output_tokens=5_000,
+                )
+            )
+        if i < 10:
+            steps.append(
+                StepRecord(
+                    "codex:m1", f"x-{i}", ts, model="gpt-6.1-sol",
+                    input_tokens=60_000, cache_read_tokens=150_000, output_tokens=15_000,
+                )
+            )
+        if i < 6:
+            steps.append(
+                StepRecord(
+                    "antigravity:m1", f"a-{i}", ts, model="gemini-4-neon",
+                    input_tokens=40_000, cache_read_tokens=90_000, output_tokens=10_000,
+                )
+            )
     store.upsert_steps(steps)
     report = build_store_usage_report(store, NOW)
+    store.close()
+    return report
 
-    nav = NavigationState(tab="usage", usage_days=30, home_provider="claude", flash_message="Usage window: last 30 days")
-    header, panel = usage_frame(report, nav, height=61, width=110, now=NOW)
+
+@pytest.mark.parametrize("width", [60, 80, 94, 110, 130])
+def test_usage_frame_exact_widths_and_sections(width: int):
+    report = _build_multi_provider_report()
+    nav = NavigationState(tab="usage", selected_period="week", window_mode="calendar")
+    header, _ = usage_frame(report, nav, height=61, width=width, now=NOW)
+    assert header.cell_len == width
+    body, _ = render_usage_body(report, nav, height=56, width=width - 4, now=NOW)
+    assert len(body) == 56
+    assert all(line.cell_len == width - 4 and line.no_wrap is True for line in body)
+
+
+@pytest.mark.parametrize(
+    "window_mode,period_key",
+    [(m, k) for m, keys in (("calendar", PERIODS), ("rolling", ROLLING_PERIODS)) for k in keys],
+)
+def test_usage_frame_renders_all_calendar_and_rolling_periods_without_scroll_at_110x61(
+    window_mode: str, period_key: str
+):
+    report = _build_multi_provider_report()
+    nav = NavigationState(tab="usage", window_mode=window_mode, selected_period=period_key)
+    header, _ = usage_frame(report, nav, height=61, width=110, now=NOW)
+    body, max_scroll = render_usage_body(report, nav, height=56, width=106, now=NOW)
+    full = "\n".join(line.plain for line in body)
+
     assert header.cell_len == 110
-    assert "Usage" in header.plain
-    assert "Last 30d" in header.plain
-    assert "Claude" in header.plain
-    assert "✓ Usage window: last 30 days" in header.plain
-    assert nav.usage_max_scroll == 0
-    assert nav.usage_scroll == 0
+    mode_label = "Rolling" if window_mode == "rolling" else "Calendar"
+    assert mode_label in header.plain
+    assert "Total " in header.plain
 
-    # Narrow 80x24 clamps scroll to usage_max_scroll
-    nav_narrow = NavigationState(tab="usage", usage_days=14, usage_scroll=999)
+    # All four sections present, Top threads absent, fits 110x61 with zero scroll.
+    assert max_scroll == 0 and nav.usage_max_scroll == 0
+    for title in ("Breakdown", "Usage over time", "Providers & models", "Activity heatmap", "Highlights"):
+        assert title in full
+    assert "Top threads" not in full
+
+    # Side-by-side Activity heatmap | Highlights at inner_width=106 (>= 90).
+    assert any("Activity heatmap" in line.plain and "Highlights" in line.plain for line in body)
+    # Distinct provider shapes rendered in Providers & models.
+    assert "● Claude" in full and "▲ Codex" in full and "◆ Antigravity" in full
+
+
+def test_usage_frame_graph_split_models_expanded_and_narrow_scroll():
+    report = _build_multi_provider_report()
+
+    # Graph split toggle (provider vs scope) and models_expanded toggle.
+    nav = NavigationState(tab="usage", selected_period="week", graph_split="scope", models_expanded=True)
+    body_scope, max_scroll = render_usage_body(report, nav, height=56, width=106, now=NOW)
+    assert max_scroll == 0
+    scope_text = "\n".join(line.plain for line in body_scope)
+    assert "scope" in scope_text
+    assert "Main" in scope_text and "Subagents" in scope_text
+    assert "▾ ● Claude · 2 models" in scope_text
+    assert "claude-opus-5-5" in scope_text and "claude-sonnet-5-5" in scope_text
+
+    # Narrow 80x24 stacks Activity heatmap & Highlights and scrolls cleanly with clamping.
+    nav_narrow = NavigationState(tab="usage", selected_period="week", usage_scroll=999)
     header_n, _ = usage_frame(report, nav_narrow, height=24, width=80, now=NOW)
     assert header_n.cell_len == 80
     assert nav_narrow.usage_max_scroll > 0
     assert nav_narrow.usage_scroll == nav_narrow.usage_max_scroll
+
+    vis0, max_s = render_usage_body(report, NavigationState(tab="usage", selected_period="week", usage_scroll=0), 19, 76, NOW)
+    assert max_s > 0
+    assert len(vis0) == 19
+    assert all(line.cell_len == 76 and line.no_wrap is True for line in vis0)
+    # Stacked when inner_width == 76 (< 90)
+    vis_all_nav = NavigationState(tab="usage", selected_period="week", usage_scroll=0)
+    tall_narrow, _ = render_usage_body(report, vis_all_nav, 80, 76, NOW)
+    assert not any("Activity heatmap" in l.plain and "Highlights" in l.plain for l in tall_narrow)
+    assert any("Activity heatmap" in l.plain for l in tall_narrow)
+    assert any("Highlights" in l.plain for l in tall_narrow)
+
+
+def test_usage_frame_header_flash_toast_provider_shape_and_loading_empty():
+    report = _build_multi_provider_report()
+
+    nav = NavigationState(
+        tab="usage",
+        selected_period="30d",
+        window_mode="rolling",
+        home_provider="antigravity",
+        flash_message="Mode: Rolling",
+    )
+    header, _ = usage_frame(report, nav, height=61, width=110, now=NOW)
+    assert header.cell_len == 110
+    assert "Rolling" in header.plain
+    assert "Last 30d" in header.plain
+    assert "◆ Antigravity" in header.plain
+    assert "✓ Mode: Rolling" in header.plain
+    assert nav.usage_max_scroll == 0
 
     # Loading state when usage is None
     nav_load = NavigationState(tab="usage")
     header_l, _ = usage_frame(None, nav_load, height=40, width=100, now=NOW)
     assert header_l.cell_len == 100
     assert nav_load.usage_max_scroll == 0
-    store.close()
+    load_lines, max_l = render_usage_body(None, nav_load, 20, 80, NOW)
+    assert len(load_lines) == 20 and max_l == 0
+    assert "Loading usage…" in "\n".join(l.plain for l in load_lines)
+
+    # Empty store renders cleanly without crashing
+    empty_store = TelemetryStore(":memory:")
+    empty_report = build_store_usage_report(empty_store, NOW)
+    empty_store.close()
+    empty_body, _ = render_usage_body(empty_report, NavigationState(tab="usage", selected_period="week"), 56, 106, NOW)
+    empty_text = "\n".join(l.plain for l in empty_body)
+    assert "Breakdown" in empty_text and "Providers & models" in empty_text and "No usage recorded" in empty_text
+
+
+def test_heatmap_and_highlights_details():
+    end = date(2026, 11, 4)
+    daily = tuple(
+        (end - timedelta(days=HEATMAP_DAYS - 1 - i), (i % 5) * 250_000 if i % 3 != 0 else 0)
+        for i in range(HEATMAP_DAYS)
+    )
+    hm = HeatmapData(
+        days=HEATMAP_DAYS,
+        end_date=end,
+        daily_totals=daily,
+        thresholds=(250_000, 500_000, 750_000),
+        current_streak=5,
+        longest_streak=12,
+        busiest_weekday=2,
+    )
+    pace = PaceHighlights(
+        window_days=7,
+        active_days=5,
+        daily_avg_tokens=1_500_000,
+        daily_avg_usd=3.10,
+        cost_per_1m_usd=2.05,
+        busiest_date=date(2026, 11, 3),
+        busiest_tokens=3_200_000,
+        busiest_usd=5.40,
+        cache_hit_pct=74.0,
+        subagent_share_pct=18.0,
+        window_label="This week",
+    )
+    row_lines = _render_bottom_row(hm, pace, 106)
+    full = "\n".join(l.plain for l in row_lines)
+    assert "Pace (This week)" in full
+    assert "5d streak (best 12d)" in full
+    assert "busiest Wed" in full
+    assert "■" in full and "□" in full
+    assert "5/7" in full and "Cache hit" in full and "Subagents" in full
+    assert any(ch in full for ch in ("━", "╸", "─"))
+    assert all(l.cell_len == 106 for l in row_lines)

@@ -492,15 +492,15 @@ def test_home_footer_keys():
     # 1. Overview footer is concise and ends with ? keys and q quit
     nav_ov = NavigationState()
     foot_140 = _footer_line(nav_ov, None, 140).plain
-    assert foot_140 == "↑↓ move  Enter open  t T3/All  I inspector  $ cost  ? keys  q quit"
+    assert foot_140 == "↑/↓ move  Enter open  t T3/All  v mode  i inspector  $ cost  ? keys  q quit"
 
     foot_60 = _footer_line(nav_ov, None, 60).plain
     assert "? keys" in foot_60 and "q quit" in foot_60
 
-    # 2. Usage footer shows active window and refresh/provider hints
-    nav_usage = NavigationState(tab="usage", usage_days=14)
+    # 2. Usage footer shows Calendar/Rolling period & chart controls
+    nav_usage = NavigationState(tab="usage")
     foot_usage = _footer_line(nav_usage, None, 120).plain
-    assert "Enter/d 14d" in foot_usage and "f provider" in foot_usage and "? keys" in foot_usage and "q quit" in foot_usage
+    assert foot_usage == "a/d period  v mode  [/] dates  g split  m models  $ cost  ? keys  q quit"
 
     # 3. Quota footer shows window filter and effort hints
     nav_quota = NavigationState(tab="quota")
@@ -868,8 +868,8 @@ def test_query_sets_selected_id_so_escape_lands_on_queried_chat(synthetic_t3_dir
     buf = io.StringIO()
     Console(file=buf, width=80, height=24).print(last_frame)
     out = buf.getvalue()
-    # The selection marker ▎ must be next to Beta Architecture Design
-    assert any("▎" in line and "Beta Architecture" in line for line in out.splitlines())
+    # The selection marker ▶ must be next to Beta Architecture Design
+    assert any("▶" in line and "Beta Architecture" in line for line in out.splitlines())
 
 
 def test_snapshot_list_and_subagent_table_title_status_colors_no_status_column():
@@ -1317,7 +1317,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert "Subagents 1" in out_ov
     assert "Worker Subagent" not in out_ov
 
-    # 2. 60x24 subagents focus: selected child is visible with marker ▎
+    # 2. 60x24 subagents focus: selected child is visible with marker ▶
     nav.toggle_session_tab()
     assert nav.current_screen.focus == "subagents"
     layout_sub = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
@@ -1326,7 +1326,7 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     lines_sub = buf_sub.getvalue().splitlines()
     assert len(lines_sub) == 24
     out_sub = chr(10).join(lines_sub)
-    assert any("▎" in line and "Worker Subagent" in line for line in lines_sub)
+    assert any("▶" in line and "Worker Subagent" in line for line in lines_sub)
     assert "Activity" not in out_sub
 
     # 3. 120x40 geometry: Overview shows Providers & models and Subagents tab
@@ -1890,18 +1890,18 @@ def test_provider_model_table_rows_and_widths():
         console = Console(width=width, record=True)
         console.print(table)
         output = console.export_text()
-        assert output.index('▾ Claude · 2 models') < output.index('├ claude-opus') < output.index('└ claude-sonnet') < output.index('Codex')
+        assert output.index('▾ ● Claude · 2 models') < output.index('├ claude-opus') < output.index('└ claude-sonnet') < output.index('▲ Codex')
         assert table.row_count == provider_model_row_count(stats, 4, expanded=True) == 4
         assert len(output.splitlines()) == 5
         # The expanded provider row is a label only: its totals live in the model rows.
-        header_row = next(line for line in output.splitlines() if '▾ Claude' in line)
-        assert header_row.replace('▾ Claude · 2 models', '').strip() == ''
+        header_row = next(line for line in output.splitlines() if '▾ ● Claude' in line)
+        assert header_row.replace('▾ ● Claude · 2 models', '').strip() == ''
     # Collapsed (the default): one row of totals per provider, even with room to spare.
     table = build_provider_model_table(stats, 'tokens', 120, max_rows=10)
     console = Console(width=120, record=True)
     console.print(table)
     output = console.export_text()
-    assert '▸ Claude · 2 models' in output and 'claude-opus' not in output
+    assert '▸ ● Claude · 2 models' in output and 'claude-opus' not in output
     assert table.row_count == provider_model_row_count(stats, 10) == 2
     # Active Total precedes the kind columns, which follow the Mix bar's order.
     head = output.splitlines()[0]
@@ -1910,7 +1910,7 @@ def test_provider_model_table_rows_and_widths():
     console = Console(width=120, record=True)
     console.print(table)
     output = console.export_text()
-    assert '▸ Claude · 2 models' in output
+    assert '▸ ● Claude · 2 models' in output
     assert '$' in output and 'unpriced' in output
     assert table.row_count == provider_model_row_count(stats, 2) == 2
     assert provider_model_row_count(UsageStats(), 2) == 1
@@ -2490,13 +2490,17 @@ def test_tab_bar_line_and_footer():
 
     nav_claude = NavigationState(tab="usage", home_provider="claude")
     bar_claude = tab_bar_line(nav_claude, 110)
-    assert "2 ● Usage" in bar_claude.plain and "Provider: Claude (f)" in bar_claude.plain
+    assert "2 ● Usage" in bar_claude.plain and "Provider: ● Claude (f)" in bar_claude.plain
+
+    nav_agy = NavigationState(tab="overview", home_provider="antigravity")
+    assert "Provider: ◆ Antigravity (f)" in tab_bar_line(nav_agy, 110).plain
 
     nav_narrow = NavigationState(tab="quota", home_provider="codex")
     bar_narrow = tab_bar_line(nav_narrow, 60)
     assert bar_narrow.cell_len == 60
     assert "3 ● Quota" in bar_narrow.plain
     assert "Provider:" not in bar_narrow.plain
+    assert "▲ Codex (f)" in bar_narrow.plain
 
     nav_sess = NavigationState(stack=[ScreenState("t1", child_ids=["c1"])])
     bar_sess = tab_bar_line(nav_sess, 110, session_subagents=2, session_focus="overview")
@@ -2547,7 +2551,7 @@ def test_browser_frame_home_header_pinned_tab_bar_and_routes():
         _browser_frame(roots, None, nav_usage, height=30, width=120, usage=usage, now=now, limits=limits)
     )
     u_lines = buf_u.getvalue().splitlines()
-    assert "Usage" in u_lines[0] and "Last 14d" in u_lines[0]
+    assert "Calendar" in u_lines[0] and "Today" in u_lines[0] and "Total" in u_lines[0]
     assert "2 ● Usage" in u_lines[1]
 
     # Session frames have session_header, pinned tab bar, and Overview-only border (no Activity)
@@ -2639,7 +2643,7 @@ def test_home_chats_inspector():
     listing = stacked[list_index]
     assert "Inspector" not in listing
     inspector_index = next(i for i, line in enumerate(stacked) if line.startswith("╭") and "Inspector" in line)
-    assert list_index - inspector_index <= 10
+    assert list_index - inspector_index == 11
     nav.move(1)
     assert "Chat 1" in render(160).split("Inspector", 1)[1]
     assert "Chat 1" in render(106).split("Inspector", 1)[1].split("Chats", 1)[0]
@@ -3703,7 +3707,7 @@ def test_navigation_redraws_while_snapshot_refresh_is_blocked(
                   _live_cls=lambda **kw: capture, _usage_cache=UsageCache(reader=lambda *_: report),
                   _display_asleep=lambda: False)
     texts = [_frame_text(f) for f in capture.updates]
-    assert any("2 ● Usage" in t and "Last 30d" in t for t in texts)
+    assert any("2 ● Usage" in t and "This week" in t for t in texts)
 
 
 def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
@@ -3740,10 +3744,10 @@ def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
     run_live_loop(_live_loop_args(synthetic_t3_dir), _adapter=Watch([], initial_size=(61, 110)),
                   _clock=lambda: t, _max_iterations=3, _live_cls=lambda **kw: capture)
     final = _frame_text(capture.updates[-1])
-    assert "Bash" in texts[0] and "22 output tok/s" in texts[0] and " 22 " in _list_line(texts[0], "▎ Alpha Implementation")
+    assert "Bash" in texts[0] and "22 output tok/s" in texts[0] and " 22 " in _list_line(texts[0], "▶ Alpha Implementation")
     # The failed second build leaves the first index on screen.
     assert "Bash" in texts[1]
-    assert "Bash" not in final and "output tok/s" not in final and " 22 " not in _list_line(final, "▎ Alpha Implementation")
+    assert "Bash" not in final and "output tok/s" not in final and " 22 " not in _list_line(final, "▶ Alpha Implementation")
 
 
 def test_live_loop_redraws_when_visible_age_ticks(synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch):
@@ -4089,18 +4093,22 @@ def test_inspector_shows_current_turn():
     ]})
     turn = _current_turn_summary(snap, "t")
     assert turn.number == 2 and turn.status == "running"
-    text = "\n".join(l.plain for l in inspector_lines(
+    lines = inspector_lines(
         title="T", status="running", model="claude-opus-5-5", family="Claude", reasoning="high",
-        created_at=None, usage=None, measure="tokens", width=60, height=20, now=now, turn=turn))
-    assert "turn 2 · running 1m24s" in text
+        created_at=None, usage=None, measure="tokens", width=60, height=11, now=now, turn=turn)
+    assert len(lines) == 11
+    text = "\n".join(l.plain for l in lines)
     assert "Claude · reasoning: high" in text
+    assert "active now" in text
+    assert "turn 2" not in text
 
     snap.provider_turns_by_thread["t"].pop()
     done = _current_turn_summary(snap, "t")
-    line = "\n".join(l.plain for l in inspector_lines(
+    assert done.number == 1 and done.status == "completed"
+    done_lines = inspector_lines(
         title="T", status="completed", model=None, family="Claude", reasoning=None,
-        created_at=None, usage=None, measure="tokens", width=60, height=20, now=now, turn=done))
-    assert "turn 1 · completed in 1m40s · 8m ago" in line
+        created_at=None, usage=None, measure="tokens", width=60, height=11, now=now, turn=done)
+    assert len(done_lines) == 11
     assert _current_turn_summary(None, "t") is None
 
 
@@ -4439,7 +4447,7 @@ def test_chat_list_uniform_resting_color_and_multi_host_badges():
 
     # Single-host lists omit host dots.
     single_rows = _root_list_rows([roots[0]], nav, 5, 100, None, focused=False, live_index=live_index, header=True)
-    assert "▎ Mini Chat" in single_rows[1].plain
+    assert "▶ Mini Chat" in single_rows[1].plain
     assert "● Mini Chat" not in single_rows[1].plain
 
 
@@ -4470,7 +4478,7 @@ def test_browser_frame_all_routes_and_help_modal_at_reference_and_narrow(height:
 
     routes = [
         ("overview", NavigationState(tab="overview")),
-        ("usage", NavigationState(tab="usage", usage_days=14)),
+        ("usage", NavigationState(tab="usage", selected_period="week")),
         ("quota", NavigationState(tab="quota")),
         ("session", NavigationState(stack=[ScreenState("t1", title="Main Chat", child_ids=["c1"], selected_child_id="c1")])),
         ("help", NavigationState(tab="overview", show_help=True)),
@@ -4492,12 +4500,63 @@ def test_browser_frame_all_routes_and_help_modal_at_reference_and_narrow(height:
             assert "Keyboard Shortcuts" in text
             assert "Esc / ? close" in text
             assert "Navigation" in text and "Usage" in text and "Quota" in text
+            assert "a / d" in text and "Calendar / Rolling" in text and "[ / ]" in text and "Reset to now" in text
+            assert "Provider / scope graph" in text
             modal_rows = [l for l in lines if "│" in l and ("Switch" in l or "Cycle" in l or "Toggle" in l or "Window" in l)]
             assert modal_rows and all("..." not in l and "…" not in l for l in modal_rows), modal_rows
+        elif name == "overview":
+            assert "1" in lines[1] and "Overview" in lines[1] and "Usage" in lines[1] and "Quota" in lines[1]
+            assert "Limits" in text and "45%" in text  # 100 - 55 = 45% left
+            assert "Today" in text and "This week" in text and "This month" in text and "Lifetime" in text
+            assert "Chats" in text
         else:
             assert "1" in lines[1] and "Overview" in lines[1] and "Usage" in lines[1] and "Quota" in lines[1]
             assert "? keys" in lines[-1] and "q quit" in lines[-1]
             assert "Activity" not in lines[2]
+
+
+def test_overview_inspector_fixed_height_across_varied_chats_and_sizes():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.cli import _home_body
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.store import TelemetryStore
+    from t3_telemetry.usage import ThreadUsage, TokenBreakdown, build_store_usage_report
+
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+    store = TelemetryStore(":memory:")
+    usage = build_store_usage_report(store, now)
+    store.close()
+    roots = [
+        SimpleNamespace(thread_id="c-live", title="Live + Cache Chat", model="claude-opus-5-5", default_provider="claudeAgent", thinking_level="high"),
+        SimpleNamespace(thread_id="c-plain", title="Plain Idle Chat", model="gpt-6.1-sol", default_provider="codex", thinking_level=None),
+        SimpleNamespace(thread_id="c-empty", title="No Usage Chat", model="gemini-4-neon", default_provider="antigravity", thinking_level=None),
+    ]
+    usage.all_time = {
+        "c-live": ThreadUsage("c-live", "Live + Cache Chat", "running", ["Claude"], TokenBreakdown(1000, 50_000, 2000, 800), steps=42),
+        "c-plain": ThreadUsage("c-plain", "Plain Idle Chat", "idle", ["Codex"], TokenBreakdown(500, 1000, 0, 200), steps=3),
+    }
+    usage.cache_snapshots = {
+        "c-live": ChatCacheSnapshot("Claude", "claude-opus-5-5", 50_000, now - timedelta(minutes=5)),
+    }
+    live_index = {
+        "c-live": LiveActivity("running", "Bash", now - timedelta(seconds=4), 35.0, "step", 1, 1),
+    }
+    limits = [LimitRow("claudeAgent", "claude", "Claude", used=0.30, resets_at=now + timedelta(hours=3), observed_at=now)]
+
+    for height, width in ((61, 110), (30, 80)):
+        heights_seen = set()
+        for tid in ("c-live", "c-plain", "c-empty"):
+            nav = NavigationState(selected_id=tid)
+            body = _home_body(roots, usage, nav, None, height - 5, width - 4, now, limits=limits, live_index=live_index)
+            plain = [l.plain for l in body]
+            insp_top = next(i for i, l in enumerate(plain) if l.startswith("╭") and "Inspector" in l)
+            chats_top = next(i for i, l in enumerate(plain) if l.startswith("╭") and "Chats" in l)
+            heights_seen.add(chats_top - insp_top)
+        assert len(heights_seen) == 1, f"Inspector height changed across chats at {width}x{height}: {heights_seen}"
+        assert heights_seen == {11}
 
 
 def test_live_usage_refresh_key_rebuilds_once_and_keeps_version(synthetic_t3_dir, monkeypatch):
