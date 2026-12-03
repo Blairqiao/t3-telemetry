@@ -489,20 +489,23 @@ def test_cli_once_query_by_id_prefix(synthetic_t3_dir: Path, capsys: pytest.Capt
 def test_home_footer_keys():
     from t3_telemetry.cli import _footer_line
 
-    # 1. Usage focused at width 140
-    nav_usage = NavigationState(home_focus="usage")
-    assert _footer_line(nav_usage, None, 140).plain == "Tab chats  A/D period  E/Enter open  V rolling  $ cost  5 quota  1-4 provider  q quit"
-    foot_usage_80 = _footer_line(nav_usage, None, 80).plain
-    for hint in ("A/D period", "V roll", "$ cost"):
-        assert hint in foot_usage_80
+    # 1. Overview footer is concise and ends with ? keys and q quit
+    nav_ov = NavigationState()
+    foot_140 = _footer_line(nav_ov, None, 140).plain
+    assert foot_140 == "↑/↓ move  Enter open  t T3/All  v mode  i inspector  $ cost  ? keys  q quit"
 
-    # 2. The inspector toggle is available for side-by-side and stacked layouts.
-    nav_t3 = NavigationState(home_focus="threads")
-    foot_140 = _footer_line(nav_t3, None, 140).plain
-    assert foot_140 == "Tab usage  W/S move  A/D tab  E/Enter open  I inspector  $ cost  5 quota  1-4 provider  q quit"
+    foot_60 = _footer_line(nav_ov, None, 60).plain
+    assert "? keys" in foot_60 and "q quit" in foot_60
 
-    foot_90 = _footer_line(nav_t3, None, 90).plain
-    assert foot_90 == "Tab usage  W/S move  A/D tab  E/Enter open  I inspector  $ cost  5 quota  q quit"
+    # 2. Usage footer shows Calendar/Rolling period & chart controls
+    nav_usage = NavigationState(tab="usage")
+    foot_usage = _footer_line(nav_usage, None, 120).plain
+    assert foot_usage == "a/d period  v mode  [/] dates  g split  m models  $ cost  ? keys  q quit"
+
+    # 3. Quota footer shows window filter and effort hints
+    nav_quota = NavigationState(tab="quota")
+    foot_quota = _footer_line(nav_quota, None, 120).plain
+    assert "v win:all" in foot_quota and "? keys" in foot_quota and "q quit" in foot_quota
 
 
 
@@ -815,75 +818,6 @@ def test_noninteractive_fallback(synthetic_t3_dir: Path, monkeypatch: pytest.Mon
     assert "Alpha Implementation" in out
 
 
-def test_activity_isolation_parent_child_grandchild():
-    step_gc = ModelStep(step_index=1, tool_calls=["act_gamma"], input_tokens=100)
-    grandchild = ThreadTelemetryNode(
-        thread_id="th-grandchild",
-        title="Grandchild Node",
-        driver="antigravity",
-        provider_instance_id=None,
-        model="gemini-flash",
-        steps=[step_gc],
-    )
-
-    step_child = ModelStep(step_index=1, tool_calls=["act_beta"], input_tokens=200)
-    child = ThreadTelemetryNode(
-        thread_id="th-child",
-        title="Child Node",
-        driver="antigravity",
-        provider_instance_id=None,
-        model="gemini-flash",
-        steps=[step_child],
-        subagents=[grandchild],
-    )
-
-    step_parent = ModelStep(step_index=1, tool_calls=["act_alpha"], input_tokens=500)
-    parent = ThreadTelemetryNode(
-        thread_id="th-parent",
-        title="Parent Root Node",
-        driver="codex",
-        provider_instance_id=None,
-        model="gpt-5-codex",
-        steps=[step_parent],
-        combined_steps=[step_parent, step_child, step_gc],
-        subagents=[child],
-    )
-
-    nav = NavigationState()
-    nav.reconcile(["th-parent"])
-    nav.enter()
-
-    # 1. Render Parent View: Only parent's own steps appear, NOT child or grandchild steps
-    nav.current_screen.focus = "activity"
-    layout_parent = _browser_frame([], node=parent, nav=nav, height=30, width=100)
-    buf_p = io.StringIO()
-    Console(file=buf_p, width=100, height=30).print(layout_parent)
-    out_p = buf_p.getvalue()
-    assert "act_alpha" in out_p
-    assert "act_beta" not in out_p
-    assert "act_gamma" not in out_p
-
-    # 2. Render Child View: Only child's own steps appear
-    nav.stack.append(ScreenState(node_id="th-child", title="Child Node", focus="activity"))
-    layout_child = _browser_frame([], node=child, nav=nav, height=30, width=100)
-    buf_c = io.StringIO()
-    Console(file=buf_c, width=100, height=30).print(layout_child)
-    out_c = buf_c.getvalue()
-    assert "act_beta" in out_c
-    assert "act_alpha" not in out_c
-    assert "act_gamma" not in out_c
-
-    # 3. Render Grandchild View: Only grandchild's own steps appear
-    nav.stack.append(ScreenState(node_id="th-grandchild", title="Grandchild Node", focus="activity"))
-    layout_gc = _browser_frame([], node=grandchild, nav=nav, height=30, width=100)
-    buf_gc = io.StringIO()
-    Console(file=buf_gc, width=100, height=30).print(layout_gc)
-    out_gc = buf_gc.getvalue()
-    assert "act_gamma" in out_gc
-    assert "act_alpha" not in out_gc
-    assert "act_beta" not in out_gc
-
-
 def test_missing_child_telemetry_renders_usable_screen():
     empty_child = ThreadTelemetryNode(
         thread_id="th-empty-child",
@@ -896,7 +830,7 @@ def test_missing_child_telemetry_renders_usable_screen():
     )
 
     nav = NavigationState()
-    nav.stack = [ScreenState(node_id="th-empty-child", title=empty_child.title, focus="activity")]
+    nav.stack = [ScreenState(node_id="th-empty-child", title=empty_child.title, focus="overview")]
 
     layout = _browser_frame([], node=empty_child, nav=nav, height=24, width=80)
     buf = io.StringIO()
@@ -904,7 +838,8 @@ def test_missing_child_telemetry_renders_usable_screen():
     out = buf.getvalue()
 
     assert "Empty Native Child" in out
-    assert "No recorded activity for this agent." in out
+    assert "Overview" in out
+    assert "Activity" not in out
     assert "COMPLETED" in out
 
 
@@ -1048,15 +983,7 @@ def test_live_renderer_scopes_running_with_exact_turn():
     assert "Whole chat · this agent" in out
     # Scope 3: Chat + subagents
     assert "Chat + subagents" in out
-
-    nav.current_screen.focus = "activity"
-    buf = io.StringIO()
-    Console(file=buf, width=100, height=28).print(_browser_frame([], node=node, nav=nav, height=28, width=100))
-    out = buf.getvalue()
-
-    # Activity stream shows explicit Provider turn #N when no tools are provided.
-    assert "Provider turn #1" in out
-    assert "Provider turn #2" in out
+    assert "Activity" not in out
 
 
 def test_live_renderer_scopes_idle_with_unavailable_turn():
@@ -1113,17 +1040,7 @@ def test_live_renderer_scopes_idle_with_unavailable_turn():
     assert "2 steps" not in out
     # Scope 3: Chat + subagents
     assert "Chat + subagents" in out
-
-    nav.current_screen.focus = "activity"
-    buf = io.StringIO()
-    Console(file=buf, width=100, height=28).print(_browser_frame([], node=node, nav=nav, height=28, width=100))
-    out = buf.getvalue()
-
-    # Steps have compact #N identity and correct action summary
-    assert "· #1" in out
-    assert "read_file" in out
-    assert "· #2" in out
-    assert "think + reply" in out
+    assert "Activity" not in out
 
 
 def test_render_context_graph_states_and_transitions():
@@ -1300,7 +1217,7 @@ def test_browser_frame_60x24_usability():
     assert "Whole chat · this agent" in out
     assert "Subagents" in out
     assert "Worker Subage" not in out
-    assert "Activity" in out
+    assert "Activity" not in out
     assert "Context" in out
 
     # Dedicated subagents tab shows child
@@ -1388,33 +1305,20 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     nav.enter()
     nav.current_screen.child_ids = [child.thread_id]
     nav.current_screen.selected_child_id = child.thread_id
-    nav.current_screen.focus = "activity"
 
-    # 1. 60x24 activity focus: Recent Activity and useful activity row are guaranteed visible
+    # 1. 60x24 overview focus: Overview and Subagents tab shown (never Activity)
     layout = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
     buf = io.StringIO()
     Console(file=buf, width=60, height=24, force_terminal=True, color_system=None).print(layout)
-    lines_act = buf.getvalue().splitlines()
-    assert len(lines_act) == 24
-    out_act = chr(10).join(lines_act)
-    assert "Activity" in out_act
-    assert "Subagents 1" in out_act
-    assert "Worker Subagent" not in out_act
-    # Default selection is the most recent entry
-    assert any("tool_5" in line or "Model step #5" in line for line in lines_act)
+    lines_ov = buf.getvalue().splitlines()
+    assert len(lines_ov) == 24
+    out_ov = chr(10).join(lines_ov)
+    assert "Activity" not in out_ov
+    assert "Subagents 1" in out_ov
+    assert "Worker Subagent" not in out_ov
 
-    # 2. Activity selection works: selecting an earlier entry brings it into view
-    nav.current_screen.selected_activity_id = nav.current_screen.activity_ids[2]
-    layout_scrolled = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
-    buf_scrolled = io.StringIO()
-    Console(file=buf_scrolled, width=60, height=24, force_terminal=True, color_system=None).print(layout_scrolled)
-    lines_scrolled = buf_scrolled.getvalue().splitlines()
-    assert len(lines_scrolled) == 24
-    assert any("tool_3" in line or "Model step #3" in line for line in lines_scrolled)
-    nav.current_screen.selected_activity_id = nav.current_screen.activity_ids[-1]
-
-    # 3. 60x24 subagents focus: selected child is visible with marker ▶ and Enter usable
-    nav.tab()
+    # 2. 60x24 subagents focus: selected child is visible with marker ▶
+    nav.toggle_session_tab()
     assert nav.current_screen.focus == "subagents"
     layout_sub = _browser_frame([parent], node=parent, nav=nav, height=24, width=60)
     buf_sub = io.StringIO()
@@ -1423,10 +1327,10 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert len(lines_sub) == 24
     out_sub = chr(10).join(lines_sub)
     assert any("▶" in line and "Worker Subagent" in line for line in lines_sub)
-    assert "Activity" in out_sub
+    assert "Activity" not in out_sub
 
-    # 4. 120x40 geometry: both subagents and activity tables fully visible
-    nav.tab()
+    # 3. 120x40 geometry: Overview shows Providers & models and Subagents tab
+    nav.toggle_session_tab()
     assert nav.current_screen.focus == "overview"
     layout_120 = _browser_frame([parent], node=parent, nav=nav, height=40, width=120)
     buf_120 = io.StringIO()
@@ -1435,13 +1339,12 @@ def test_browser_frame_60x24_repro_parent_claude_child_worker_scopes_context_act
     assert len(lines_120) == 40
     out_120 = chr(10).join(lines_120)
     assert "Subagents" in out_120
-    assert "Activity" in out_120
+    assert "Activity" not in out_120
     assert "Worker Subagent" not in out_120
     assert "Providers & models" in out_120
 
     # Dedicated subagents tab shows Worker Subagent
-    nav.tab()
-    nav.tab()
+    nav.toggle_session_tab()
     assert nav.current_screen.focus == "subagents"
     layout_sub_120 = _browser_frame([parent], node=parent, nav=nav, height=40, width=120)
     buf_sub_120 = io.StringIO()
@@ -1485,7 +1388,7 @@ def test_browser_frame_content_accessibility_with_long_model_and_title():
     lines_60 = buf_60.getvalue().splitlines()
     assert len(lines_60) == 24
     out_60 = chr(10).join(lines_60)
-    assert "Activity" in out_60
+    assert "Activity" not in out_60
     assert "Providers & models" in out_60
 
     # 120x40 layout
@@ -1495,7 +1398,7 @@ def test_browser_frame_content_accessibility_with_long_model_and_title():
     lines_120 = buf_120.getvalue().splitlines()
     assert len(lines_120) == 40
     out_120 = chr(10).join(lines_120)
-    assert "Activity" in out_120
+    assert "Activity" not in out_120
     assert "Providers & models" in out_120
 
 
@@ -2261,59 +2164,6 @@ def test_activity_table_launch_and_empty_rows_and_syncing():
     assert "No detail" in out
 
 
-def test_activity_tab_body_detailed_at_120_and_compact_at_60():
-    from rich.console import Console
-    from t3_telemetry.activity import build_activity_entries
-    from t3_telemetry.cli import _activity_tab_body
-    from t3_telemetry.models import ModelStep, ThreadTelemetryNode
-    from t3_telemetry.tui import NavigationState, ScreenState
-
-    node = ThreadTelemetryNode(
-        thread_id="th1",
-        title="Test Chat",
-        driver="antigravity",
-        provider_instance_id="p1",
-        model="claude-3-5-sonnet",
-        steps=[
-            ModelStep(
-                step_index=1,
-                activity_kind="model_step",
-                model="claude-3-5-sonnet",
-                input_tokens=1000,
-                cache_read_tokens=4000,
-                cache_creation_tokens=500,
-                output_tokens=200,
-                duration_seconds=2.5,
-            ),
-        ],
-    )
-    entries = build_activity_entries(node, max_steps=10)
-    nav = NavigationState()
-    screen = ScreenState(node_id="th1", focus="activity")
-
-    # Width 120 Activity tab shows Cache hit and Out columns
-    body_120 = _activity_tab_body(node, nav, screen, entries, inner_height=20, inner_width=120)
-    c_120 = Console(width=120, record=True)
-    for item in body_120:
-        c_120.print(item)
-    out_120 = c_120.export_text()
-    assert "Cache hit" in out_120
-    assert "Out" in out_120
-
-    # Width 60 Activity tab matches compact output (no Cache hit, no Out)
-    body_60 = _activity_tab_body(node, nav, screen, entries, inner_height=20, inner_width=60)
-    c_60 = Console(width=60, record=True)
-    for item in body_60:
-        c_60.print(item)
-    out_60 = c_60.export_text()
-    listing, preview = out_60.split("Inspector", 1)
-    assert "Cache hit" not in listing
-    assert "Out" not in listing
-    assert "Total" in listing
-    assert "Cache hit" in preview and "Total" in preview
-
-
-
 def test_usage_graph_axis_labels_are_evenly_spaced_and_legend_has_no_glyph():
     from datetime import datetime, timezone
     from t3_telemetry.prices import CostBreakdown
@@ -2562,7 +2412,6 @@ def test_home_chats_filtered_by_provider_and_dynamic_height():
     small, _ = render(20)
     large, sections = render(40)
     assert "Claude account" in large and "Codex account" not in large
-    assert "120" in large and "think 10" not in large
     assert "codex-chat" not in large
     assert large.count("claude-chat") > small.count("claude-chat")
     assert nav.selected_id.startswith("claude-")
@@ -2596,11 +2445,11 @@ def test_home_header_parts_and_dropping():
     )
     nav = NavigationState(home_provider="claude")
 
-    # At width 120: contains today, this hour, and 2 running
+    # At width 120: this hour and status; today's total lives in the Usage strip.
     hdr_120 = _home_header(roots, usage, nav, None, now, 120, syncing=False)
     assert hdr_120.cell_len == 120
     assert "t3-top" in hdr_120.plain
-    assert "today" in hdr_120.plain
+    assert "today" not in hdr_120.plain
     assert "this hour" in hdr_120.plain
     assert "idle" in hdr_120.plain
     assert f"{now:%a} {now.day} {now:%b}" in hdr_120.plain
@@ -2608,9 +2457,8 @@ def test_home_header_parts_and_dropping():
     # At width 40: drops parts without exceeding the width
     hdr_40 = _home_header(roots, usage, nav, None, now, 40, syncing=False)
     assert hdr_40.cell_len == 40
-    assert "today" in hdr_40.plain
+    assert "idle" in hdr_40.plain
     assert "this hour" not in hdr_40.plain
-    assert "running" not in hdr_40.plain
     assert f"{now:%a} {now.day} {now:%b}" in hdr_40.plain
 
     # Idle when no running roots
@@ -2623,38 +2471,48 @@ def test_home_header_parts_and_dropping():
     hdr_sync = _home_header(roots, usage, nav, None, now, 120, syncing=True)
     assert "syncing…" in hdr_sync.plain
 
-    # When usage is None, today shows …
+    # When usage is None, the header still renders without a today segment.
     hdr_no_usage = _home_header(roots, None, nav, None, now, 120, syncing=False)
-    assert "today …" in hdr_no_usage.plain
+    assert hdr_no_usage.cell_len == 120 and "today" not in hdr_no_usage.plain
 
 
-def test_provider_tabs_title():
-    from t3_telemetry.cli import _footer_line, _provider_tabs_title
-    from t3_telemetry.tui import NavigationState
+def test_tab_bar_line_and_footer():
+    from t3_telemetry.cli import _footer_line
+    from t3_telemetry.screen_common import tab_bar_line
+    from t3_telemetry.tui import NavigationState, ScreenState
 
     nav_all = NavigationState(home_provider="all")
-    title_all = _provider_tabs_title(nav_all)
-    assert title_all.plain == " 1 ● All │ 2 Claude │ 3 Codex │ 4 Antigravity "
+    bar_all = tab_bar_line(nav_all, 110)
+    assert "───" in bar_all.plain and bar_all.cell_len == 110
+    assert bar_all.cell_len == 110
+    assert "1 ● Overview" in bar_all.plain and "2 Usage" in bar_all.plain and "3 Quota" in bar_all.plain
+    assert "Provider: All (f)" in bar_all.plain and "? Help" in bar_all.plain
 
-    nav_claude = NavigationState(home_provider="claude")
-    title_claude = _provider_tabs_title(nav_claude)
-    assert title_claude.plain == " 1 All │ 2 ● Claude │ 3 Codex │ 4 Antigravity "
+    nav_claude = NavigationState(tab="usage", home_provider="claude")
+    bar_claude = tab_bar_line(nav_claude, 110)
+    assert "2 ● Usage" in bar_claude.plain and "Provider: Claude (f)" in bar_claude.plain
 
-    nav_codex = NavigationState(home_provider="codex")
-    title_codex = _provider_tabs_title(nav_codex)
-    assert title_codex.plain == " 1 All │ 2 Claude │ 3 ● Codex │ 4 Antigravity "
+    nav_agy = NavigationState(tab="overview", home_provider="antigravity")
+    assert "Provider: Antigravity (f)" in tab_bar_line(nav_agy, 110).plain
 
-    nav_agy = NavigationState(home_provider="antigravity")
-    title_agy = _provider_tabs_title(nav_agy)
-    assert title_agy.plain == " 1 All │ 2 Claude │ 3 Codex │ 4 ● Antigravity "
+    nav_narrow = NavigationState(tab="quota", home_provider="codex")
+    bar_narrow = tab_bar_line(nav_narrow, 60)
+    assert bar_narrow.cell_len == 60
+    assert "3 ● Quota" in bar_narrow.plain
+    assert "Provider:" not in bar_narrow.plain
+    assert "Codex (f)" in bar_narrow.plain
 
-    for nav in (NavigationState(), NavigationState(home_focus="usage")):
-        footer = _footer_line(nav, None, 60).plain
-        assert "L limits" not in footer and "E/Enter open" in footer
-    assert "V history" not in _footer_line(NavigationState(), None, 60).plain
+    nav_sess = NavigationState(stack=[ScreenState("t1", child_ids=["c1"])])
+    bar_sess = tab_bar_line(nav_sess, 110, session_subagents=2, session_focus="overview")
+    assert "1 ● Overview" in bar_sess.plain
+    assert "Tab: Overview │ Subagents 2" in bar_sess.plain
+
+    for nav in (NavigationState(), NavigationState(tab="usage")):
+        footer = _footer_line(nav, None, 80).plain
+        assert "? keys" in footer and "q quit" in footer
 
 
-def test_browser_frame_home_header_and_provider_tabs():
+def test_browser_frame_home_header_pinned_tab_bar_and_routes():
     import io
     from datetime import datetime, timezone, timedelta
     from types import SimpleNamespace
@@ -2662,54 +2520,41 @@ def test_browser_frame_home_header_and_provider_tabs():
     from t3_telemetry.cli import _browser_frame
     from t3_telemetry.limits import LimitRow
     from t3_telemetry.models import ThreadTelemetryNode
+    from t3_telemetry.store import TelemetryStore
     from t3_telemetry.tui import NavigationState
-    from t3_telemetry.usage import UsageStats, period_window
+    from t3_telemetry.usage import build_store_usage_report
 
     now = datetime(2026, 11, 4, tzinfo=timezone.utc)
     limits = [LimitRow("c", "claude", "Claude account", used=0.45, resets_at=now + timedelta(hours=1), observed_at=now)]
     roots = [SimpleNamespace(thread_id="c-1", title="chat 1", default_provider="claude", model="claude-sonnet-4", status="running")]
-    stats = UsageStats()
-    stats.add("claude-sonnet-4", now, 100, 0, 0, 20, False, family="Claude")
-    usage = SimpleNamespace(
-        periods={key: SimpleNamespace(stats=stats, window=period_window(key, now), buckets=[], cost_buckets=[])
-                 for key in ("today", "week", "month")},
-        all_time={},
-        external=[], lifetime_stats=stats,
-        hour_value=lambda now, measure, provider: 10,
-    )
+    store = TelemetryStore(":memory:")
+    usage = build_store_usage_report(store, now)
+    store.close()
     nav = NavigationState(home_provider="all")
 
-    # Render Home frame
+    # Render Overview frame
     buf = io.StringIO()
     console = Console(file=buf, width=120, height=30, color_system=None)
     frame = _browser_frame(roots, None, nav, height=30, width=120, usage=usage, now=now, limits=limits)
     console.print(frame)
-    output = buf.getvalue()
-    lines = output.splitlines()
+    lines = buf.getvalue().splitlines()
 
-    # The header has no `Claude account` limit text and no `%` limit values
     assert "Claude account" not in lines[0]
     assert "%" not in lines[0]
     assert "t3-top" in lines[0]
+    assert "1 ● Overview" in lines[1] and "2 Usage" in lines[1] and "3 Quota" in lines[1]
 
-    # The provider tabs are in the top border line
-    border_line = lines[1]
-    assert "1 ● All" in border_line
-    assert "2 Claude" in border_line
-    assert "3 Codex" in border_line
-    assert "4 Antigravity" in border_line
-
-    # Period frames still have limits_strip headers
-    nav_period = NavigationState(period="today")
-    buf_p = io.StringIO()
-    Console(file=buf_p, width=120, height=30, color_system=None).print(
-        _browser_frame(roots, None, nav_period, height=30, width=120, usage=None, now=now, limits=limits)
+    # Usage tab frame has pinned tab bar and Usage header
+    nav_usage = NavigationState(tab="usage")
+    buf_u = io.StringIO()
+    Console(file=buf_u, width=120, height=30, color_system=None).print(
+        _browser_frame(roots, None, nav_usage, height=30, width=120, usage=usage, now=now, limits=limits)
     )
-    p_lines = buf_p.getvalue().splitlines()
-    assert "Claude account" in p_lines[0]
-    assert "45%" in p_lines[0]
+    u_lines = buf_u.getvalue().splitlines()
+    assert "Calendar" in u_lines[0] and "Today" in u_lines[0] and "Total" not in u_lines[0]
+    assert "2 ● Usage" in u_lines[1]
 
-    # Session/detail frames have session_header and border tabs
+    # Session frames have session_header, pinned tab bar, and Overview-only border (no Activity)
     node = ThreadTelemetryNode(
         thread_id="c-1",
         title="chat 1",
@@ -2726,7 +2571,8 @@ def test_browser_frame_home_header_and_provider_tabs():
     s_lines = buf_s.getvalue().splitlines()
     assert "t3-top" in s_lines[0]
     assert "chat 1" in s_lines[0]
-    assert "1 ● Overview │ 2 Activity" in s_lines[1]
+    assert "1 ● Overview" in s_lines[1]
+    assert "Overview" in s_lines[2] and "Activity" not in s_lines[2]
 
 
 def test_browser_frame_accepts_extra_kwargs_and_effort_aliases():
@@ -2765,9 +2611,9 @@ def test_home_size_budget(height, width):
     assert len(lines) == height
     assert all(line.cell_len <= width and "\n" not in line.plain for line in lines)
     text = "\n".join(line.plain for line in lines)
-    assert "Today" in text and "This week" in text
+    assert "Chats" in text
     assert "╭" in text
-    if height == 24:
+    if height == 14:
         assert "Limits" not in text
 
 
@@ -2785,7 +2631,7 @@ def test_home_chats_inspector():
         str(i): ThreadUsage(str(i), f"Chat {i}", "idle", [], TokenBreakdown(cache_read_tokens=2000))
         for i in range(2)
     }
-    nav = NavigationState(home_focus="threads")
+    nav = NavigationState()
     def render(width):
         return "\n".join(line.plain for line in _home_body(roots, usage, nav, None, 40, width, now))
     wide = render(160)
@@ -2797,7 +2643,7 @@ def test_home_chats_inspector():
     listing = stacked[list_index]
     assert "Inspector" not in listing
     inspector_index = next(i for i, line in enumerate(stacked) if line.startswith("╭") and "Inspector" in line)
-    assert list_index - inspector_index <= 10
+    assert list_index - inspector_index == 11
     nav.move(1)
     assert "Chat 1" in render(160).split("Inspector", 1)[1]
     assert "Chat 1" in render(106).split("Inspector", 1)[1].split("Chats", 1)[0]
@@ -3156,7 +3002,7 @@ def test_home_cache_badges_alert_strip_and_geometry():
         provider_turns_by_thread={},
         get_provider_thread=lambda tid: pts.get(tid),
     )
-    nav = NavigationState(home_focus="threads", selected_id="t-expiring")
+    nav = NavigationState(selected_id="t-expiring")
 
     # (1) 110x57 and 80x24 render cache badges and show the ▲ 1 cold cache strip
     for w, h in [(110, 57), (80, 24)]:
@@ -3479,7 +3325,7 @@ def test_footer_reflects_fetched_at_ms_and_handles_invalid_and_missing(tmp_path:
     from t3_telemetry.prices import RATES_FILENAME, RateCatalog, configure_rate_catalog, step_cost
     from t3_telemetry.tui import NavigationState
 
-    nav_usd = NavigationState(home_focus="usage", measure="usd")
+    nav_usd = NavigationState(measure="usd")
 
     # 1. Valid fetchedAtMs + valid rates
     valid_dir = tmp_path / "valid"
@@ -3619,40 +3465,6 @@ def test_main_live_mode_reads_rates_once_without_reread(
     assert "$2.00" in tui_buf.getvalue()
 
 
-def test_home_rolling_cards_and_drilldown_preserves_window():
-    from datetime import datetime, timedelta, timezone
-    from t3_telemetry.cli import _home_body
-    from t3_telemetry.screen_common import _breadcrumb
-    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
-    from t3_telemetry.tui import NavigationState, ScreenState
-    from t3_telemetry.usage import build_store_usage_report
-
-    now = datetime(2026, 11, 15, 14, 30, tzinfo=timezone.utc)
-    store = TelemetryStore(":memory:")
-    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1", model="claude-sonnet-4-5")])
-    store.replace_t3_graph([{"thread_id": "t1", "title": "Rolling Chat"}], [{"session_key": "claude:s1", "thread_id": "t1"}])
-    store.upsert_steps([
-        StepRecord("claude:s1", "e1", utc_iso(now - timedelta(hours=2)), input_tokens=400, output_tokens=100),
-    ])
-    report = build_store_usage_report(store, now)
-    store.close()
-
-    nav = NavigationState(home_focus="usage", window_mode="rolling", selected_period="7d")
-    lines = _home_body([], report, nav, None, 30, 132, now)
-    text = "\n".join(l.plain for l in lines)
-    assert "Last 24h" in text and "Last 7d" in text and "Last 30d" in text and "Last 90d" in text
-    assert "14:30–14:30" in text
-    assert "Nov 08–Nov 15" in text
-
-    # Breadcrumb uses nav.current_period_window.label when drilled down
-    p_hist = report.period("7d", -1, "all")
-    nav.period = "7d"
-    nav.period_offset = -1
-    nav.current_period_window = p_hist.window
-    nav.stack = [ScreenState(node_id="t1", title="Rolling Chat")]
-    assert p_hist.window.label in _breadcrumb(nav, 80)
-
-
 # --- Live work on Overview ----------------------------------------------------
 
 def _live_home_fixture():
@@ -3697,6 +3509,7 @@ def test_running_row_keeps_green_title_and_cold_badge_and_rate():
     from t3_telemetry.cli import _root_list_rows
     from t3_telemetry.live_activity import LiveActivity
     from t3_telemetry.tui import NavigationState
+    from t3_telemetry.ui import SELECTED_ROW_STYLE
 
     now, roots, usage = _live_home_fixture()
     live = {"t-busy": LiveActivity("running", "Bash", now - timedelta(seconds=42), 38.2, "interval", 2, 3)}
@@ -3718,7 +3531,7 @@ def test_running_row_keeps_green_title_and_cold_badge_and_rate():
             badge_at = plain.index("COLD $")
             assert "bold bright_red" in _span_styles_at(row, badge_at)
             # Selection sits underneath the cues rather than erasing them.
-            assert focused == (str(row.spans[0].style) == "bold cyan" and row.spans[0].start == 0
+            assert focused == (str(row.spans[0].style) == SELECTED_ROW_STYLE and row.spans[0].start == 0
                                and row.spans[0].end == len(plain))
 
 
@@ -3878,7 +3691,7 @@ def test_live_loop_builds_live_index_once_per_poll_and_reuses_it_on_key_and_resi
     assert "Bash" in first and "● 1 running of 2 subs" in first
 
 
-def test_navigation_redraws_while_snapshot_and_usage_period_are_loading(
+def test_navigation_redraws_while_snapshot_refresh_is_blocked(
     synthetic_t3_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
     import threading
@@ -3886,18 +3699,13 @@ def test_navigation_redraws_while_snapshot_and_usage_period_are_loading(
 
     import t3_telemetry.cli as cli
     import t3_telemetry.terminal as terminal
-    from t3_telemetry.usage import PERIODS, UsageCache, UsageReport
+    from t3_telemetry.usage import UsageCache, UsageReport
 
     snapshot = cli.read_t3_state(synthetic_t3_dir)
     snapshot_started = threading.Event()
     snapshot_release = threading.Event()
-    period_started = threading.Event()
-    period_release = threading.Event()
-    period_built = threading.Event()
     capture = CaptureLive()
     report = UsageReport(datetime.now().astimezone(), {})
-    original_period = UsageReport.period
-    report.periods.update({key: report.period(key) for key in PERIODS})
     first_read = True
     now = 0.0
 
@@ -3908,63 +3716,30 @@ def test_navigation_redraws_while_snapshot_and_usage_period_are_loading(
         else:
             snapshot_started.set()
             assert snapshot_release.wait(2)
-            # Preserve the fixture's published snapshot during the test.
             raise OSError("test refresh")
         return snapshot
 
-    def read_period(self, key, offset=0, provider="all"):
-        if provider != "all" and self.cached_period(key, offset, provider) is None:
-            period_started.set()
-            assert period_release.wait(2)
-            period = original_period(self, key, offset, provider)
-            period_built.set()
-            return period
-        return original_period(self, key, offset, provider)
-
     class Adapter(ScriptedAdapter):
-        waiting_for_frame = 0
-
         def read_key(self, timeout):
             nonlocal now
-            if len(self.actions) == 5:
-                now = cli.IDLE_INTERVAL_SECONDS  # Start a refresh after selecting the provider.
-            elif len(self.actions) == 4:
+            if len(self.actions) == 4:
+                now = cli.IDLE_INTERVAL_SECONDS
+            elif len(self.actions) == 3:
                 assert snapshot_started.wait(2)
-                assert len(capture.updates) == 2
-                assert not period_started.is_set()  # Overview uses prebuilt totals.
-            elif len(self.actions) == 1:
-                assert period_started.wait(2)
-                assert "Loading usage" in _frame_text(capture.updates[-1])
-                period_release.set()
-                assert period_built.wait(2)
-                self.waiting_for_frame += 1
-                assert self.waiting_for_frame <= 20
-                threading.Event().wait(0.01)
-                return None
             return super().read_key(timeout)
 
         def end(self):
             snapshot_release.set()
-            period_release.set()
             super().end()
 
-    adapter = Adapter(["2", "TAB", "ENTER", "DOWN", "q"], initial_size=(61, 110))
-
-    # Quit after observing the completed Usage frame, while the snapshot read is blocked.
-    def update(frame, refresh=False):
-        capture.updates.append(frame)
-        if period_built.is_set() and "Loading usage" not in _frame_text(frame):
-            adapter.actions.clear()
-
-    capture.update = update
+    adapter = Adapter(["2", "d", "1", "q"], initial_size=(61, 110))
     monkeypatch.setattr(terminal, "PosixTerminalAdapter", lambda: adapter)
     monkeypatch.setattr(cli, "read_t3_state", read_snapshot)
-    monkeypatch.setattr(UsageReport, "period", read_period)
     run_live_loop(_live_loop_args(synthetic_t3_dir), _max_iterations=2, _clock=lambda: now,
                   _live_cls=lambda **kw: capture, _usage_cache=UsageCache(reader=lambda *_: report),
                   _display_asleep=lambda: False)
-    assert period_built.is_set()
-    assert "Loading usage" not in _frame_text(capture.updates[-1])
+    texts = [_frame_text(f) for f in capture.updates]
+    assert any("2 ● Usage" in t and "This week" in t for t in texts)
 
 
 def test_live_loop_stop_clears_tool_and_rate_and_failed_build_keeps_last_index(
@@ -4236,15 +4011,8 @@ def test_live_loop_rechecks_native_activity_at_expiry_without_database_writes(sy
     assert active == [True, True, False]
 
 
-@pytest.mark.parametrize(
-    "window_mode,ticks,refreshes",
-    [
-        ("calendar", [1, 30, 31], [0, 30]),
-        ("rolling", [1, 30, 31, 90, 91], [0, 30, 90]),
-    ],
-)
-def test_live_usage_refreshes_on_time_boundaries_without_database_writes(
-    synthetic_t3_dir, monkeypatch, window_mode, ticks, refreshes,
+def test_live_usage_refreshes_on_midnight_boundary_without_database_writes(
+    synthetic_t3_dir, monkeypatch,
 ):
     from datetime import datetime, timedelta
 
@@ -4255,16 +4023,12 @@ def test_live_usage_refreshes_on_time_boundaries_without_database_writes(
     now = 0.0
     started_at = datetime(2026, 11, 24, 23, 59, 30).astimezone()
     stamps = []
+    ticks = [1, 30, 31]
 
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
             return started_at + timedelta(seconds=now)
-
-    class Browser(cli.TelemetryBrowser):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.navigation.window_mode = window_mode
 
     class Adapter(ScriptedAdapter):
         def read_key(self, timeout):
@@ -4278,11 +4042,10 @@ def test_live_usage_refreshes_on_time_boundaries_without_database_writes(
             return build_store_usage_report(store, Clock.now())
 
     monkeypatch.setattr(cli, "datetime", Clock)
-    monkeypatch.setattr(cli, "TelemetryBrowser", Browser)
     run_live_loop(args, _clock=lambda: now, _max_iterations=len(ticks) + 1,
                   _live_cls=CaptureLive, _adapter=Adapter(ticks), _usage_cache=UsageCache(reader=read_usage))
 
-    assert stamps == refreshes
+    assert stamps == [0, 30]
 
 
 def test_live_loop_sleeps_to_deadline_without_50ms_cap(synthetic_t3_dir, monkeypatch):
@@ -4362,18 +4125,22 @@ def test_inspector_shows_current_turn():
     ]})
     turn = _current_turn_summary(snap, "t")
     assert turn.number == 2 and turn.status == "running"
-    text = "\n".join(l.plain for l in inspector_lines(
+    lines = inspector_lines(
         title="T", status="running", model="claude-opus-5-5", family="Claude", reasoning="high",
-        created_at=None, usage=None, measure="tokens", width=60, height=20, now=now, turn=turn))
-    assert "turn 2 · running 1m24s" in text
+        created_at=None, usage=None, measure="tokens", width=60, height=11, now=now, turn=turn)
+    assert len(lines) == 11
+    text = "\n".join(l.plain for l in lines)
     assert "Claude · reasoning: high" in text
+    assert "active now" in text
+    assert "turn 2" not in text
 
     snap.provider_turns_by_thread["t"].pop()
     done = _current_turn_summary(snap, "t")
-    line = "\n".join(l.plain for l in inspector_lines(
+    assert done.number == 1 and done.status == "completed"
+    done_lines = inspector_lines(
         title="T", status="completed", model=None, family="Claude", reasoning=None,
-        created_at=None, usage=None, measure="tokens", width=60, height=20, now=now, turn=done))
-    assert "turn 1 · completed in 1m40s · 8m ago" in line
+        created_at=None, usage=None, measure="tokens", width=60, height=11, now=now, turn=done)
+    assert len(done_lines) == 11
     assert _current_turn_summary(None, "t") is None
 
 
@@ -4662,7 +4429,7 @@ def test_hub_lists_and_opens_imported_app_threads_with_subagent_rollup(
     args.store = str(hub_store_path)
     args.no_store = True
     live_capture = CaptureLive()
-    adapter = ScriptedAdapter(["ENTER", "3", "q"], initial_size=(61, width))
+    adapter = ScriptedAdapter(["ENTER", "2", "q"], initial_size=(61, width))
     run_live_loop(
         args,
         _adapter=adapter,
@@ -4693,7 +4460,7 @@ def test_chat_list_uniform_resting_color_and_multi_host_badges():
     assert _chat_list_title_style("completed") == _chat_list_title_style("idle") == "bold bright_white"
     assert _chat_list_title_style("running") == "bold bright_green"
 
-    nav = NavigationState(selected_id="t-1", home_focus="usage")
+    nav = NavigationState(selected_id="t-1")
     roots = [
         HomeChat("t-1", "Mini Chat", "gemini-4-neon", "antigravity", "T3", "2026-11-30T08:00:00Z", host="Mac-4097"),
         HomeChat("t-2", "MacBook Chat", "claude-opus", "claude", "T3", "2026-11-30T07:59:00Z", host="Blairs-Macbook-Pro"),
@@ -4805,3 +4572,148 @@ def test_run_headless_slows_syncing_when_sessions_go_quiet(tmp_path):
                             sync_seconds=5, idle_sync_seconds=30, _clock=lambda: clock[0]) == 0
     assert waits == [5, 30, 30]
     store.close()
+
+
+@pytest.mark.parametrize("height,width", [(61, 110), (24, 80)])
+def test_browser_frame_all_routes_and_help_modal_at_reference_and_narrow(height: int, width: int):
+    from datetime import datetime, timedelta, timezone
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import build_store_usage_report
+
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+    store = TelemetryStore(":memory:")
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1", title="Main Chat", model="claude-opus-5-5")])
+    store.upsert_steps([
+        StepRecord("claude:s1", f"ev-{i}", utc_iso(now - timedelta(days=i)), model="claude-opus-5-5",
+                   input_tokens=50_000, cache_read_tokens=200_000, output_tokens=10_000)
+        for i in range(10)
+    ])
+    usage = build_store_usage_report(store, now)
+    store.close()
+
+    limits = [
+        LimitRow("claudeAgent", "claude", "Claude", used=0.55, resets_at=now + timedelta(hours=3, minutes=45),
+                 observed_at=now, weekly_used=0.25, weekly_resets_at=now + timedelta(days=4)),
+    ]
+    child = ThreadTelemetryNode(thread_id="c1", title="Sub Worker", driver="claude", provider_instance_id="claudeAgent", model="claude-opus-5-5")
+    node = ThreadTelemetryNode(thread_id="t1", title="Main Chat", driver="claude", provider_instance_id="claudeAgent", model="claude-opus-5-5", subagents=[child])
+
+    routes = [
+        ("overview", NavigationState(tab="overview")),
+        ("usage", NavigationState(tab="usage", selected_period="week")),
+        ("quota", NavigationState(tab="quota")),
+        ("session", NavigationState(stack=[ScreenState("t1", title="Main Chat", child_ids=["c1"], selected_child_id="c1")])),
+        ("help", NavigationState(tab="overview", show_help=True)),
+    ]
+
+    for name, nav in routes:
+        frame = _browser_frame(
+            [node], node, nav, height=height, width=width,
+            usage=usage, now=now, limits=limits,
+            effort=None, quota_effort=None, period_effort=None,
+        )
+        buf = io.StringIO()
+        Console(file=buf, width=width, height=height, color_system=None).print(frame, end="")
+        lines = buf.getvalue().splitlines()
+        assert len(lines) == height, f"{name} {height}x{width}: expected {height} lines, got {len(lines)}"
+        assert all(len(l) == width for l in lines), f"{name} {height}x{width}: width mismatch"
+        text = "\n".join(lines)
+        if name == "help":
+            assert "Keyboard Shortcuts" in text
+            assert "Esc / ? close" in text
+            assert "Navigation" in text and "Usage" in text and "Quota" in text
+            assert "a / d" in text and "Calendar / Rolling" in text and "[ / ]" in text and "Reset to now" in text
+            assert "Provider / scope graph" in text
+            modal_rows = [l for l in lines if "│" in l and ("Switch" in l or "Cycle" in l or "Toggle" in l or "Window" in l)]
+            assert modal_rows and all("..." not in l and "…" not in l for l in modal_rows), modal_rows
+        elif name == "overview":
+            assert "1" in lines[1] and "Overview" in lines[1] and "Usage" in lines[1] and "Quota" in lines[1]
+            assert "Limits" in text and "55%" in text  # % used
+            assert "Today" in text and "This week" in text and "This month" in text and "Lifetime" in text
+            assert "Chats" in text
+        else:
+            assert "1" in lines[1] and "Overview" in lines[1] and "Usage" in lines[1] and "Quota" in lines[1]
+            assert "? keys" in lines[-1] and "q quit" in lines[-1]
+            assert "Activity" not in lines[2]
+
+
+def test_overview_inspector_fixed_height_across_varied_chats_and_sizes():
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from t3_telemetry.cache_cost import ChatCacheSnapshot
+    from t3_telemetry.cli import _home_body
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.live_activity import LiveActivity
+    from t3_telemetry.store import TelemetryStore
+    from t3_telemetry.usage import ThreadUsage, TokenBreakdown, build_store_usage_report
+
+    now = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+    store = TelemetryStore(":memory:")
+    usage = build_store_usage_report(store, now)
+    store.close()
+    roots = [
+        SimpleNamespace(thread_id="c-live", title="Live + Cache Chat", model="claude-opus-5-5", default_provider="claudeAgent", thinking_level="high"),
+        SimpleNamespace(thread_id="c-plain", title="Plain Idle Chat", model="gpt-6.1-sol", default_provider="codex", thinking_level=None),
+        SimpleNamespace(thread_id="c-empty", title="No Usage Chat", model="gemini-4-neon", default_provider="antigravity", thinking_level=None),
+    ]
+    usage.all_time = {
+        "c-live": ThreadUsage("c-live", "Live + Cache Chat", "running", ["Claude"], TokenBreakdown(1000, 50_000, 2000, 800), steps=42),
+        "c-plain": ThreadUsage("c-plain", "Plain Idle Chat", "idle", ["Codex"], TokenBreakdown(500, 1000, 0, 200), steps=3),
+    }
+    usage.cache_snapshots = {
+        "c-live": ChatCacheSnapshot("Claude", "claude-opus-5-5", 50_000, now - timedelta(minutes=5)),
+    }
+    live_index = {
+        "c-live": LiveActivity("running", "Bash", now - timedelta(seconds=4), 35.0, "step", 1, 1),
+    }
+    limits = [LimitRow("claudeAgent", "claude", "Claude", used=0.30, resets_at=now + timedelta(hours=3), observed_at=now)]
+
+    for height, width in ((61, 110), (30, 80)):
+        heights_seen = set()
+        for tid in ("c-live", "c-plain", "c-empty"):
+            nav = NavigationState(selected_id=tid)
+            body = _home_body(roots, usage, nav, None, height - 5, width - 4, now, limits=limits, live_index=live_index)
+            plain = [l.plain for l in body]
+            insp_top = next(i for i, l in enumerate(plain) if l.startswith("╭") and "Inspector" in l)
+            chats_top = next(i for i, l in enumerate(plain) if l.startswith("╭") and "Chats" in l)
+            heights_seen.add(chats_top - insp_top)
+        assert len(heights_seen) == 1, f"Inspector height changed across chats at {width}x{height}: {heights_seen}"
+        assert heights_seen == {11}
+
+
+def test_live_usage_refresh_key_rebuilds_once_and_keeps_version(synthetic_t3_dir, monkeypatch):
+    from contextlib import closing
+    from datetime import datetime, timedelta
+
+    from t3_telemetry import cli
+    from t3_telemetry.usage import UsageCache, build_store_usage_report
+
+    args = _live_loop_args(synthetic_t3_dir)
+    now = 0.0
+    started_at = datetime(2026, 11, 24, 12, 0, 0).astimezone()
+    stamps = []
+    steps = [(1, "2"), (2, "r"), (30, None), (60, None)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started_at + timedelta(seconds=now)
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now, key = self.actions.pop(0)
+            return key
+
+    def read_usage(*_):
+        stamps.append(now)
+        with closing(TelemetryStore(args.store, read_only=True)) as store:
+            return build_store_usage_report(store, Clock.now())
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    run_live_loop(args, _clock=lambda: now, _max_iterations=len(steps) + 1,
+                  _live_cls=CaptureLive, _adapter=Adapter(steps), _usage_cache=UsageCache(reader=read_usage))
+
+    # The initial build and the forced `r` rebuild; later polls with unchanged databases reuse it.
+    assert stamps == [0, 2]

@@ -17,14 +17,18 @@ from t3_telemetry.providers import provider_family
 from t3_telemetry.quota_fit import Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaReport, format_quota_cost, format_quota_tokens
 from t3_telemetry.reasoning_report import ReasoningReport
-from t3_telemetry.screen_common import _fit, provider_tabs_title
+from t3_telemetry.screen_common import _fit
 from t3_telemetry.tui import NavigationState
 from t3_telemetry.ui import (
+    page_header,
+    HEADER_SEP,
     PROVIDER_STYLES,
+    ROW_POINTER,
     _PERIOD_COST_STYLE,
     SELECTED_ROW_STYLE,
     boxed,
     format_tokens,
+    header_right_badge,
     magnitude_text,
     renderable_lines,
     section_rule,
@@ -372,7 +376,6 @@ def _window_section_lines(
                 entry.instance_id, entry.pool, compact=True, omit_all=True, account_labels=account_labels
             )
             header = Text(no_wrap=True)
-            header.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
             header.append(label, style="bold")
             if status_note:
                 header.append(f"  ({status_note})", style="dim")
@@ -383,7 +386,7 @@ def _window_section_lines(
                 is_expanded = expanded_model_keys is not None and m_key in expanded_model_keys
                 low = model.confidence == "low"
                 rel = _relative_usd(entry.fit, model) if measure == "usd" else model.relative
-                m_line = Text("▶ " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
+                m_line = Text(f"{ROW_POINTER} " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
                 m_line.append(short_model(model.model), style="dim" if low else "bold")
                 if low:
                     m_line.append(" (low)", style="dim")
@@ -464,7 +467,6 @@ def _window_section_lines(
             entry.instance_id, entry.pool, compact=compact_names, omit_all=True, account_labels=account_labels
         )
         pool_cell = Text(no_wrap=True)
-        pool_cell.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
         pool_cell.append(label, style="bold")
         if status_note:
             pool_cell.append(f"  ({status_note})", style="dim")
@@ -477,7 +479,7 @@ def _window_section_lines(
             is_selected = selected_model_key is not None and m_key == selected_model_key
             is_expanded = expanded_model_keys is not None and m_key in expanded_model_keys
             low = model.confidence == "low"
-            m_name = Text("▶ " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
+            m_name = Text(f"{ROW_POINTER} " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
             m_name.append(short_model(model.model) if compact_names else model.model, style="dim" if low else "")
             if low:
                 m_name.append(" (low)", style="dim")
@@ -600,7 +602,6 @@ def _quota_body(
         if provider_lines:
             note = "all models" if nav.quota_expanded else "confident fits"
             title = Text.assemble(
-                ("● ", PROVIDER_STYLES.get(family, "dim")),
                 (family, f"bold {PROVIDER_STYLES.get(family, 'cyan')}"),
             )
             current_body_len = len(body)
@@ -696,43 +697,27 @@ def quota_frame(
     effort: ReasoningReport | None = None,
 ) -> tuple[Text, Panel]:
     """Render the dedicated Quota overview screen."""
-    inner_height = max(1, height - 4)
+    inner_height = max(1, height - 5)
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
 
-    panel_title = provider_tabs_title(nav)
     win_tag = "Quota" if nav.quota_win == "all" else f"Quota ({_WIN_LABELS[nav.quota_win]})"
-    if panel_title.cell_len + len(win_tag) + 3 <= width - 6:
-        panel_title.append("· ", style="dim")
-        panel_title.append(win_tag, style="bold cyan")
-        panel_title.append(" ")
+    panel_title = Text(f" {win_tag} ", style="bold cyan")
 
     body_panel = Panel(
         Group(*_quota_body(report, nav, inner_height, inner_width, today, refreshing=refreshing, limits=limits, effort=effort)),
         title=panel_title,
         title_align="left",
+        border_style="dim",
         box=box.ROUNDED,
         expand=True,
     )
 
-    suffix = f"{today:%a} {today.day} {today:%b}"
-    parts = [Text("t3-top", style="bold cyan"), Text("Quota", style="bold"), Text(_WIN_LABELS.get(nav.quota_win, nav.quota_win), style="cyan")]
+    right = header_right_badge(today, nav.flash_message)
+    # The active tab already names the page, so the header shows only the window.
+    parts = [Text("t3-top", style="bold cyan"), Text(_WIN_LABELS.get(nav.quota_win, nav.quota_win), style="cyan")]
     if refreshing:
         parts.append(Text("refreshing…", style="dim"))
-    while True:
-        header = Text(no_wrap=True)
-        for i, part in enumerate(parts):
-            if i:
-                header.append("  ·  ", style="dim")
-            header.append_text(part)
-        if header.cell_len + 2 + len(suffix) <= width or len(parts) <= 1:
-            break
-        parts.pop()
-    if header.cell_len + 2 + len(suffix) <= width:
-        header.append(" " * (width - header.cell_len - len(suffix)))
-        header.append(suffix, style="dim")
-    else:
-        header.truncate(width, overflow="ellipsis")
-        header.pad_right(max(0, width - header.cell_len))
+    header = page_header(parts, right, width)
 
     return header, body_panel

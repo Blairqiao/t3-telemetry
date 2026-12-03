@@ -14,7 +14,6 @@ from rich.console import Console
 
 from t3_telemetry.cli import _browser_frame, run_live_loop
 from t3_telemetry.limits import LimitRow
-from t3_telemetry.period_screen import _period_body
 from t3_telemetry.quota_fit import Estimate, Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, format_quota_cost
 from t3_telemetry.quota_screen import (
@@ -221,7 +220,7 @@ def test_quota_cache_sync_and_force(tmp_path: Path):
 def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blocks(width: int):
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
-    nav = NavigationState(quota_view=True)
+    nav = NavigationState(tab="quota")
     limits = [
         LimitRow("antigravity_gemini_main", "antigravity", "Gemini - Main"),
         LimitRow("claudeAgent", "claude", "Claude"),
@@ -234,8 +233,8 @@ def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blo
     assert all(line.cell_len == width - 4 for line in body)
     text = "\n".join(line.plain for line in body)
 
-    # Providers each have their own panels.
-    assert "● Antigravity" in text and "● Claude" in text and "● Codex" in text
+    # Providers each have their own panels with distinct provider shapes.
+    assert "Antigravity" in text and "Claude" in text and "Codex" in text
 
     # Both 5h and weekly sections appear with active-unit capacity, remaining, and relative usage.
     assert "5-hour quota" in text and "Weekly quota" in text
@@ -262,28 +261,28 @@ def test_quota_page_expanded_and_filters():
     report = _sample_report(now)
 
     # Expanded shows low-confidence models and collecting pools; Codex has both 5h and weekly sections in its panel.
-    nav_exp = NavigationState(quota_view=True, quota_expanded=True)
+    nav_exp = NavigationState(tab="quota", quota_expanded=True)
     exp_text = "\n".join(line.plain for line in _quota_body(report, nav_exp, 40, 116, now))
     assert "claude-haiku-5-5" in exp_text and "(low)" in exp_text
     assert "collecting (2/5)" in exp_text
-    assert "● Codex" in exp_text
+    assert "─ Codex " in exp_text
     # Within Codex's panel, both 5h collecting and weekly weak fit are separated
-    codex_panel_section = exp_text.split("● Codex", 1)[1]
+    codex_panel_section = exp_text.split("─ Codex ", 1)[1]
     assert "5-hour quota" in codex_panel_section and "Weekly quota" in codex_panel_section
 
     # Window filter: 5h only vs weekly only.
-    nav_5h = NavigationState(quota_view=True, quota_win="5h")
+    nav_5h = NavigationState(tab="quota", quota_win="5h")
     text_5h = "\n".join(line.plain for line in _quota_body(report, nav_5h, 30, 116, now))
     assert "5-hour quota" in text_5h and "Weekly quota" not in text_5h
     assert "gemini-4-hydrogen" in text_5h and "claude-opus-5-5" not in text_5h
 
-    nav_wk = NavigationState(quota_view=True, quota_win="weekly")
+    nav_wk = NavigationState(tab="quota", quota_win="weekly")
     text_wk = "\n".join(line.plain for line in _quota_body(report, nav_wk, 30, 116, now))
     assert "Weekly quota" in text_wk and "5-hour quota" not in text_wk
     assert "claude-opus-5-5" in text_wk and "gemini-4-hydrogen" not in text_wk
 
     # Provider filter: Claude only.
-    nav_claude = NavigationState(quota_view=True, home_provider="claude")
+    nav_claude = NavigationState(tab="quota", home_provider="claude")
     text_claude = "\n".join(line.plain for line in _quota_body(report, nav_claude, 30, 116, now))
     assert "claude-opus-5-5" in text_claude and "gemini-4-hydrogen" not in text_claude and "Codex" not in text_claude
 
@@ -292,19 +291,21 @@ def test_quota_page_navigation_keys_and_scrolling():
     nav = NavigationState()
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
-    # 5 opens Quota page from Home, Esc closes it.
-    browser.handle_key("5")
-    assert nav.quota_view is True
-    browser.handle_key("d")
+    # 3 opens Quota tab from Overview, Esc returns to Overview.
+    browser.handle_key("3")
+    assert nav.route == "quota"
+    browser.handle_key("v")
     assert nav.quota_win == "5h"
-    browser.handle_key("d")
+    assert nav.flash_message == "Quota window: 5-hour"
+    browser.handle_key("v")
     assert nav.quota_win == "weekly"
-    browser.handle_key("a")
+    browser.handle_key("V")
     assert nav.quota_win == "5h"
-    browser.handle_key("a")
+    browser.handle_key("V")
     assert nav.quota_win == "all"
-    browser.handle_key("2")
-    assert nav.home_provider == "claude" and nav.quota_view is True
+    browser.handle_key("f")
+    assert nav.home_provider == "claude" and nav.route == "quota"
+    assert nav.flash_message == "Provider: Claude"
     browser.handle_key("m")
     assert nav.quota_expanded is True
     browser.handle_key("r")
@@ -315,22 +316,15 @@ def test_quota_page_navigation_keys_and_scrolling():
     browser.handle_key("w")
     assert nav.quota_scroll == 0
     browser.handle_key("ESC")
-    assert nav.quota_view is False
+    assert nav.route == "overview"
 
-    # 5 also toggles closed.
-    browser.handle_key("5")
-    assert nav.quota_view is True
-    browser.handle_key("5")
-    assert nav.quota_view is False
-
-
-def test_period_page_no_longer_shows_quota_box():
-    now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
-    usage = build_store_usage_report(TelemetryStore(":memory:"), now)
-    nav = NavigationState(period="week")
-    text = "\n".join(line.plain for line in _period_body(usage, nav, 40, 116, now))
-    assert "Quota" not in text
-    assert "Providers & models" in text and "Top threads" in text
+    # Tab cycles Overview -> Usage -> Quota -> Overview.
+    browser.handle_key("TAB")
+    assert nav.route == "usage"
+    browser.handle_key("TAB")
+    assert nav.route == "quota"
+    browser.handle_key("TAB")
+    assert nav.route == "overview"
 
 
 def test_live_loop_reads_quota_on_quota_page_and_refreshes(tmp_path: Path):
@@ -357,7 +351,7 @@ def test_live_loop_reads_quota_on_quota_page_and_refreshes(tmp_path: Path):
         def update(self, frame, refresh=True):
             frames.append(_render(frame, 120, 40))
 
-    keys = iter([None, "5", "r", "ESC", "q"])
+    keys = iter([None, "3", "r", "ESC", "q"])
 
     class FakeAdapter(TerminalAdapter):
         def read_key(self, timeout: float):
@@ -374,8 +368,8 @@ def test_live_loop_reads_quota_on_quota_page_and_refreshes(tmp_path: Path):
                          _quota_cache=QuotaCache(reader=read_quota, background=False)) == 0
     assert len(quota_reads) == 2
     assert any("5-hour quota" in frame and "Weekly quota" in frame and "claude-opus-5-5" in frame for frame in frames)
-    # Home footer advertises 5 quota.
-    assert any("5 quota" in frame for frame in frames)
+    # Pinned tab bar advertises 3 Quota.
+    assert any("3 Quota" in frame for frame in frames)
 
 
 def test_quota_pool_entries_filter():
@@ -561,7 +555,7 @@ def test_quota_screen_renders_inline_effort_and_expanded_levels():
     ]
 
     # Compact quota view (quota_expanded=False)
-    nav_compact = NavigationState(quota_view=True, quota_expanded=False)
+    nav_compact = NavigationState(tab="quota", quota_expanded=False)
     body_compact = _quota_body(report, nav_compact, 36, 100, now, limits=limits, effort=effort)
     text_compact = "\n".join(line.plain for line in body_compact)
 
@@ -572,7 +566,7 @@ def test_quota_screen_renders_inline_effort_and_expanded_levels():
 
     # Expanded quota view (quota_expanded=True) shows low-confidence models/pools
     # but does NOT expand effort levels for all models automatically.
-    nav_expanded = NavigationState(quota_view=True, quota_expanded=True)
+    nav_expanded = NavigationState(tab="quota", quota_expanded=True)
     body_expanded = _quota_body(report, nav_expanded, 36, 100, now, limits=limits, effort=effort)
     text_expanded = "\n".join(line.plain for line in body_expanded)
 
@@ -607,7 +601,7 @@ def test_quota_model_selection_and_effort_toggle():
         LimitRow("codex", "codex", "Codex"),
     ]
 
-    nav = NavigationState(quota_view=True)
+    nav = NavigationState(tab="quota")
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
     # Initial render populates model keys and defaults selection to the first model
@@ -616,9 +610,11 @@ def test_quota_model_selection_and_effort_toggle():
     first_key = nav.quota_model_keys[0]
     assert nav.quota_model_key == first_key
 
-    # First model has selection marker ▶
+    # First model has selection marker ▶ and bold cyan highlight
     text = "\n".join(line.plain for line in body)
     assert f"▶ {first_key[3]}" in text
+    sel_line = next(line for line in body if f"▶ {first_key[3]}" in line.plain)
+    assert any("bold cyan" in str(s.style) for s in sel_line.spans)
 
     # Moving down selects second model
     browser.handle_key("s")
@@ -668,14 +664,14 @@ def test_quota_model_selection_and_effort_toggle():
     # Only opus has effort expanded
     assert nav.quota_effort_models == {opus_key}
 
-    # Esc closes quota view and resets selection/expanded effort
+    # Esc returns to overview and resets selection/expanded effort
     browser.handle_key("ESC")
-    assert nav.quota_view is False
+    assert nav.route == "overview"
     assert nav.quota_model_key is None
     assert len(nav.quota_effort_models) == 0
 
 
-def test_quota_tab_switches_provider_panels():
+def test_quota_tab_cycles_top_tabs_and_v_cycles_window():
     now = datetime(2026, 11, 18, 12, tzinfo=timezone.utc)
     report = _sample_report(now)
     effort = _sample_effort_report(now)
@@ -685,45 +681,25 @@ def test_quota_tab_switches_provider_panels():
         LimitRow("codex", "codex", "Codex"),
     ]
 
-    nav = NavigationState(quota_view=True)
+    nav = NavigationState(tab="quota")
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
-    # Initial frame sets up families: Antigravity, Claude, Codex
     _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
     assert nav.quota_panel_families == ["Antigravity", "Claude", "Codex"]
     assert nav.quota_panel_family == "Antigravity"
-    assert nav.quota_model_key == ("antigravity_gemini_main", "gemini", "5h", "gemini-4-hydrogen")
 
-    # TAB does NOT scroll quota_win; it switches to Claude panel
-    browser.handle_key("TAB")
-    assert nav.quota_win == "all"
-    assert nav.quota_panel_family == "Claude"
-    assert nav.quota_model_key == ("claudeAgent", "all", "weekly", "claude-opus-5-5")
-
-    # TAB again switches to Codex panel
-    browser.handle_key("TAB")
-    assert nav.quota_win == "all"
-    assert nav.quota_panel_family == "Codex"
-
-    # TAB wraps back to Antigravity
-    browser.handle_key("TAB")
-    assert nav.quota_panel_family == "Antigravity"
-    assert nav.quota_model_key == ("antigravity_gemini_main", "gemini", "5h", "gemini-4-hydrogen")
-
-    # Shift-Tab (SHIFT_TAB) switches in reverse: Antigravity -> Codex -> Claude -> Antigravity
-    browser.handle_key("SHIFT_TAB")
-    assert nav.quota_panel_family == "Codex"
-    browser.handle_key("SHIFT_TAB")
-    assert nav.quota_panel_family == "Claude"
-    assert nav.quota_model_key == ("claudeAgent", "all", "weekly", "claude-opus-5-5")
-
-    # A and D continue to switch quota_win
-    browser.handle_key("d")
+    # v / V cycle quota window while staying on Quota tab
+    browser.handle_key("v")
     assert nav.quota_win == "5h"
-    _quota_body(report, nav, 36, 100, now, limits=limits, effort=effort)
-    assert nav.quota_win == "5h"
-    browser.handle_key("a")
+    assert nav.route == "quota"
+    browser.handle_key("V")
     assert nav.quota_win == "all"
+
+    # TAB cycles top-level tabs: Quota -> Overview -> Usage -> Quota
+    browser.handle_key("TAB")
+    assert nav.route == "overview"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.route == "quota"
 
 
 @pytest.mark.parametrize("size", [(61, 110), (32, 80), (32, 52)])
@@ -808,7 +784,7 @@ def test_quota_screen_25pct_remaining_both_units_and_partial_pricing(size: tuple
         left={},
     )
     report = QuotaReport(now, 14, [fit, weak_fit], [], [hr], 0)
-    nav = NavigationState(quota_view=True, quota_expanded=True)
+    nav = NavigationState(tab="quota", quota_expanded=True)
     limits = [LimitRow("claudeAgent", "claude", "Claude"), LimitRow("codex", "codex", "Codex")]
 
     tok_text = "\n".join(line.plain for line in _quota_body(report, nav, height - 4, width - 4, now, limits=limits))

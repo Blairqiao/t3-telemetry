@@ -1625,3 +1625,287 @@ def test_store_usage_report_streams_without_retaining_steps_and_bounds_period_ca
     # Accessing .steps lazily loads all steps without breaking callers.
     assert len(report.steps) == MAX_CACHED_PERIODS + 4
     store.close()
+
+
+def test_dashboard_empty_store():
+    from t3_telemetry.store import TelemetryStore
+    from t3_telemetry.usage import HEATMAP_DAYS, build_store_usage_report
+
+    store = TelemetryStore(":memory:")
+    report = build_store_usage_report(store, NOW)
+    dash = report.dashboard(days=14, provider="all")
+    assert dash.days == 14
+    assert dash.provider == "all"
+    assert dash.has_any_usage is False
+    assert dash.today.total_tokens == 0
+    assert dash.today.cache_hit_pct is None
+    assert dash.today.pricing_state == "known"
+    assert dash.last_7d.total_tokens == 0
+    assert dash.last_30d.total_tokens == 0
+    assert dash.models == ()
+    assert len(dash.spans) == 7
+    assert all(s.total_tokens == 0 for s in dash.spans)
+    assert dash.heatmap.days == HEATMAP_DAYS
+    assert len(dash.heatmap.daily_totals) == HEATMAP_DAYS
+    assert dash.heatmap.thresholds == ()
+    assert dash.heatmap.current_streak == 0
+    assert dash.heatmap.longest_streak == 0
+    assert dash.heatmap.busiest_weekday is None
+    assert dash.pace.active_days == 0
+    assert dash.pace.daily_avg_tokens == 0
+    assert dash.pace.daily_avg_usd == 0.0
+    assert dash.pace.busiest_date is None
+    assert dash.pace.cache_hit_pct is None
+    assert dash.pace.subagent_share_pct is None
+    # Invalid days clamps to 14; memoization returns same object.
+    assert report.dashboard(days=999, provider="all") is dash
+    store.close()
+
+
+def test_dashboard_local_dates_kpis_spans_and_memoization(tmp_path):
+    from datetime import date, timedelta
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import USAGE_WINDOWS, build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "dash.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:main", "claude", "m1", model="claude-opus-5-5"),
+        SessionRecord("claude:sub", "claude", "s1", parent_session_key="claude:main", model="claude-opus-5-5"),
+        SessionRecord("codex:main", "codex", "c1", model="gpt-6.1-sol"),
+    ])
+    # NOW is 2026-11-04 20:00 America/Los_Angeles (UTC-8 -> 2026-11-05 04:00Z).
+    # Put one step at 2026-11-04 23:30 local (= 2026-11-05 07:30Z), still local Nov 4!
+    today_late = datetime(2026, 11, 4, 23, 30, tzinfo=ZONE)
+    d3_ago = datetime(2026, 11, 1, 12, 0, tzinfo=ZONE)
+    d10_ago = datetime(2026, 10, 25, 12, 0, tzinfo=ZONE)
+    d25_ago = datetime(2026, 10, 10, 12, 0, tzinfo=ZONE)
+    store.upsert_steps([
+        StepRecord("claude:main", "e1", utc_iso(today_late), input_tokens=1000, cache_read_tokens=3000,
+                   cache_creation_tokens=1000, output_tokens=500),
+        StepRecord("claude:sub", "e2", utc_iso(d3_ago), input_tokens=2000, output_tokens=500),
+        StepRecord("codex:main", "e3", utc_iso(d10_ago), input_tokens=4000, output_tokens=1000),
+        StepRecord("codex:main", "e4", utc_iso(d25_ago), input_tokens=8000, output_tokens=2000),
+    ])
+    report = build_store_usage_report(store, NOW)
+    dash = report.dashboard(days=14, provider="all")
+    assert report.dashboard(days=14, provider="all") is dash
+    assert dash.has_any_usage is True
+
+    # Today includes today_late (local Nov 4): prompt=5000, out=500, total=5500, cache_hit=3000/5000=60%
+    assert dash.today.prompt_tokens == 5000
+    assert dash.today.output_tokens == 500
+    assert dash.today.total_tokens == 5500
+    assert dash.today.prompt_tokens + dash.today.output_tokens == dash.today.total_tokens
+    assert dash.today.cache_hit_pct == pytest.approx(60.0)
+
+    # 7d includes Nov 4 (5500) + Nov 1 (2500) = 8000
+    assert dash.last_7d.total_tokens == 8000
+    assert dash.last_7d.prompt_tokens + dash.last_7d.output_tokens == 8000
+
+    # 30d includes all 4 steps: 5500 + 2500 + 5000 + 10000 = 23000
+    assert dash.last_30d.total_tokens == 23000
+    assert dash.last_30d.prompt_tokens + dash.last_30d.output_tokens == 23000
+
+    # Pace over 14d: active_days=3 (Nov 4, Nov 1, Oct 25), total=13000, subagent=2500
+    assert dash.pace.active_days == 3
+    assert dash.pace.daily_avg_tokens == round(13000 / 3)
+    assert dash.pace.busiest_date == date(2026, 11, 4)
+    assert dash.pace.busiest_tokens == 5500
+    assert dash.pace.subagent_share_pct == pytest.approx(2500 / 13000 * 100.0)
+
+    # Span counts and coverage for all USAGE_WINDOWS
+    expected_span_counts = {7: 7, 14: 7, 30: 8, 90: 8}
+    for w in USAGE_WINDOWS:
+        d_w = report.dashboard(days=w, provider="all")
+        assert len(d_w.spans) == expected_span_counts[w]
+        assert d_w.spans[0].start_date == date(2026, 11, 4) - timedelta(days=w - 1)
+        assert d_w.spans[-1].end_date == date(2026, 11, 4)
+        # Spans are contiguous and oldest-first
+        for prev, nxt in zip(d_w.spans, d_w.spans[1:]):
+            assert prev.end_date + timedelta(days=1) == nxt.start_date
+        if w == 14:
+            assert sum(s.total_tokens for s in d_w.spans) == 13000
+            assert any(s.total_tokens == 0 for s in d_w.spans)
+    store.close()
+
+
+def test_dashboard_heatmap_quartiles_streaks_and_provider_filter(tmp_path):
+    from datetime import date, timedelta
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "hm.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:m", "claude", "m", model="claude-opus-5-5"),
+        SessionRecord("claude:old", "claude", "old", model="claude-sonnet-5-5"),
+        SessionRecord("codex:m", "codex", "x", model="gpt-6.1-sol"),
+    ])
+    # Activity on days ago: 1, 2, 3 (streak of 3 ending yesterday, today is 0 for Claude),
+    # plus a longer streak of 4 days at 20..23 days ago, plus an old sonnet step 100d ago.
+    steps = []
+    for i, (days_ago, toks) in enumerate([(1, 100), (2, 200), (3, 300), (20, 400), (21, 500), (22, 600), (23, 700)]):
+        ts = datetime(2026, 11, 4, 12, 0, tzinfo=ZONE) - timedelta(days=days_ago)
+        steps.append(StepRecord("claude:m", f"c{i}", utc_iso(ts), input_tokens=toks))
+    old_ts = datetime(2026, 11, 4, 12, 0, tzinfo=ZONE) - timedelta(days=100)
+    steps.append(StepRecord("claude:old", "old1", utc_iso(old_ts), input_tokens=50))
+    # Codex active today (so "all" ends streak today of 4, while "claude" ends yesterday of 3).
+    steps.append(StepRecord("codex:m", "x0", utc_iso(datetime(2026, 11, 4, 12, 0, tzinfo=ZONE)), input_tokens=900))
+    store.upsert_steps(steps)
+
+    report = build_store_usage_report(store, NOW)
+
+    # All providers: today active -> current streak = 4 (today + 3 prior days), longest = 4
+    dash_all = report.dashboard(days=14, provider="all")
+    assert dash_all.heatmap.current_streak == 4
+    assert dash_all.heatmap.longest_streak == 4
+    assert len(dash_all.heatmap.thresholds) == 3
+    assert dash_all.heatmap.busiest_weekday is not None
+
+    # Claude only: today is 0, yesterday..3d ago active -> current streak = 3, longest = 4
+    dash_claude = report.dashboard(days=14, provider="claude")
+    assert dash_claude.provider == "claude"
+    assert dash_claude.today.total_tokens == 0
+    assert dash_claude.heatmap.current_streak == 3
+    assert dash_claude.heatmap.longest_streak == 4
+    # Claude models in 14d: claude-opus-5-5 active, claude-sonnet-5-5 inactive lifetime model, no codex model
+    assert [(m.family, m.model, m.active) for m in dash_claude.models] == [
+        ("Claude", "claude-opus-5-5", True),
+        ("Claude", "claude-sonnet-5-5", False),
+    ]
+    assert dash_claude.models[0].share_pct == pytest.approx(100.0)
+    assert dash_claude.models[1].total_tokens == 0
+    store.close()
+
+
+def test_dashboard_unpriced_and_partial_pricing_states(tmp_path):
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "pricing.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:p", "claude", "p", model="claude-opus-5-5"),
+        SessionRecord("codex:u", "codex", "u", model="totally-unknown-model-xyz"),
+    ])
+    ts = utc_iso(datetime(2026, 11, 4, 12, 0, tzinfo=ZONE))
+    store.upsert_steps([
+        StepRecord("claude:p", "s1", ts, input_tokens=1_000_000),
+        StepRecord("codex:u", "s2", ts, input_tokens=500_000),
+    ])
+    report = build_store_usage_report(store, NOW)
+
+    dash_codex = report.dashboard(days=7, provider="codex")
+    assert dash_codex.today.pricing_state == "all_unpriced"
+    assert dash_codex.today.cost_usd == 0.0
+    assert dash_codex.models[0].pricing_state == "all_unpriced"
+
+    dash_all = report.dashboard(days=7, provider="all")
+    assert dash_all.today.pricing_state == "partial"
+    assert dash_all.today.cost_usd > 0.0
+    store.close()
+
+
+def test_activity_heatmap_memoized_and_filtered(tmp_path):
+    from datetime import date, timedelta
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import HEATMAP_DAYS, build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "act_hm.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:m", "claude", "m", model="claude-opus-5-5"),
+        SessionRecord("codex:m", "codex", "x", model="gpt-6.1-sol"),
+    ])
+    store.upsert_steps([
+        StepRecord("claude:m", "c1", utc_iso(datetime(2026, 11, 3, 12, 0, tzinfo=ZONE)), input_tokens=400),
+        StepRecord("claude:m", "c2", utc_iso(datetime(2026, 11, 2, 12, 0, tzinfo=ZONE)), input_tokens=200),
+        StepRecord("codex:m", "x1", utc_iso(datetime(2026, 11, 4, 12, 0, tzinfo=ZONE)), input_tokens=900),
+    ])
+    report = build_store_usage_report(store, NOW)
+
+    hm_all = report.activity_heatmap("all", NOW)
+    assert report.activity_heatmap("all", NOW) is hm_all
+    assert hm_all.days == HEATMAP_DAYS
+    assert hm_all.end_date == date(2026, 11, 4)
+    assert len(hm_all.daily_totals) == HEATMAP_DAYS
+    assert hm_all.current_streak == 3
+    assert hm_all.longest_streak == 3
+    assert len(hm_all.thresholds) == 3
+
+    hm_claude = report.activity_heatmap("claude", NOW, days=14)
+    assert hm_claude.days == 14
+    assert len(hm_claude.daily_totals) == 14
+    assert hm_claude.current_streak == 2  # Nov 3 + Nov 2 (today is 0)
+    assert hm_claude.longest_streak == 2
+    assert hm_claude.daily_totals[-1] == (date(2026, 11, 4), 0)
+
+    hm_agy = report.activity_heatmap("antigravity", NOW)
+    assert hm_agy.current_streak == 0
+    assert hm_agy.longest_streak == 0
+    assert hm_agy.thresholds == ()
+    assert hm_agy.busiest_weekday is None
+    store.close()
+
+
+def test_pace_highlights_for_calendar_rolling_empty_and_unpriced(tmp_path):
+    from datetime import date, timedelta
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "pace.sqlite")
+    store.upsert_sessions([
+        SessionRecord("claude:main", "claude", "m1", model="claude-opus-5-5"),
+        SessionRecord("claude:sub", "claude", "s1", parent_session_key="claude:main", model="claude-opus-5-5"),
+        SessionRecord("codex:unp", "codex", "u1", model="totally-unknown-model-xyz"),
+    ])
+    # NOW is Wed 2026-11-04 20:00 America/Los_Angeles.
+    # Add two hours today (10:00 and 18:00), plus Mon Nov 2, plus a future bucket today at 22:00.
+    store.upsert_steps([
+        StepRecord("claude:main", "t1", utc_iso(datetime(2026, 11, 4, 10, 0, tzinfo=ZONE)),
+                   input_tokens=1000, cache_read_tokens=3000, output_tokens=500),
+        StepRecord("claude:sub", "t2", utc_iso(datetime(2026, 11, 4, 18, 0, tzinfo=ZONE)),
+                   input_tokens=500, output_tokens=500),
+        StepRecord("claude:main", "t_future", utc_iso(datetime(2026, 11, 4, 22, 0, tzinfo=ZONE)),
+                   input_tokens=99_000),
+        StepRecord("claude:main", "w1", utc_iso(datetime(2026, 11, 2, 12, 0, tzinfo=ZONE)),
+                   input_tokens=10_000, cache_read_tokens=10_000, output_tokens=1_000),
+        StepRecord("codex:unp", "u1", utc_iso(datetime(2026, 10, 20, 12, 0, tzinfo=ZONE)),
+                   input_tokens=5_000),
+    ])
+    report = build_store_usage_report(store, NOW)
+
+    # Today (hourly buckets grouped by local date, future 22:00 capped at NOW 20:00)
+    today_p = report.period("today", 0, "claude")
+    pace_today = report.pace_highlights(today_p, NOW)
+    assert pace_today.window_label == "Today"
+    assert pace_today.window_days == 1
+    assert pace_today.active_days == 1
+    assert pace_today.daily_avg_tokens == 5500  # 4500 + 1000, excludes 99_000 future hour
+    assert pace_today.busiest_date == date(2026, 11, 4)
+    assert pace_today.busiest_tokens == 5500
+    assert pace_today.subagent_share_pct == pytest.approx(1000 / 5500 * 100.0)
+
+    # This week (Mon..Wed elapsed = 3 days; Mon 21_000 + Wed 5500 + 99_000 because Wed midnight <= NOW)
+    week_p = report.period("week", 0, "claude")
+    pace_week = report.pace_highlights(week_p, NOW)
+    assert pace_week.window_label == "This week"
+    assert pace_week.window_days == 3  # Mon, Tue, Wed (Thu..Sun are future)
+    assert pace_week.active_days == 2  # Mon and Wed
+
+    # Rolling 30d for unpriced codex model
+    rolling_codex = report.period("30d", 0, "codex")
+    pace_codex = report.pace_highlights(rolling_codex, NOW)
+    assert pace_codex.window_label == "Last 30d"
+    assert pace_codex.active_days == 1
+    assert pace_codex.daily_avg_tokens == 5000
+    assert pace_codex.daily_avg_usd == 0.0
+    assert pace_codex.busiest_date == date(2026, 10, 20)
+
+    # Empty provider period
+    empty_p = report.period("week", 0, "antigravity")
+    pace_empty = report.pace_highlights(empty_p, NOW)
+    assert pace_empty.active_days == 0
+    assert pace_empty.daily_avg_tokens == 0
+    assert pace_empty.daily_avg_usd == 0.0
+    assert pace_empty.busiest_date is None
+    assert pace_empty.cache_hit_pct is None
+    assert pace_empty.subagent_share_pct is None
+    store.close()

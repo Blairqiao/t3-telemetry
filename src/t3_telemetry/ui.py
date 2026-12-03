@@ -20,26 +20,23 @@ from rich.text import Text
 from t3_telemetry.reasoning import display_reasoning_level, split_model_reasoning
 
 from t3_telemetry.activity import (
-    DETAIL_FIELD_LABELS,
-    PRIMARY_FIELDS,
-    TOOL_VERBS,
     ActivityEntry,
     build_activity_entries,
-    neutralize,
 )
 from t3_telemetry.cache_cost import CacheEstimate, format_session_cache_lines
 from t3_telemetry.insights import Kpi, _usd as format_usd, headline, kind_values, kpis, share_label
 from t3_telemetry.limits import FETCHING_NOTE, WINDOW, LimitRow
 from t3_telemetry.live_activity import LiveActivity
-from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary, ToolCallDetail, TurnItem
+from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary
 from t3_telemetry.prices import KINDS, CostBreakdown
 from t3_telemetry.providers import family_label, provider_key
 from t3_telemetry.tui import window_start
 from t3_telemetry.usage import PROVIDER_ORDER, SCOPE_ORDER, ModelUsage, PeriodUsage, TokenBreakdown, UsageStats, cache_hit_pct, node_cost, pricing_state, stats_for_node, step_usd, turn_cost
 
 
-# Focused selection: standardized bold cyan matching focused borders, tabs, and the ▶ marker.
+# Focused selection: crisp bold cyan row highlight + triangular pointer.
 SELECTED_ROW_STYLE = "bold cyan"
+ROW_POINTER = "▶"
 
 
 def get_status_style(status: str | None) -> str:
@@ -932,7 +929,7 @@ def build_period_model_table(
         is_selected = selected is not None and row.key == selected
         name = Text(row.label, style=row.style)
         if selected is not None:
-            name = Text.assemble(("▶ " if is_selected else "  ", "bold cyan"), name)
+            name = Text.assemble((f"{ROW_POINTER} " if is_selected else "  ", "bold cyan"), name)
         if row.usage is None:
             table.add_row(name)
             continue
@@ -2164,10 +2161,10 @@ def tab_title(tabs: Sequence[tuple[str, str]], active: str) -> Text:
     return title
 
 
-def renderable_lines(renderable: Any, width: int) -> list[Text]:
-    """Render any Rich renderable at `width` into styled Text lines, each padded/truncated to exactly width, no_wrap=True."""
-    console = Console(width=width, force_terminal=True, color_system="truecolor", record=False)
-    lines = console.render_lines(renderable, console.options.update(width=width, height=None), pad=True)
+def renderable_lines(renderable: Any, width: int, height: int | None = None) -> list[Text]:
+    """Render any Rich renderable at `width` (and optional `height`) into styled Text lines."""
+    console = Console(width=width, height=height or 25, force_terminal=True, color_system="truecolor", record=False)
+    lines = console.render_lines(renderable, console.options.update(width=width, height=height), pad=True)
     out: list[Text] = []
     for line in lines:
         t = Text(no_wrap=True)
@@ -2314,7 +2311,7 @@ def usage_card_lines(
     """Usage card for period summaries (6 lines, boxed): Mix then total, then sparkline."""
     iw = max(0, width - 4)
 
-    title_str = f"▶ {title}" if selected else title
+    title_str = f"{ROW_POINTER} {title}" if selected else title
     if selected and focused:
         title_style = "bold cyan"
     elif selected:
@@ -2369,7 +2366,7 @@ def usage_row_line(
     """Compact usage row for narrow layouts."""
     line = Text()
     pointer_style = "bold cyan" if focused else "dim"
-    line.append("▶ " if pointed else "  ", style=pointer_style)
+    line.append(f"{ROW_POINTER} " if pointed else "  ", style=pointer_style)
     line.append(label.ljust(11))
 
     if stats is not None:
@@ -2447,10 +2444,62 @@ def _inspector_breakdown_lines(tokens, cost, measure: str, width: int) -> list[T
 HEADER_SEP = "  ·  "
 
 
-def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: str, width: int, now: datetime) -> Text:
-    """Render the session identity strip with its date at the right edge."""
+def inset_header(line: Text) -> Text:
+    """Pad a header built for ``width - 2`` with one space each side, so it lines up
+    with the tab bar below (which starts one column in and keeps a trailing space)."""
+    out = Text(" ", no_wrap=True)
+    out.append_text(line)
+    out.append(" ")
+    return out
+
+
+def page_header(parts: list[Text], right: Text, width: int) -> Text:
+    """Join ``parts`` with HEADER_SEP, dropping trailing parts until they fit beside the
+    right badge, then inset the line by one column each side."""
+    inner = max(0, width - 2)
+    parts = list(parts)
+    while True:
+        header = Text(no_wrap=True)
+        for i, part in enumerate(parts):
+            if i:
+                header.append(HEADER_SEP, style="dim")
+            header.append_text(part)
+        if header.cell_len + 2 + right.cell_len <= inner or len(parts) <= 1:
+            break
+        parts.pop()
+    if header.cell_len + 2 + right.cell_len <= inner:
+        header.append(" " * (inner - header.cell_len - right.cell_len))
+        header.append_text(right)
+    else:
+        header.truncate(inner, overflow="ellipsis")
+        header.pad_right(max(0, inner - header.cell_len))
+    return inset_header(header)
+
+
+def header_right_badge(now: datetime, flash_message: str | None = None) -> Text:
+    """Right-aligned header badge: flash toast when active, otherwise dim local date."""
+    if flash_message:
+        msg = flash_message.strip()
+        if msg.startswith("⚠"):
+            return Text(msg, style="bold yellow")
+        if msg.startswith("!"):
+            return Text(f"⚠ {msg[1:].strip()}", style="bold yellow")
+        return Text(f"✓ {msg}", style=f"bold {CHART_AQUA}")
+    return Text(f"{now.strftime('%a')} {now.day} {now.strftime('%b')}", style="dim")
+
+
+def session_header(
+    node: ThreadTelemetryNode,
+    crumbs: Sequence[str],
+    measure: str,
+    width: int,
+    now: datetime,
+    *,
+    flash_message: str | None = None,
+) -> Text:
+    """Render the session identity strip with its flash toast or date at the right edge."""
     width = max(0, width)
-    date = Text(f"{now.strftime('%a')} {now.day} {now.strftime('%b')}", style="dim")
+    right = header_right_badge(now, flash_message)
     crumb = Text(" › ".join(crumbs))
     status = Text((node.status or "").upper(), style=get_status_style(node.status) or "bold")
     total = Text("Total ", style="bold")
@@ -2471,7 +2520,7 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
     prefix = Text("t3-top", style="bold cyan")
     optional = [status] + ([running_subs] if running_subs.plain else []) + [total, pill]
     def size() -> int:
-        parts = [prefix] + ([crumb] if crumb.plain else []) + [part for part in optional if part.plain] + [date]
+        parts = [prefix] + ([crumb] if crumb.plain else []) + [part for part in optional if part.plain] + [right]
         return sum(part.cell_len for part in parts) + max(0, len(parts) - 1) * len(HEADER_SEP)
     while size() > width and optional:
         optional.pop()
@@ -2480,7 +2529,6 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
         if available < 2:
             crumb = Text("")
         else:
-            from rich.cells import cell_len
             tail = crumb.plain
             while tail and cell_len("… " + tail) > available:
                 tail = tail[1:]
@@ -2491,64 +2539,12 @@ def session_header(node: ThreadTelemetryNode, crumbs: Sequence[str], measure: st
         if result.plain:
             result.append(HEADER_SEP, style="dim")
         result.append_text(part)
-    if result.cell_len + date.cell_len + 1 <= width:
-        result.append(" " * (width - result.cell_len - date.cell_len))
-        result.append_text(date)
+    if result.cell_len + right.cell_len + 1 <= width:
+        result.append(" " * (width - result.cell_len - right.cell_len))
+        result.append_text(right)
     result.truncate(width, overflow="crop")
     result.pad_right(max(0, width - result.cell_len))
     return result
-
-
-ACTIVITY_KIND_LABELS = {"provider_turn": "Provider turn", "model_step": "Model step", "subagent_launch": "Subagent launch"}
-
-
-def activity_preview_lines(entry: ActivityEntry | None, measure: str, width: int, height: int,
-                           *, model: str | None = None, family: str | None = None) -> list[Text]:
-    """Inspector for the selected activity: identity, then the one-bar usage breakdown, then tools.
-
-    The usage block is the same bar, total line and legend as the Overview and
-    Subagents Inspectors.
-    """
-    iw = max(0, width - 4)
-    if entry is None:
-        return boxed([Text("Nothing selected", style="dim italic")], width, title="Inspector", height=height)
-    title = Text(entry.title, style="bold", no_wrap=True)
-    title.truncate(iw, overflow="ellipsis")
-    step = entry.detail
-    content = [title]
-    step_model = (step.model if step is not None else None) or model
-    if step_model and not entry.is_launch:
-        content.append(model_provider_line(step_model, family))
-    info = Text(ACTIVITY_KIND_LABELS.get(entry.kind, entry.kind.replace("_", " ").capitalize()), style="dim")
-    if entry.status:
-        info.append(" · ", style="dim")
-        info.append(entry.status.upper(), style=get_status_style(entry.status) or "bold")
-    if not entry.is_launch:
-        info.append(" · " + format_duration(entry.duration_seconds), style="dim")
-    info.no_wrap = True
-    info.truncate(iw, overflow="ellipsis")
-    content.append(info)
-    if step is None or entry.usage_status == "unavailable" or entry.total_tokens is None:
-        msg = "usage unavailable (not recorded; not zero)" if entry.usage_status == "unavailable" else "No token usage"
-        content.append(Text(msg, style="dim"))
-    else:
-        if entry.usage_provenance == "cumulative_fallback":
-            content.append(Text("~ cumulative fallback (may include earlier turns)", style="yellow"))
-        elif entry.usage_status == "partial":
-            content.append(Text("~ partial usage recorded", style="yellow"))
-        tokens = TokenBreakdown(step.input_tokens, step.cache_read_tokens, step.cache_creation_tokens, step.output_tokens)
-        content.extend(_inspector_breakdown_lines(tokens, step_usd(step_model, step), measure, iw))
-    tools = step.tool_calls if step else []
-    remaining = max(0, height - 2 - len(content) - 1)
-    if tools and remaining:
-        content.append(Text(""))
-        shown = min(len(tools), remaining)
-        if len(tools) > remaining:
-            shown = remaining - 1
-        content.extend(Text("• " + name) for name in tools[:shown])
-        if len(tools) > shown:
-            content.append(Text(f"+{len(tools) - shown} more", style="dim"))
-    return boxed(content, width, title="Inspector", height=height)
 
 
 def subagent_inspector_lines(child: ThreadTelemetryNode | None, measure: str, width: int, height: int) -> list[Text]:
@@ -2671,57 +2667,46 @@ def inspector_lines(
     live_activity: LiveActivity | None = None,
     turn: TurnSummary | None = None,
 ) -> list[Text]:
-    """Render the Inspector at its content height, up to the available rows."""
+    """Render the Inspector at a fixed height so navigating chats never resizes the layout."""
+    del created_at, turn
     iw = max(0, width - 4)
     content: list[Text] = []
 
-    # 1. title, bold, truncated
+    # 1. Title (bold, 1 line, truncated)
     line1 = Text(title, style="bold")
     line1.no_wrap = True
     line1.truncate(iw, overflow="ellipsis")
     content.append(line1)
 
-    # 2. Model, provider family, and reasoning level, on one row when it fits.
+    # 2. Model + provider shape + inline reasoning, strictly 1 line
     line2 = model_provider_line(model, family)
     line2.no_wrap = True
-    reasoning_row: Text | None = reasoning_line(model, reasoning)
-    if line2.cell_len + 3 + reasoning_row.cell_len <= iw:
-        line2.append(" · ", style="dim")
-        line2.append_text(reasoning_row)
-        reasoning_row = None
+    line2.append(" · ", style="dim")
+    line2.append_text(reasoning_line(model, reasoning))
+    line2.truncate(iw, overflow="ellipsis")
     content.append(line2)
-    if reasoning_row is not None:
-        content.append(reasoning_row)
 
-    metadata = Text(no_wrap=True)
-    if created_at:
-        try:
-            dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
-            metadata.append(f"created {dt:%b %d} · ", style="dim")
-        except (ValueError, TypeError):
-            pass
-    last_ts = getattr(usage, "last_ts", None)
-    if last_active and last_ts is None:
-        try:
-            last_ts = datetime.fromisoformat(last_active)
-        except ValueError:
-            pass
-    running = status == "running"
-    ago = "now" if running else format_ago(last_ts, now)
-    metadata.append(f"active {ago}", style=CHART_AQUA if running else "dim")
-    if usage is not None:
-        steps = getattr(usage, "steps", 0) or 0
-        metadata.append(f" · steps {steps:,}", style="dim")
-    content.append(metadata)
-
-    if turn is not None:
-        turn_row = turn_summary_line(turn, now)
-        turn_row.truncate(iw, overflow="ellipsis")
-        content.append(turn_row)
-
-    if live_activity is not None:
+    # 3. Single status/activity line
+    if status == "running" and live_activity is not None:
         content.append(live_status_line(live_activity, status, now, iw))
+    else:
+        metadata = Text(no_wrap=True)
+        last_ts = getattr(usage, "last_ts", None)
+        if last_active and last_ts is None:
+            try:
+                last_ts = datetime.fromisoformat(last_active)
+            except ValueError:
+                pass
+        running = status == "running"
+        ago = "now" if running else format_ago(last_ts, now)
+        metadata.append(f"active {ago}", style=CHART_AQUA if running else "dim")
+        if usage is not None:
+            steps = getattr(usage, "steps", 0) or 0
+            metadata.append(f" · {steps:,} steps", style="dim")
+        metadata.truncate(iw, overflow="ellipsis")
+        content.append(metadata)
 
+    # 4. Cache line (1 line, truncated) only when cache_estimate is warm/cooling/cold
     if cache_estimate is not None and cache_estimate.status != "unknown":
         cache_lines = format_session_cache_lines(cache_estimate, iw)
         if cache_lines:
@@ -2730,6 +2715,7 @@ def inspector_lines(
             cline.truncate(iw, overflow="ellipsis")
             content.append(cline)
 
+    # 5. Usage breakdown
     if usage is None:
         content.append(Text("No usage recorded", style="italic dim"))
     else:
@@ -2737,63 +2723,8 @@ def inspector_lines(
         cost = getattr(usage, "cost", None) or CostBreakdown()
         content.extend(_inspector_breakdown_lines(tokens, cost, measure, iw))
 
-    # Short Inspectors give up the reasoning and created/steps rows before any usage
-    # category, so all four kinds stay visible when the live line takes a row.
-    for optional in (reasoning_row, metadata):
-        if optional is None:
-            continue
-        if len(content) + 2 <= height:
-            break
-        content = [row for row in content if row is not optional]
-
-    return boxed(content, width, title="Inspector", note="lifetime", height=min(height, len(content) + 2))
-
-
-ORDERED_TIMELINE_KINDS = [
-    ("run", "command", "commands"),
-    ("edit", "edit", "edits"),
-    ("tool", "tool", "tools"),
-    ("search", "search", "searches"),
-    ("subagent", "subagent", "subagents"),
-    ("think", "thinking", "thinking"),
-    ("error", "error", "errors"),
-    ("compact", "compaction", "compactions"),
-]
-
-
-TIMELINE_DURATION_GAP = 4
-# Durations right-align in a fixed column ("59m59s"), so every row's text stops at the same place.
-TIMELINE_DURATION_COL = 6
-
-TIMELINE_BADGES: dict[str, tuple[str, str]] = {
-    "run": ("Run", "bold green"),
-    "edit": ("Edit", "bold magenta"),
-    "read": ("Read", "bold blue"),
-    "think": ("Think", "bold cyan"),
-    "search": ("Search", "bold yellow"),
-    "tool": ("Tool", "bold"),
-    "subagent": ("Task", "bold cyan"),
-    "error": ("Error", "bold red"),
-    "compact": ("Compact", "bold dim"),
-}
-
-TOOL_CALL_BADGES: dict[str, tuple[str, str]] = {
-    "run_command": ("Run", "bold green"),
-    "view_file": ("Read", "bold blue"),
-    "read_file": ("Read", "bold blue"),
-    "write_to_file": ("Edit", "bold magenta"),
-    "write_file": ("Edit", "bold magenta"),
-    "replace_file_content": ("Edit", "bold magenta"),
-    "multi_replace_file_content": ("Edit", "bold magenta"),
-    "edit_file": ("Edit", "bold magenta"),
-    "list_dir": ("Read", "bold blue"),
-    "grep_search": ("Search", "bold yellow"),
-    "find_by_name": ("Search", "bold yellow"),
-    "search_web": ("Search", "bold yellow"),
-    "invoke_subagent": ("Task", "bold cyan"),
-    "send_message": ("Task", "bold cyan"),
-    "manage_task": ("Task", "bold cyan"),
-}
+    content = content[: max(0, height - 2)]
+    return boxed(content, width, title="Inspector", note="lifetime", height=height)
 
 
 def wrap_cells(text: str, width: int) -> list[str]:
@@ -2850,713 +2781,6 @@ def wrap_cells(text: str, width: int) -> list[str]:
         if cur_line:
             out.append(cur_line)
     return out
-
-
-def _wrap_plain(text: str, width: int) -> list[str]:
-    """Hard-wrap recorded text (newlines kept) into lines of at most ``width`` cells."""
-    return wrap_cells(text, width)
-
-
-def _timeline_item_line(item: TurnItem, width: int, wrap: bool = False) -> Text | list[Text]:
-    clean = lambda value: neutralize(str(value), single_line=True)
-    kind = item.kind.lower()
-    badge, badge_style = TIMELINE_BADGES.get(kind, (clean(item.kind).capitalize(), "bold"))
-
-    if item.kind == "think":
-        text = clean(item.text) if item.text else ""
-    else:
-        text = clean(item.text) if item.text else ""
-        if item.truncated and not text.endswith("…"):
-            text += "…"
-
-    dur_str = ""
-    if item.duration_seconds is not None and item.duration_seconds > 0:
-        dur_str = format_duration(item.duration_seconds)
-    dur_len = len(dur_str)
-
-    is_running = item.status == "running"
-    running_tag = " (running)" if is_running else ""
-    running_len = len(running_tag)
-
-    badge_str = f"[{badge}]"
-    prefix = f"{badge_str} " if (text or is_running or dur_len > 0) else badge_str
-    prefix_len = cell_len(prefix)
-
-    min_gap = TIMELINE_DURATION_GAP if dur_len > 0 else 0
-    avail_width = width - max(dur_len, TIMELINE_DURATION_COL) - min_gap if dur_len > 0 else width
-    max_text_len = max(0, avail_width - prefix_len - running_len)
-
-    if not wrap:
-        fitted_text = Text(text)
-        fitted_text.truncate(max_text_len, overflow="ellipsis")
-        text = fitted_text.plain
-
-        current_left_len = prefix_len + fitted_text.cell_len + running_len
-        line = Text(badge_str, style=badge_style)
-        if text or is_running or dur_len > 0:
-            line.append(" ")
-        if text:
-            line.append(text)
-        if is_running:
-            line.append(running_tag, style="yellow")
-        if dur_len > 0:
-            pad_len = max(min_gap, width - current_left_len - dur_len)
-            line.append(" " * pad_len)
-            line.append(dur_str)
-        return line
-
-    if cell_len(text) <= max_text_len:
-        current_left_len = prefix_len + cell_len(text) + running_len
-        line = Text(badge_str, style=badge_style)
-        if text or is_running or dur_len > 0:
-            line.append(" ")
-        if text:
-            line.append(text)
-        if is_running:
-            line.append(running_tag, style="yellow")
-        if dur_len > 0:
-            pad_len = max(min_gap, width - current_left_len - dur_len)
-            line.append(" " * pad_len)
-            line.append(dur_str)
-        return [line]
-
-    words = text.split(" ")
-    chunk0 = ""
-    cur_len = 0
-    rem_words = []
-    for idx, w in enumerate(words):
-        w_len = cell_len(w)
-        if not chunk0:
-            if w_len > max_text_len:
-                for ch in w:
-                    if cell_len(chunk0) + cell_len(ch) <= max_text_len:
-                        chunk0 += ch
-                    else:
-                        break
-                rem_w = w[len(chunk0) :]
-                rem_words = [rem_w] + words[idx + 1 :]
-                break
-            else:
-                chunk0 = w
-                cur_len = w_len
-        elif cur_len + 1 + w_len <= max_text_len:
-            chunk0 += " " + w
-            cur_len += 1 + w_len
-        else:
-            rem_words = words[idx:]
-            break
-
-    line1 = Text(badge_str, style=badge_style)
-    if chunk0 or is_running or dur_len > 0:
-        line1.append(" ")
-    if chunk0:
-        line1.append(chunk0)
-    if is_running:
-        line1.append(running_tag, style="yellow")
-    if dur_len > 0:
-        cur_left = prefix_len + cell_len(chunk0) + running_len
-        pad_len = max(min_gap, width - cur_left - dur_len)
-        line1.append(" " * pad_len)
-        line1.append(dur_str)
-
-    res = [line1]
-    rem_text = " ".join(rem_words).strip()
-    if rem_text:
-        avail_cont = max(1, width - 2)
-        for chunk in wrap_cells(rem_text, avail_cont):
-            cont_line = Text("  ")
-            cont_line.append(chunk)
-            res.append(cont_line)
-    return res
-
-
-TIMELINE_TEXT_LABELS = {
-    "run": "Command",
-    "edit": "Edit",
-    "tool": "Tool call",
-    "search": "Search",
-    "subagent": "Task",
-    "think": "Thinking",
-    "error": "Error",
-    "compact": "Compaction",
-}
-
-
-def _full_text_lines(text: str, truncated: bool) -> list[Text]:
-    """Recorded text in full, newlines kept; Rich wraps long lines to the page width."""
-    lines = [Text(line) for line in neutralize(text).rstrip().splitlines()] or [Text("")]
-    if truncated:
-        lines.append(Text("… recorded text was cut at the retention limit", style="dim"))
-    return lines
-
-
-def _timeline_item_detail(item: TurnItem, width: int) -> list[Text]:
-    clean = lambda value: neutralize(str(value), single_line=True)
-    header = f"{clean(item.kind)} · {clean(item.status)}"
-    if item.duration_seconds:
-        header += f" · {format_duration(item.duration_seconds)}"
-    if item.started_at:
-        span = clean(format_clock(item.started_at))
-        if item.completed_at:
-            span += f"–{clean(format_clock(item.completed_at))}"
-        header += f" · {span}"
-    lines = [Text(header, style="bold")]
-    lines.append(section_rule(TIMELINE_TEXT_LABELS.get(item.kind, "Recorded text"), width))
-    if item.text and item.kind != "think":
-        lines.extend(_full_text_lines(item.text, item.truncated))
-    else:
-        lines.append(Text("No text recorded for this action.", style="dim"))
-    return lines
-
-
-def _tool_detail_page(detail: ToolCallDetail | None, text: str, width: int) -> list[Text]:
-    if detail is None:  # the thinking summary line of a model step
-        return [Text("Thinking", style="bold"), section_rule("Recorded", width), Text(text)]
-    lines = [Text(neutralize(TOOL_VERBS.get(detail.name, detail.name), single_line=True), style="bold")]
-    recorded = [(key, label) for key, label in DETAIL_FIELD_LABELS if detail.fields.get(key)]
-    if not recorded:
-        lines.append(section_rule("Recorded", width))
-        lines.append(Text("details unavailable (no fields recorded)", style="dim"))
-    for key, label in recorded:
-        lines.append(section_rule(label, width))
-        lines.extend(_full_text_lines(detail.fields[key], key in detail.truncated))
-    lines.append(section_rule("Details", width))
-    lines.append(Text(f"Tool: {neutralize(detail.name, single_line=True)}", style="dim"))
-    return lines
-
-
-@dataclass(slots=True)
-class ActionsView:
-    """Selection state for the 'What it did' execution timeline.
-
-    Contract for Task 1 and Task 2:
-    Inputs:
-      - ``selected``: index of the currently selected action item.
-      - ``scroll``: first visible item index for windowed views (defaults to 0).
-      - ``rows``: item budget (if >= count, all items are displayed without windowing).
-      - ``focused``: whether the selection highlight should be rendered with SELECTED_ROW_STYLE.
-    Outputs populated during rendering:
-      - ``count``: total number of action items in this turn.
-      - ``selected``: clamped selection index.
-      - ``selected_line``: line offset of the selected action within the rendered lines.
-      - ``selected_height``: number of rendered lines occupied by the selected action.
-      - ``range_label``: range text (e.g. "1–8 of 35") or "" when all items are shown.
-      - ``item_line_offsets``: line offsets in rendered lines where each action item begins.
-    """
-
-    selected: int = 0
-    scroll: int = 0
-    rows: int = 10
-    focused: bool = True
-    count: int = 0
-    selected_line: int | None = None
-    selected_height: int = 0
-    range_label: str = ""
-    item_line_offsets: list[int] = field(default_factory=list)
-
-
-def _action_items(step: ModelStep, width: int, wrap: bool = False) -> tuple[str | None, list[tuple[Any, Any]]]:
-    """Counts summary plus (one-line row or list of rows, full-detail page builder) per action item."""
-    if step.timeline:
-        kind_counts: dict[str, int] = {}
-        for item in step.timeline:
-            kind_counts[item.kind] = kind_counts.get(item.kind, 0) + 1
-        counts_parts: list[str] = []
-        for kind, singular, plural in ORDERED_TIMELINE_KINDS:
-            c = kind_counts.get(kind, 0)
-            if c > 0:
-                counts_parts.append(f"{c} {singular if c == 1 else plural}")
-        known = {k for k, _, _ in ORDERED_TIMELINE_KINDS}
-        counts_parts.extend(f"{c} {kind}" for kind, c in kind_counts.items() if kind not in known and c > 0)
-        items = [
-            (_timeline_item_line(item, width, wrap=wrap), (lambda w, it=item: _timeline_item_detail(it, w)))
-            for item in step.timeline
-        ]
-        return (" · ".join(counts_parts) or None), items
-
-    if step.activity_kind == "model_step" and (step.tool_details or step.tool_calls):
-        tool_names = [d.name for d in step.tool_details] if step.tool_details else list(step.tool_calls)
-        counts: dict[str, int] = {}
-        for name in tool_names:
-            counts[name] = counts.get(name, 0) + 1
-        entries: list[tuple[ToolCallDetail | None, str, str, str]] = []  # detail, badge, badge_style, target
-        details = step.tool_details or [ToolCallDetail(name=name) for name in step.tool_calls]
-        for d in details:
-            b_name, b_style = TOOL_CALL_BADGES.get(
-                d.name, (neutralize(TOOL_VERBS.get(d.name, d.name), single_line=True), "bold")
-            )
-            target = ""
-            for key in PRIMARY_FIELDS:
-                val = d.fields.get(key)
-                if val:
-                    suffix = "…" if key in d.truncated else ""
-                    target = f"{neutralize(val, single_line=True)}{suffix}"
-                    break
-            if not target:
-                target = "details unavailable"
-            entries.append((d, b_name, b_style, target))
-
-        def collapsed(b_name: str, b_style: str, target: str) -> Text | list[Text]:
-            if not wrap:
-                line = Text(f"[{b_name}]", style=b_style)
-                line.append(f" {target}")
-                line.truncate(width, overflow="ellipsis")
-                return line
-
-            badge_str = f"[{b_name}]"
-            prefix = f"{badge_str} "
-            prefix_len = cell_len(prefix)
-            avail_1 = max(0, width - prefix_len)
-
-            if cell_len(target) <= avail_1:
-                line = Text(badge_str, style=b_style)
-                line.append(f" {target}")
-                return [line]
-
-            words = target.split(" ")
-            chunk0 = ""
-            cur_len = 0
-            rem_words = []
-            for idx, w in enumerate(words):
-                w_len = cell_len(w)
-                if not chunk0:
-                    if w_len > avail_1:
-                        for ch in w:
-                            if cell_len(chunk0) + cell_len(ch) <= avail_1:
-                                chunk0 += ch
-                            else:
-                                break
-                        rem_w = w[len(chunk0) :]
-                        rem_words = [rem_w] + words[idx + 1 :]
-                        break
-                    else:
-                        chunk0 = w
-                        cur_len = w_len
-                elif cur_len + 1 + w_len <= avail_1:
-                    chunk0 += " " + w
-                    cur_len += 1 + w_len
-                else:
-                    rem_words = words[idx:]
-                    break
-
-            line1 = Text(badge_str, style=b_style)
-            line1.append(" ")
-            line1.append(chunk0)
-            res = [line1]
-
-            rem_text = " ".join(rem_words).strip()
-            if rem_text:
-                avail_cont = max(1, width - 2)
-                for chunk in wrap_cells(rem_text, avail_cont):
-                    cont_line = Text("  ")
-                    cont_line.append(chunk)
-                    res.append(cont_line)
-            return res
-
-        items = [
-            (
-                collapsed(b_name, b_style, target),
-                (lambda w, d=d, b=b_name, t=target: _tool_detail_page(d, f"{b} · {t}", w)),
-            )
-            for d, b_name, b_style, target in entries
-        ]
-        summary = " · ".join(f"{count} {TOOL_VERBS.get(name, name)}" for name, count in counts.items())
-        return (summary or None), items
-
-    return None, []
-
-
-def build_action_detail_lines(step: ModelStep | None, index: int, width: int = 80) -> list[Text] | None:
-    """Full page for one 'What it did' item, or None when that item no longer exists."""
-    if step is None:
-        return None
-    _, items = _action_items(step, width)
-    if not 0 <= index < len(items):
-        return None
-    return items[index][1](width)
-
-
-def _actions_lines(
-    step: ModelStep,
-    width: int = 80,
-    view: ActionsView | None = None,
-    wrap: bool = False,
-) -> list[Text]:
-    """Render tool timeline for an activity step: styled badges per item."""
-    if view is not None:
-        item_w = max(1, width - 2)  # room for the "▶ " marker column
-    else:
-        item_w = max(1, width)
-    summary, items = _action_items(step, item_w, wrap=wrap)
-    if not items:
-        if view is not None:
-            view.count = 0
-            view.selected_line = None
-            view.selected_height = 0
-            view.item_line_offsets = []
-        return [Text("No actions recorded for this turn.", style="dim")]
-
-    summary = neutralize(summary, single_line=True) if summary else ""
-    if view is None:
-        if wrap:
-            summary_lines = [Text(h, style="dim") for h in _wrap_plain(summary, width)] if summary else []
-            out = list(summary_lines)
-            for item_data, _ in items:
-                if isinstance(item_data, list):
-                    out.extend(item_data)
-                else:
-                    out.append(item_data)
-            return out
-        return ([Text(summary, style="dim")] if summary else []) + [collapsed for collapsed, _ in items]
-
-    count = len(items)
-    view.count = count
-    sel = max(0, min(count - 1, view.selected))
-    view.selected = sel
-    rows = max(1, view.rows)
-    start = window_start(count, sel, view.scroll, rows)
-    view.scroll = start
-    shown = items[start : start + rows]
-
-    if wrap:
-        head = _wrap_plain(summary, width) if summary else []
-    else:
-        head = _wrap_plain(summary, width + 2) if summary else []
-        if len(head) > 2:
-            head = head[:2]
-            head[1] = head[1][: max(0, width + 1)] + "…"
-    lines = [Text(h, style="dim") for h in head]
-
-    if count <= len(shown):
-        view.range_label = ""
-    elif len(shown) == 1:
-        view.range_label = f"{start + 1} of {count}"
-    else:
-        view.range_label = f"{start + 1}–{start + len(shown)} of {count}"
-
-    item_offsets: list[int] = []
-    for offset, (item_data, _) in enumerate(shown):
-        is_sel = start + offset == sel
-        highlighted = is_sel and view.focused
-        item_lines = item_data if isinstance(item_data, list) else [item_data]
-
-        first_line = Text("▶ " if is_sel else "  ", style="bold" if highlighted else "bold cyan")
-        first_line.append_text(item_lines[0])
-
-        rows_for_item = [first_line]
-        for cont in item_lines[1:]:
-            cont_row = Text("  ", style="bold" if highlighted else "bold cyan")
-            cont_row.append_text(cont)
-            rows_for_item.append(cont_row)
-
-        if highlighted:
-            for r in rows_for_item:
-                r.stylize(SELECTED_ROW_STYLE)
-
-        item_offsets.append(len(lines))
-        if is_sel:
-            view.selected_line = len(lines)
-            view.selected_height = len(rows_for_item)
-        lines.extend(rows_for_item)
-
-    view.item_line_offsets = item_offsets
-    return lines
-
-
-def build_activity_detail_lines(
-    entry: ActivityEntry, node: ThreadTelemetryNode | None = None, *,
-    width: int = 80, prompt_expanded: bool = False, actions_view: ActionsView | None = None,
-    measure: str = "tokens",
-) -> list[Text]:
-    """Full detail for one activity entry organized into clean segmented cards."""
-    step = entry.detail
-    lines: list[Text] = []
-
-    if entry.launch is not None:
-        launch_lines: list[Text] = []
-
-        def launch_field(label: str, value: str) -> None:
-            line = Text()
-            line.append(f"{label}: ", style="bold cyan")
-            line.append(value)
-            launch_lines.append(line)
-
-        _launch_detail_lines(entry, node, launch_field, launch_lines)
-        out: list[Text] = []
-        for line in launch_lines:
-            t = line.copy() if isinstance(line, Text) else Text(str(line))
-            if t.cell_len < width:
-                t.pad_right(width - t.cell_len)
-            elif t.cell_len > width:
-                t.truncate(width, overflow="ellipsis")
-            t.no_wrap = True
-            out.append(t)
-        return out
-
-    clean = lambda value: neutralize(str(value), single_line=True)
-
-    # 1. Step title above boxes:
-    title = Text(clean(step.row_label if step is not None else entry.title), style="bold")
-    title.append(f"  {clean(entry.status).upper()}", style=get_status_style(entry.status) or "dim")
-    if title.cell_len < width:
-        title.pad_right(width - title.cell_len)
-    elif title.cell_len > width:
-        title.truncate(width, overflow="ellipsis")
-    title.no_wrap = True
-    lines.append(title)
-
-    # 2. Resource & Reasoning Card content:
-    model = (step.model if step is not None else None) or (node.model if node is not None else None)
-    cost = step_usd(model, step) if step is not None else CostBreakdown()
-    provider = (step.provider if step is not None else None) or (provider_key(node.driver, node.provider_instance_id) if node is not None else None)
-    when = format_duration(entry.duration_seconds)
-    if step is not None and step.started_at and step.completed_at:
-        when = f"{clean(format_clock(step.started_at))}–{clean(format_clock(step.completed_at))} · {when}"
-
-    summary: list[tuple[str, str | Text]] = [
-        ("Model", clean(split_model_reasoning(model)[0] or "unknown")),
-        ("Provider", clean(family_label(provider))),
-        ("Duration", when),
-    ]
-    if model is not None:
-        level = step.reasoning_level if step is not None else None
-        if level is None and (step is None or step.model is None):
-            level = getattr(node, "thinking_level", None)
-        label = clean(display_reasoning_level(model, level))
-        summary.append(("Reasoning", Text(label, style="dim" if label == "unknown" else "bold cyan")))
-    if step is not None:
-        total_tok = step.total_tokens
-        cost_label = format_cost_value(cost.total, total_tok, cost.unpriced_tokens)
-        if cost_label == "unpriced":
-            summary.append(("Est. cost", "unpriced (no list price for model)"))
-        elif total_tok > 0 or cost.total > 0:
-            summary.append(("Est. cost", f"{cost_label} at API list prices"))
-    rr_content = _key_value_lines(summary)
-
-    # 3. Tokens Card content:
-    is_wide = width >= 110
-    if is_wide:
-        gap = 1
-        avail = width - gap
-        w_rr = round(avail * 0.45)
-        w_tokens = avail - w_rr
-    else:
-        w_rr = width
-        w_tokens = width
-
-    tokens_content: list[Text] = []
-    if step is not None and entry.usage_status == "unavailable":
-        tokens_content.append(Text("usage unavailable (not recorded; not zero)"))
-    elif entry.total_tokens is None or step is None:
-        tokens_content.append(Text("usage not recorded yet"))
-    else:
-        if entry.usage_provenance == "cumulative_fallback":
-            us_line = Text("Usage source: ", style="bold cyan")
-            us_line.append("cumulative thread usage fallback; may include earlier turns")
-            tokens_content.append(us_line)
-        elif entry.usage_status == "partial":
-            us_line = Text("Usage source: ", style="bold cyan")
-            us_line.append("partial usage recorded")
-            tokens_content.append(us_line)
-        total_input = step.input_tokens + step.cache_read_tokens + step.cache_creation_tokens
-        step_tokens = TokenBreakdown(step.input_tokens, step.cache_read_tokens, step.cache_creation_tokens, step.output_tokens)
-        values = _kind_values_of(step_tokens, cost, measure)
-        inner_tokens_w = max(1, w_tokens - 4)
-        tokens_content.append(kind_bar_line(values, inner_tokens_w))
-        tokens_content.append(Text(""))
-        tokens_content.extend(_token_table_lines(step, cost, total_input, inner_tokens_w, measure=measure))
-
-    if is_wide:
-        h = max(len(rr_content), len(tokens_content)) + 2
-        box_rr = boxed(rr_content, width=w_rr, title="Resource & Reasoning", height=h)
-        box_tokens = boxed(tokens_content, width=w_tokens, title="Tokens", height=h)
-        lines.extend(hstack([box_rr, box_tokens], [w_rr, w_tokens], gap=1))
-    else:
-        box_rr = boxed(rr_content, width=w_rr, title="Resource & Reasoning")
-        box_tokens = boxed(tokens_content, width=w_tokens, title="Tokens")
-        lines.extend(box_rr)
-        lines.extend(box_tokens)
-
-    # 4. Execution Story Card:
-    if step is not None:
-        story_content: list[Text] = []
-        story_inner_w = max(1, width - 4)
-
-        user_rec = next((r for r in step.context_texts if r.role == "user"), None) if step.context_texts else None
-        if user_rec is not None and user_rec.text:
-            clean_prompt = neutralize(user_rec.text)
-            avail_w = max(1, story_inner_w - 2)
-            wrapped_prompt = _wrap_plain(clean_prompt, avail_w)
-            if wrapped_prompt:
-                if not prompt_expanded and len(wrapped_prompt) > 3:
-                    for text_line in wrapped_prompt[:3]:
-                        story_content.append(Text(f"  {text_line}"))
-                    remaining = len(wrapped_prompt) - 3
-                    story_content.append(Text(f"  … {remaining} more lines · P to expand", style="dim"))
-                else:
-                    for text_line in wrapped_prompt:
-                        story_content.append(Text(f"  {text_line}"))
-                    if user_rec.truncated:
-                        story_content.append(Text("  … (truncated)", style="dim"))
-                story_content.append(Text(""))
-
-        actions_start_in_story = len(story_content)
-        actions_lines = _actions_lines(step, story_inner_w, actions_view, wrap=True)
-        story_content.extend(actions_lines)
-
-        if actions_view is not None:
-            has_actions = actions_view.count > 0
-            range_label = actions_view.range_label
-        else:
-            _, items = _action_items(step, story_inner_w, wrap=True)
-            has_actions = bool(items)
-            range_label = ""
-
-        if has_actions:
-            story_content.append(Text("  Enter to inspect tool payloads · Esc to return", style="dim"))
-
-        story_focused = actions_view is not None and actions_view.focused and has_actions
-        box_story = boxed(story_content, width=width, title="Execution Story", note=range_label, focused=story_focused)
-        story_box_start = len(lines)
-        lines.extend(box_story)
-
-        if actions_view is not None:
-            action_base = story_box_start + 1 + actions_start_in_story
-            if actions_view.selected_line is not None:
-                actions_view.selected_line = action_base + actions_view.selected_line
-            actions_view.item_line_offsets = [
-                action_base + offset for offset in actions_view.item_line_offsets
-            ]
-
-    # 5. Details Card:
-    details_content: list[Text] = []
-    if step is not None:
-        details = []
-        if step.provider_turn_id:
-            details.append(("Turn id", f"{clean(step.provider_turn_id)} (ordinal {step.step_index})"))
-        else:
-            details.append(("Step index", str(step.step_index)))
-        details.append(("Source", clean(step.source)))
-        details_content.extend(_key_value_lines(details, dim=True))
-    box_details = boxed(details_content, width=width, title="Details")
-    lines.extend(box_details)
-
-    return lines
-
-
-def _key_value_lines(pairs: list[tuple[str, str | Text]], dim: bool = False) -> list[Text]:
-    """Aligned two-column rows: a dim name column, then the value."""
-    name_w = max((len(name) for name, _ in pairs), default=0) + 2
-    lines = []
-    for name, value in pairs:
-        line = Text(name.ljust(name_w), style="dim")
-        if isinstance(value, Text):
-            line.append_text(value)
-        else:
-            line.append(value, style="dim" if dim else "")
-        lines.append(line)
-    return lines
-
-
-def _token_table_lines(step: ModelStep, cost: CostBreakdown, total_input: int, width: int, *, measure: str = "tokens") -> list[Text]:
-    """Exact per-kind breakdown in the shared order: Total first, then Cache hit, Cache write, Uncached, Output.
-
-    Shares are of all four kinds, as in every legend. ``total_input`` is kept for
-    call compatibility.
-    """
-    del total_input
-    overall_state = pricing_state(step.total_tokens, cost.unpriced_tokens)
-    priced = overall_state != "all_unpriced"
-    kind_counts = {
-        "cache_read": step.cache_read_tokens,
-        "cache_write": step.cache_creation_tokens,
-        "input": step.input_tokens,
-        "output": step.output_tokens,
-    }
-    share_base = cost.total if measure == "usd" else step.total_tokens
-
-    def share(kind: str) -> str:
-        value = getattr(cost, kind) if measure == "usd" else kind_counts[kind]
-        return f"{value / share_base * 100:.1f}%" if share_base else "—"
-
-    total_usd = format_cost_value(cost.total, step.total_tokens, cost.unpriced_tokens)
-    total_note = "" if priced else "no list price for this model"
-    rows: list[tuple[str, str, str, str, str, str, str]] = [
-        ("", "Total", f"{step.total_tokens:,}", "",
-         total_usd if (measure == "usd" or (priced and cost.total > 0)) else "", total_note, "bold"),
-    ]
-    for kind in KINDS:
-        tok = kind_counts[kind]
-        usd_str = format_cost_value(getattr(cost, kind), tok, cost.unpriced_for(kind), zero_as_dash=not priced)
-        rows.append((kind, KIND_LABELS[kind], f"{tok:,}", share(kind), usd_str, "", ""))
-
-    label_w = max(len(r[1]) for r in rows) + 2
-    tok_w = max(len("Tokens"), *(len(r[2]) for r in rows))
-    share_w = max(len("Share"), *(len(r[3]) for r in rows))
-    usd_w = max(len("Est. $"), *(len(r[4]) for r in rows))
-    fixed = 2 + label_w + tok_w + 2 + share_w + 2 + usd_w
-
-    def row_line(glyph_kind: str, label: str, tokens: str, pct: str, usd: str, note: str = "", style: str = "") -> Text:
-        line = Text("  ")
-        line.append(LEGEND_GLYPH if glyph_kind else " ", style=KIND_STYLES.get(glyph_kind, ""))
-        line.append(" " + label.ljust(label_w), style=style)
-        tok_style = style if style else KIND_STYLES.get(glyph_kind, "")
-        line.append(tokens.rjust(tok_w), style=tok_style if style != "dim" else "dim")
-        line.append("  " + pct.rjust(share_w), style="dim")
-        line.append("  " + usd.rjust(usd_w), style=style)
-        if note:
-            line.append("   " + note, style="dim")
-        line.no_wrap = True
-        return line
-
-    out = [row_line("", "Kind", "Tokens", "Share", "Est. $", "", style="dim")]
-    for i, (kind, label, tokens, pct, usd, note, style) in enumerate(rows):
-        out.append(row_line(kind, label, tokens, pct, usd, note, style))
-        if i == 0:
-            out.append(Text("  " + "─" * max(1, min(width - 2, fixed - 2)), style="dim"))
-    return out
-
-
-ORIGIN_LABELS = {"app_owned": "app-owned", "native": "native", "lineage": "thread lineage"}
-
-
-def _launch_detail_lines(entry: ActivityEntry, node: ThreadTelemetryNode | None, field: Any, lines: list[Text]) -> list[Text]:
-    launch = entry.launch
-    assert launch is not None
-    lines.append(Text("Subagent launch", style="bold"))
-    lines.append(Text(""))
-    if node is not None:
-        field("Parent agent", f"{neutralize(node.title, single_line=True)} ({node.thread_id[:8]})")
-    field("Task", neutralize(launch.title) if launch.title else "not recorded")
-    field("Child thread", neutralize(launch.child_thread_id, single_line=True) if launch.child_thread_id else "not recorded")
-    if launch.child_native_id and launch.child_native_id != launch.child_thread_id:
-        field("Child conversation", neutralize(launch.child_native_id, single_line=True))
-    field("Origin", ORIGIN_LABELS.get(launch.origin, neutralize(launch.origin, single_line=True)))
-    field("Status", neutralize(launch.status, single_line=True))
-    if launch.launched_at and launch.launch_time_source == "child thread created":
-        # Lineage only knows when the child thread was created, not when it was launched.
-        field("Child created", f"{neutralize(launch.launched_at, single_line=True)} (launch time not recorded)")
-    elif launch.launched_at:
-        field("Launched", f"{neutralize(launch.launched_at, single_line=True)} ({launch.launch_time_source})")
-    else:
-        field("Launched", "launch time not recorded")
-    if launch.parent_step_index is not None:
-        tool = neutralize(launch.tool_name or "tool", single_line=True)
-        field("Recorded in", f"Model step #{launch.parent_step_index} ({tool})")
-    field("Discovered via", ", ".join(f"Source {src}" for src in launch.sources) or "unknown")
-    lines.append(Text(""))
-    field("Unit of accounting", entry.accounting_scope)
-    lines.append(Text(entry.scope_note, style="dim"))
-    field("Tokens", "not applicable (launch marker)")
-    lines.append(Text(""))
-    if entry.child_thread_id:
-        hint = Text()
-        hint.append("Enter: ", style="bold cyan")
-        hint.append("Open subagent (full overview)", style="bold")
-        lines.append(hint)
-    else:
-        lines.append(Text("Child telemetry not found; this launch can be inspected but not opened.", style="dim"))
-    return lines
 
 
 def build_scopes_summary(node: ThreadTelemetryNode, width: int = 80, measure: str = "tokens",
@@ -3786,104 +3010,165 @@ def _session_pace(row: LimitRow, now: datetime, *, weekly: bool = False) -> Text
     return Text(" ↑" if delta > 0 else " ↓", style="red" if delta > 0 else "green")
 
 
+def _window_elapsed(resets_at: datetime, now: datetime, window: timedelta) -> float:
+    return max(0.0, min(1.0, 1.0 - (resets_at - now) / window))
+
+
+def pace_runout_seconds(
+    used: float,
+    resets_at: datetime,
+    now: datetime,
+    window: timedelta,
+) -> float | None:
+    """Estimated seconds until 100% exhaustion at the current burn rate, or None if on/under pace."""
+    total_secs = window.total_seconds()
+    if total_secs <= 0:
+        return None
+    remaining_secs = (resets_at - now).total_seconds()
+    if remaining_secs <= 0:
+        return None
+    elapsed_secs = total_secs - remaining_secs
+    elapsed = elapsed_secs / total_secs
+    if not (0.02 < elapsed < 1.0) or not (0.0 < used < 1.0):
+        return None
+    if used <= elapsed + 0.005:
+        return None
+    eta = elapsed_secs * (1.0 - used) / used
+    return eta if 0.0 < eta < remaining_secs else None
+
+
 def limit_bar(used: float, width: int = 10) -> Text:
-    filled = max(0, min(width, round(used * width)))
+    """Used share of a quota window: fills left to right as quota is spent."""
+    if width <= 0:
+        return Text("")
+    filled = max(0, min(width, round(max(0.0, min(1.0, used)) * width)))
     bar = Text("█" * filled, style=_limit_color(used))
     bar.append("░" * (width - filled), style="dim")
     return bar
 
 
+def _used_pace(used: float, resets_at: datetime, now: datetime, window: timedelta) -> Text:
+    """``31% / 38%``: used share (limit color) / share of the window elapsed (dim), i.e. the
+    usage you'd be at if spending evenly. Fixed 11 cells so bars and countdowns line up."""
+    pace = round(_window_elapsed(resets_at, now, window) * 100)
+    pair = Text()
+    pair.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
+    pair.append(" / ", style="dim")
+    pair.append(f"{pace}%".ljust(4), style="dim")
+    return pair
+
+
+_NO_READING = " --% / --  "  # same 11 cells as _used_pace
+
 # (5h tail variant, weekly variant) pairs, richest first; None drops that part.
-_LIMIT_LEVELS = ((0, 0), (1, 0), (1, 1), (2, 1), (2, 2), (2, 3), (2, None))
+# 5h: 0 adds the run-out forecast. Week: 0 has a bar, 1 drops it, 2 drops the countdown.
+_LIMIT_LEVELS = ((0, 0), (1, 0), (1, 1), (1, 2), (1, None))
+# Bars start at these widths and grow into spare room up to the cap.
+_LIMIT_BAR_MIN = (10, 6)
+_LIMIT_BAR_MAX = 24
 
 
-def _five_hour_tail(row: Any, now: datetime, variant: int) -> tuple[str, str]:
-    """(text, style) after the 5h bar."""
+def _five_hour_tail(row: Any, now: datetime, variant: int, gap: str = "  ") -> Text:
+    """Countdown after the 5h used/pace pair and bar."""
     state = row.state(now)
     if state == "current":
-        reset = row.resets_at.astimezone(now.tzinfo)
         left = format_countdown((row.resets_at - now).total_seconds())
-        return (f"  resets {reset:%H:%M} · in {left}", f"  resets in {left}", f"  {left}")[variant], "dim"
+        tail = Text(f"{gap}{left}", style="dim")
+        if variant == 0 and row.used is not None:
+            eta = pace_runout_seconds(row.used, row.resets_at, now, WINDOW)
+            if eta is not None:
+                forecast_style = "yellow" if row.used <= 0.85 else "red"
+                tail.append(f" · out in {format_countdown(eta)}", style=forecast_style)
+        return tail
     if state in ("reset", "no_data"):
-        return ("  reset time unknown", "  unknown", "  unknown")[variant], "dim"
-    return "", ""
+        return Text(f"{gap}reset unknown", style="dim")
+    return Text("")
 
 
-def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week 20% ██░░░░  Sat 13:59 · in 4d 10h``."""
+def _weekly_tail(row: Any, now: datetime, variant: int | None, gap: str = "  ", bar: int = 6) -> Text:
+    """The weekly window after the 5h part: ``  │   20%/43%  █░░░░░  4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
-    tail.append("  │", style="dim")
-    tag = " week " if variant < 2 else " wk "
+    tail.append(f"{gap}│{gap}", style="dim")
     if not row.weekly_current(now):
-        tail.append(f"{tag}--%", style="dim")
+        tail.append(_NO_READING.rstrip(), style="dim")
         return tail
-    used = row.weekly_used
-    tail.append(tag, style="dim")
-    tail.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
-    tail.append_text(_session_pace(row, now, weekly=True))
-    left = format_countdown((row.weekly_resets_at - now).total_seconds())
+    week = timedelta(days=7)
+    tail.append_text(_used_pace(row.weekly_used, row.weekly_resets_at, now, week))
+    if variant == 0:
+        tail.append(gap[1:])
+        tail.append_text(limit_bar(row.weekly_used, bar))
     if variant < 2:
-        tail.append(" ")
-        tail.append_text(limit_bar(used, 6))
-        reset = row.weekly_resets_at.astimezone(now.tzinfo)
-        tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}", style="dim")
-    elif variant == 2:
-        tail.append(f" {left}", style="dim")
+        tail.append(f"{gap}{format_countdown((row.weekly_resets_at - now).total_seconds())}", style="dim")
     return tail
 
 
 def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
-    """One line per provider account: used share of the 5-hour window and when it resets,
-    then the weekly window when the provider reports one. Every row uses the same layout
-    so the weekly column lines up; detail is dropped until the widest row fits."""
+    """One line per provider account: used/pace share of the 5-hour window, its bar and
+    time to reset, then the same for the weekly window when the provider reports one.
+    Every row uses the same layout so the columns line up; detail is dropped until the
+    widest row fits, then spare room lengthens the bars."""
     if not rows:
         return [Text("No providers found", style="dim")]
     label_w = min(20, max(len(r.label) for r in rows)) + 2
 
-    def head(row: Any) -> Text:
+    def head(row: Any, gap: str, bar: int) -> Text:
         line = Text(row.label[: label_w - 2].ljust(label_w), style="bold")
         state = row.state(now)
         if state == "current":
             used = row.used if row.used is not None else 0.0
-            line.append(f"{round(used * 100):>3d}% ", style=_limit_color(used))
-            line.append_text(limit_bar(used))
-            line.append_text(_session_pace(row, now))
+            line.append_text(_used_pace(used, row.resets_at, now, WINDOW))
+            line.append(gap[1:])
+            line.append_text(limit_bar(used, bar))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
             # Server-side windows run on their own clock, so don't guess a time or a 0%.
-            line.append(" --% ", style="dim")
-            line.append_text(limit_bar(0.0))
-            line.append("  ")
+            line.append(_NO_READING, style="dim")
+            line.append(gap[1:] + "░" * bar, style="dim")
         else:
             line.append(row.note or "unavailable", style="dim")
         return line
 
-    def build(level: tuple[int, int | None]) -> list[Text]:
+    def build(level: tuple[int, int | None], gap: str = "  ", bars: tuple[int, int] = _LIMIT_BAR_MIN) -> list[Text]:
         five_variant, week_variant = level
-        tails = [_five_hour_tail(row, now, five_variant) for row in rows]
-        weeklies = [_weekly_tail(row, now, week_variant) for row in rows]
-        col = max(len(text) for text, _ in tails) if any(w.cell_len for w in weeklies) else 0
+        tails = [_five_hour_tail(row, now, five_variant, gap) for row in rows]
+        weeklies = [_weekly_tail(row, now, week_variant, gap, bars[1]) for row in rows]
+        col = max(tail.cell_len for tail in tails) if any(w.cell_len for w in weeklies) else 0
         out = []
-        for row, (text, style), weekly in zip(rows, tails, weeklies):
-            line = head(row)
+        for row, tail, weekly in zip(rows, tails, weeklies):
+            line = head(row, gap, bars[0])
+            line.append_text(tail)
             if weekly.cell_len:
-                line.append(text.ljust(col), style=style)
+                if tail.cell_len < col:
+                    line.append(" " * (col - tail.cell_len))
                 line.append_text(weekly)
-            else:
-                line.append(text, style=style)
+            line.rstrip()
             out.append(line)
         return out
 
-    lines = None
-    for level in _LIMIT_LEVELS:
-        candidate = build(level)
-        if all(line.cell_len <= width for line in candidate):
-            lines = candidate
+    def fits(lines: list[Text]) -> bool:
+        return all(line.cell_len <= width for line in lines)
+
+    level = next((lv for lv in _LIMIT_LEVELS if fits(build(lv))), _LIMIT_LEVELS[-1])
+    gap = "  "
+    # Grow the bars into the spare room: the week bar catches up to the 5h bar first,
+    # then both grow together, up to the cap.
+    five, week = _LIMIT_BAR_MIN
+    has_week_bar = level[1] == 0 and any(
+        row.weekly_used is not None and row.weekly_current(now) for row in rows
+    )
+    while True:
+        if has_week_bar and week < five:
+            trial = (five, week + 1)
+        elif five < _LIMIT_BAR_MAX:
+            trial = (five + 1, week + 1 if has_week_bar else week)
+        else:
             break
-    if lines is None:
-        lines = build(_LIMIT_LEVELS[-1])
+        if not fits(build(level, gap, trial)):
+            break
+        five, week = trial
+    lines = build(level, gap, (five, week))
     for row, line in zip(rows, lines):
         if row.state(now) == "current":
             stamp = f"  as of {row.observed_at.astimezone(now.tzinfo):%H:%M}"

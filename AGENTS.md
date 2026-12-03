@@ -16,17 +16,18 @@ Always follow [.agent-docs/CONTEXT.md](/.agent-docs/CONTEXT.md) for binding defi
 
 ## 2. TUI Architecture & Live Loop Discipline
 
-- **Reference terminal size**: Design and verify TUI layouts at 110 columns × 61 rows. Also check a narrower terminal when changing responsive layout.
-- **`_browser_frame` argument compatibility**: In [/src/t3_telemetry/cli.py](/src/t3_telemetry/cli.py), `_browser_frame(...)` is invoked across multiple event loop paths (periodic deadline refresh, keypress handling, terminal resize) and across various screen states (Home, Session Detail, Quota, Reasoning, Period).
-  - `_browser_frame` MUST accept `**extra: Any` and support backward-compatible argument aliases (such as `quota_effort`, `period_effort`, and `effort`).
+- **Reference terminal size**: Design and verify TUI layouts at 110 columns × 61 rows. Also check a narrower terminal (80 × 24) when changing responsive layout.
+- **4-row frame chrome**: Every live TUI screen uses a 4-row layout (`header: 1`, `tab_bar: 1`, `body_panel: flex`, `footer: 1`), so screen body renderers (`_browser_frame`, `session_frame`, `usage_frame`, `quota_frame`) compute `inner_height = max(1, height - 5)` to account for the header, pinned tab bar, panel borders, and footer.
+- **`_browser_frame` argument compatibility**: In [/src/t3_telemetry/cli.py](/src/t3_telemetry/cli.py), `_browser_frame(...)` is invoked across multiple event loop paths (periodic deadline refresh, keypress handling, terminal resize) and across various screen states (`overview`, `usage`, `quota`, `session`, plus `show_help`).
+  - `_browser_frame` MUST accept `**extra: Any` and support backward-compatible argument aliases (such as `quota_effort`, `period_effort`, `effort`, `reasoning`, and `reasoning_refreshing`).
   - Never allow strict keyword constraints on `_browser_frame` that crash the live event loop with `TypeError: _browser_frame() got an unexpected keyword argument` when screen metrics or cache parameters are modified.
   - When introducing or refactoring screen state or metrics, ensure keyword argument parity across all call sites in `run_live_loop` and the signature of `_browser_frame`.
-- **Screen View Precedence**: Detail/modal views take precedence in `_browser_frame`:
-  1. `nav.detail_id and node`: Session detail view (`session_frame`)
-  2. `nav.reasoning_view`: Reasoning drilldown screen (`reasoning_frame`)
-  3. `nav.quota_view`: Quota screen (`quota_frame`)
-  4. `nav.period`: Historical period usage screen (`period_frame`)
-  5. Fallback: Home view (`_home_body`)
+- **Screen View Precedence**: Flat route dispatch in `_browser_frame` based on `nav.route` (`"session"` if `nav.stack` else `nav.tab`):
+  1. `nav.route == "session"` and `node`: Session detail view (`session_frame` — `Overview` + conditional `Subagents`)
+  2. `nav.route == "quota"`: Quota screen (`quota_frame`)
+  3. `nav.route == "usage"`: Usage dashboard (`usage_frame`)
+  4. Fallback (`"overview"`): Home Overview (`_home_body` — `Limits` + `Chats`)
+  5. Modal overlay: When `nav.show_help` is `True`, the rendered frame is dimmed and overlaid with `help_modal_overlay(...)` (`Keyboard Shortcuts`).
 
 ## 3. Testing discipline
 

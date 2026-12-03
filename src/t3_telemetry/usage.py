@@ -1,4 +1,5 @@
 """Pure calendar-based aggregation of telemetry usage."""
+import math
 import sqlite3
 import threading
 import time as clock_time
@@ -61,6 +62,82 @@ PROVIDER_ORDER = ("Claude", "Codex", "Antigravity", "Other")
 LARGE_CONTEXT_TOKENS = 200_000
 SCOPE_ORDER: tuple[str, ...] = ("Main", "Subagents")
 RECENT_DAYS = 14
+USAGE_WINDOWS: tuple[int, ...] = (7, 14, 30, 90)
+HEATMAP_DAYS: int = 155
+
+
+@dataclass(frozen=True, slots=True)
+class WindowSummary:
+    prompt_tokens: int        # input + cache_read + cache_creation
+    input_tokens: int
+    cache_read_tokens: int
+    cache_creation_tokens: int
+    output_tokens: int
+    total_tokens: int         # prompt_tokens + output_tokens
+    cache_hit_pct: float | None
+    cost_usd: float
+    pricing_state: str        # "known" | "partial" | "all_unpriced"
+
+
+@dataclass(frozen=True, slots=True)
+class ModelDashboardRow:
+    family: str               # "Claude" | "Codex" | "Antigravity" | "Other"
+    model: str
+    total_tokens: int
+    share_pct: float
+    cost_usd: float
+    pricing_state: str
+    active: bool              # False for known lifetime models unused in this window
+
+
+@dataclass(frozen=True, slots=True)
+class SpanUsageRow:
+    start_date: date
+    end_date: date
+    prompt_tokens: int
+    output_tokens: int
+    total_tokens: int
+    cost_usd: float
+    pricing_state: str
+
+
+@dataclass(frozen=True, slots=True)
+class HeatmapData:
+    days: int
+    end_date: date
+    daily_totals: tuple[tuple[date, int], ...]  # oldest first, length == days
+    thresholds: tuple[int, ...]                 # 0 or 3 quartile cuts (p25, p50, p75)
+    current_streak: int
+    longest_streak: int
+    busiest_weekday: int | None                 # 0=Mon..6=Sun, None when no activity
+
+
+@dataclass(frozen=True, slots=True)
+class PaceHighlights:
+    window_days: int
+    active_days: int
+    daily_avg_tokens: int
+    daily_avg_usd: float
+    busiest_date: date | None
+    busiest_tokens: int
+    busiest_usd: float
+    cache_hit_pct: float | None
+    subagent_share_pct: float | None
+    window_label: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class UsageDashboardData:
+    days: int
+    provider: str             # "all" | "claude" | "codex" | "antigravity"
+    today: WindowSummary
+    last_7d: WindowSummary
+    last_30d: WindowSummary
+    models: tuple[ModelDashboardRow, ...]
+    spans: tuple[SpanUsageRow, ...]
+    heatmap: HeatmapData
+    pace: PaceHighlights
+    has_any_usage: bool
 
 
 @dataclass(slots=True)
@@ -561,6 +638,8 @@ class UsageReport:
         "lifetime_stats",
         "_steps",
         "_period_cache",
+        "_dashboard_cache",
+        "_heatmap_cache",
         "chat_history",
         "cache_snapshots",
         "ttl_profiles",
@@ -597,6 +676,8 @@ class UsageReport:
         else:
             self._steps = []
         self._period_cache: OrderedDict[tuple[str, int, str], PeriodUsage] = OrderedDict()
+        self._dashboard_cache: dict[tuple[int, str, date], UsageDashboardData] = {}
+        self._heatmap_cache: dict[tuple[str, date, int], HeatmapData] = {}
         self.chat_history = chat_history if chat_history is not None else {}
         self.cache_snapshots = cache_snapshots if cache_snapshots is not None else {}
         self.ttl_profiles = ttl_profiles if ttl_profiles is not None else {}
@@ -699,6 +780,446 @@ class UsageReport:
             ub = today.unpriced_buckets[i]
             unp = ub.get(target_family, 0) if target_family is not None else sum(ub.values())
         return BucketValue(val, tok, unp)
+
+    def _normalize_provider(self, provider: str) -> tuple[str, str | None]:
+        raw_provider = (provider or "all").strip().lower()
+        if not raw_provider or raw_provider == "all":
+            return "all", None
+        if raw_provider in FAMILY_LABELS:
+            return raw_provider, FAMILY_LABELS[raw_provider]
+        by_label = {label.lower(): key for key, label in FAMILY_LABELS.items()}
+        if raw_provider in by_label:
+            norm = by_label[raw_provider]
+            return norm, FAMILY_LABELS[norm]
+        return raw_provider, raw_provider.capitalize()
+
+    def _resolve_local_clock(self, now: datetime | None) -> tuple[datetime, Any, date]:
+        ref = now or self.generated_at
+        zone = ref.tzinfo if ref.tzinfo is not None else self.generated_at.tzinfo
+        if zone is None:
+            ref = ref.astimezone()
+            zone = ref.tzinfo
+        return ref, zone, _to_local(ref, zone).date()
+
+    def activity_heatmap(
+        self,
+        provider: str = "all",
+        now: datetime | None = None,
+        *,
+        days: int = HEATMAP_DAYS,
+    ) -> HeatmapData:
+        """Aggregate daily activity totals, quartile thresholds, and streaks ending today."""
+        norm_days = max(1, days)
+        norm_provider, target_family = self._normalize_provider(provider)
+        _, zone, today = self._resolve_local_clock(now)
+
+        cache_key = (norm_provider, today, norm_days)
+        cached = self._heatmap_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        earliest_date = today - timedelta(days=norm_days - 1)
+        earliest_utc = _local_midnight(earliest_date, zone).astimezone(timezone.utc) - timedelta(hours=2)
+        latest_utc = _local_midnight(today + timedelta(days=1), zone).astimezone(timezone.utc) + timedelta(hours=2)
+        lo = bisect_left(self.steps, earliest_utc, key=lambda s: s.t)
+        hi = bisect_left(self.steps, latest_utc, lo=lo, key=lambda s: s.t)
+
+        by_day_tokens: dict[date, int] = {}
+        for step in self.steps[lo:hi]:
+            if target_family is not None and step.family != target_family:
+                continue
+            step_date = _to_local(step.t, zone).date()
+            if step_date < earliest_date or step_date > today:
+                continue
+            by_day_tokens[step_date] = by_day_tokens.get(step_date, 0) + sum(step.counts)
+
+        heatmap = _build_heatmap_data(by_day_tokens, today, norm_days)
+        self._heatmap_cache[cache_key] = heatmap
+        return heatmap
+
+    def pace_highlights(self, period: PeriodUsage, now: datetime | None = None) -> PaceHighlights:
+        """Compute pace and mix highlights for any Calendar or Rolling PeriodUsage."""
+        ref, fallback_zone, _ = self._resolve_local_clock(now)
+        zone = period.window.start.tzinfo or fallback_zone
+        ref_ts = ref.timestamp()
+
+        day_tokens: dict[date, int] = {}
+        day_usd: dict[date, float] = {}
+        elapsed_dates: set[date] = set()
+        non_future_indices: list[int] = []
+
+        is_day_bucket = period.window.bucket == "day"
+        for i, b_start in enumerate(period.window.bucket_starts):
+            if b_start.timestamp() > ref_ts:
+                continue
+            non_future_indices.append(i)
+            bucket_moment = b_start + timedelta(hours=12) if is_day_bucket else b_start
+            d = _to_local(bucket_moment, zone).date()
+            elapsed_dates.add(d)
+            if i < len(period.buckets):
+                tok = sum(period.buckets[i].values())
+                if tok:
+                    day_tokens[d] = day_tokens.get(d, 0) + tok
+            if i < len(period.cost_buckets):
+                usd = sum(period.cost_buckets[i].values())
+                if usd:
+                    day_usd[d] = day_usd.get(d, 0.0) + usd
+
+        if elapsed_dates:
+            window_days = len(elapsed_dates)
+        else:
+            all_dates = {_to_local(s, zone).date() for s in period.window.bucket_starts}
+            window_days = max(1, len(all_dates))
+
+        active_days = 0
+        w_total = 0
+        w_usd = 0.0
+        busiest_date: date | None = None
+        busiest_tokens = 0
+        busiest_usd = 0.0
+
+        for d in sorted(day_tokens):
+            d_tok = day_tokens[d]
+            if d_tok <= 0:
+                continue
+            d_usd = day_usd.get(d, 0.0)
+            active_days += 1
+            w_total += d_tok
+            w_usd += d_usd
+            if d_tok > busiest_tokens:
+                busiest_tokens = d_tok
+                busiest_date = d
+                busiest_usd = d_usd
+
+        daily_avg_tokens = round(w_total / active_days) if active_days > 0 else 0
+        daily_avg_usd = (w_usd / active_days) if active_days > 0 else 0.0
+
+        if period.scope_buckets:
+            w_sub = sum(
+                period.scope_buckets[i].get("Subagents", 0)
+                for i in non_future_indices
+                if i < len(period.scope_buckets)
+            )
+        else:
+            w_sub = period.stats.subagent_tokens.total
+
+        hit_pct = cache_hit_pct(period.stats.tokens) if w_total > 0 else None
+        sub_pct = (w_sub / w_total * 100.0) if w_total > 0 else None
+
+        return PaceHighlights(
+            window_days=window_days,
+            active_days=active_days,
+            daily_avg_tokens=daily_avg_tokens,
+            daily_avg_usd=daily_avg_usd,
+            busiest_date=busiest_date,
+            busiest_tokens=busiest_tokens,
+            busiest_usd=busiest_usd,
+            cache_hit_pct=hit_pct,
+            subagent_share_pct=sub_pct,
+            window_label=period.window.label,
+        )
+
+    def dashboard(
+        self,
+        days: int = 14,
+        provider: str = "all",
+        now: datetime | None = None,
+    ) -> UsageDashboardData:
+        """Aggregate multi-provider Usage dashboard metrics over local calendar dates."""
+        norm_days = days if days in USAGE_WINDOWS else 14
+        norm_provider, target_family = self._normalize_provider(provider)
+        _, zone, today = self._resolve_local_clock(now)
+
+        cache_key = (norm_days, norm_provider, today)
+        cached = self._dashboard_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        lookback_days = max(norm_days, 30, HEATMAP_DAYS)
+        earliest_date = today - timedelta(days=lookback_days - 1)
+        window_start = today - timedelta(days=norm_days - 1)
+
+        # Coarse UTC slice with 2h DST safety margin, then exact local-date filter.
+        earliest_utc = _local_midnight(earliest_date, zone).astimezone(timezone.utc) - timedelta(hours=2)
+        latest_utc = _local_midnight(today + timedelta(days=1), zone).astimezone(timezone.utc) + timedelta(hours=2)
+        lo = bisect_left(self.steps, earliest_utc, key=lambda s: s.t)
+        hi = bisect_left(self.steps, latest_utc, lo=lo, key=lambda s: s.t)
+
+        # Per local date: [inp, cr, cc, out, cost_usd, unpriced_tokens, subagent_tokens]
+        by_day: dict[date, list[Any]] = {}
+        # Per (family, canonical_model) in the selected window: [total_tokens, cost_usd, unpriced_tokens]
+        model_acc: dict[tuple[str, str], list[Any]] = {}
+
+        for step in self.steps[lo:hi]:
+            if target_family is not None and step.family != target_family:
+                continue
+            step_date = _to_local(step.t, zone).date()
+            if step_date < earliest_date or step_date > today:
+                continue
+            inp, cr, cc, out = step.counts
+            step_total = inp + cr + cc + out
+            cost_val = step.cost.total
+            unp_val = step.cost.unpriced_tokens
+            sub_val = step_total if step.subagent else 0
+
+            day_row = by_day.get(step_date)
+            if day_row is None:
+                by_day[step_date] = [inp, cr, cc, out, cost_val, unp_val, sub_val]
+            else:
+                day_row[0] += inp
+                day_row[1] += cr
+                day_row[2] += cc
+                day_row[3] += out
+                day_row[4] += cost_val
+                day_row[5] += unp_val
+                day_row[6] += sub_val
+
+            if step_date >= window_start:
+                canonical = model_key(step.model) or (
+                    step.model if step.model and not step.model.startswith("<") else "unknown"
+                )
+                m_key = (step.family, canonical)
+                m_row = model_acc.get(m_key)
+                if m_row is None:
+                    model_acc[m_key] = [step_total, cost_val, unp_val]
+                else:
+                    m_row[0] += step_total
+                    m_row[1] += cost_val
+                    m_row[2] += unp_val
+
+        def _window_summary(start_d: date, end_d: date) -> WindowSummary:
+            inp = cr = cc = out = unp = 0
+            usd = 0.0
+            d = start_d
+            while d <= end_d:
+                row = by_day.get(d)
+                if row is not None:
+                    inp += row[0]
+                    cr += row[1]
+                    cc += row[2]
+                    out += row[3]
+                    usd += row[4]
+                    unp += row[5]
+                d += timedelta(days=1)
+            prompt = inp + cr + cc
+            total = prompt + out
+            hit = (cr / prompt * 100.0) if prompt > 0 else None
+            return WindowSummary(
+                prompt_tokens=prompt,
+                input_tokens=inp,
+                cache_read_tokens=cr,
+                cache_creation_tokens=cc,
+                output_tokens=out,
+                total_tokens=total,
+                cache_hit_pct=hit,
+                cost_usd=usd,
+                pricing_state=pricing_state(total, unp),
+            )
+
+        today_summary = _window_summary(today, today)
+        last_7d_summary = _window_summary(today - timedelta(days=6), today)
+        last_30d_summary = _window_summary(today - timedelta(days=29), today)
+
+        # Models for the selected window + unused known lifetime models.
+        window_total_tokens = sum(row[0] for row in model_acc.values())
+        active_models: list[ModelDashboardRow] = []
+        active_keys: set[tuple[str, str]] = set()
+        for (family, model), (tok, usd, unp) in model_acc.items():
+            if tok <= 0:
+                continue
+            active_keys.add((family, model))
+            share = (tok / window_total_tokens * 100.0) if window_total_tokens > 0 else 0.0
+            active_models.append(
+                ModelDashboardRow(
+                    family=family,
+                    model=model,
+                    total_tokens=tok,
+                    share_pct=share,
+                    cost_usd=usd,
+                    pricing_state=pricing_state(tok, unp),
+                    active=True,
+                )
+            )
+        active_models.sort(key=lambda r: (-r.total_tokens, r.family, r.model))
+
+        inactive_models: list[ModelDashboardRow] = []
+        for family, models_map in self.lifetime_stats.provider_models.items():
+            if target_family is not None and family != target_family:
+                continue
+            for m_name in models_map:
+                if (family, m_name) not in active_keys:
+                    inactive_models.append(
+                        ModelDashboardRow(
+                            family=family,
+                            model=m_name,
+                            total_tokens=0,
+                            share_pct=0.0,
+                            cost_usd=0.0,
+                            pricing_state="known",
+                            active=False,
+                        )
+                    )
+        inactive_models.sort(key=lambda r: (r.family, r.model))
+        models_tuple = tuple(active_models + inactive_models)
+
+        # Auto-bucketed spans (<= 8 equal spans counting backwards from today, oldest first).
+        span_len = math.ceil(norm_days / 8)
+        span_bounds: list[tuple[date, date]] = []
+        cursor_end = today
+        while cursor_end >= window_start:
+            cursor_start = max(window_start, cursor_end - timedelta(days=span_len - 1))
+            span_bounds.append((cursor_start, cursor_end))
+            cursor_end = cursor_start - timedelta(days=1)
+        span_bounds.reverse()
+
+        spans_list: list[SpanUsageRow] = []
+        for s_start, s_end in span_bounds:
+            s_prompt = s_out = s_unp = 0
+            s_usd = 0.0
+            d = s_start
+            while d <= s_end:
+                row = by_day.get(d)
+                if row is not None:
+                    s_prompt += row[0] + row[1] + row[2]
+                    s_out += row[3]
+                    s_usd += row[4]
+                    s_unp += row[5]
+                d += timedelta(days=1)
+            s_total = s_prompt + s_out
+            spans_list.append(
+                SpanUsageRow(
+                    start_date=s_start,
+                    end_date=s_end,
+                    prompt_tokens=s_prompt,
+                    output_tokens=s_out,
+                    total_tokens=s_total,
+                    cost_usd=s_usd,
+                    pricing_state=pricing_state(s_total, s_unp),
+                )
+            )
+        spans_tuple = tuple(spans_list)
+
+        # 155-day heatmap ending today.
+        by_day_tokens = {d: row[0] + row[1] + row[2] + row[3] for d, row in by_day.items()}
+        heatmap = _build_heatmap_data(by_day_tokens, today, HEATMAP_DAYS)
+        hm_totals = heatmap.daily_totals
+
+        # Pace highlights over the selected `days` window.
+        active_days = 0
+        w_total = w_prompt = w_cr = w_sub = 0
+        w_usd = 0.0
+        busiest_date: date | None = None
+        busiest_tokens = 0
+        busiest_usd = 0.0
+        d = window_start
+        while d <= today:
+            row = by_day.get(d)
+            if row is not None:
+                d_prompt = row[0] + row[1] + row[2]
+                d_total = d_prompt + row[3]
+                if d_total > 0:
+                    active_days += 1
+                    w_total += d_total
+                    w_prompt += d_prompt
+                    w_cr += row[1]
+                    w_usd += row[4]
+                    w_sub += row[6]
+                    if d_total > busiest_tokens:
+                        busiest_tokens = d_total
+                        busiest_date = d
+                        busiest_usd = row[4]
+            d += timedelta(days=1)
+
+        daily_avg_tokens = round(w_total / active_days) if active_days > 0 else 0
+        daily_avg_usd = (w_usd / active_days) if active_days > 0 else 0.0
+        pace = PaceHighlights(
+            window_days=norm_days,
+            active_days=active_days,
+            daily_avg_tokens=daily_avg_tokens,
+            daily_avg_usd=daily_avg_usd,
+            busiest_date=busiest_date,
+            busiest_tokens=busiest_tokens,
+            busiest_usd=busiest_usd,
+            cache_hit_pct=(w_cr / w_prompt * 100.0) if w_prompt > 0 else None,
+            subagent_share_pct=(w_sub / w_total * 100.0) if w_total > 0 else None,
+            window_label=f"{norm_days} days",
+        )
+
+        has_any_usage = (
+            any(t > 0 for _, t in hm_totals)
+            or last_30d_summary.total_tokens > 0
+            or any(s.total_tokens > 0 for s in spans_tuple)
+        )
+
+        result = UsageDashboardData(
+            days=norm_days,
+            provider=norm_provider,
+            today=today_summary,
+            last_7d=last_7d_summary,
+            last_30d=last_30d_summary,
+            models=models_tuple,
+            spans=spans_tuple,
+            heatmap=heatmap,
+            pace=pace,
+            has_any_usage=has_any_usage,
+        )
+        self._dashboard_cache[cache_key] = result
+        return result
+
+
+def _build_heatmap_data(by_day_tokens: dict[date, int], today: date, days: int) -> HeatmapData:
+    hm_start = today - timedelta(days=days - 1)
+    hm_totals: list[tuple[date, int]] = []
+    weekday_sums = [0] * 7
+    for i in range(days):
+        d = hm_start + timedelta(days=i)
+        day_tok = by_day_tokens.get(d, 0)
+        hm_totals.append((d, day_tok))
+        if day_tok > 0:
+            weekday_sums[d.weekday()] += day_tok
+
+    active_totals = sorted(t for _, t in hm_totals if t > 0)
+    if active_totals:
+        n_act = len(active_totals)
+        thresholds: tuple[int, ...] = (
+            active_totals[int(n_act * 0.25)],
+            active_totals[int(n_act * 0.50)],
+            active_totals[int(n_act * 0.75)],
+        )
+    else:
+        thresholds = ()
+
+    current_streak = 0
+    if hm_totals:
+        idx = len(hm_totals) - 1
+        if hm_totals[idx][1] == 0 and idx > 0 and hm_totals[idx - 1][1] > 0:
+            idx -= 1
+        while idx >= 0 and hm_totals[idx][1] > 0:
+            current_streak += 1
+            idx -= 1
+
+    longest_streak = 0
+    run = 0
+    for _, t in hm_totals:
+        if t > 0:
+            run += 1
+            if run > longest_streak:
+                longest_streak = run
+        else:
+            run = 0
+
+    busiest_weekday = (
+        max(range(7), key=lambda wd: weekday_sums[wd]) if any(weekday_sums) else None
+    )
+    return HeatmapData(
+        days=days,
+        end_date=today,
+        daily_totals=tuple(hm_totals),
+        thresholds=thresholds,
+        current_streak=current_streak,
+        longest_streak=longest_streak,
+        busiest_weekday=busiest_weekday,
+    )
 
 
 def _new_period(w: PeriodWindow) -> PeriodUsage:

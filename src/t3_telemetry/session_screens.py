@@ -12,7 +12,6 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from t3_telemetry.activity import build_activity_entries, launch_targets
 from t3_telemetry.cache_cost import (
     ChatCacheSnapshot,
     ProviderTTLProfile,
@@ -20,7 +19,6 @@ from t3_telemetry.cache_cost import (
     format_session_cache_lines,
     node_cache_snapshot,
 )
-from t3_telemetry.detail_screens import _action_detail_body, _activity_detail_body
 from t3_telemetry.limits import LimitRow
 from t3_telemetry.models import ThreadTelemetryNode
 from t3_telemetry.providers import family_label, provider_key
@@ -34,6 +32,8 @@ from t3_telemetry.tui import (
     window_start,
 )
 from t3_telemetry.ui import (
+    inset_header,
+    ROW_POINTER,
     SELECTED_ROW_STYLE,
     _kind_values_of,
     _period_metric_cells,
@@ -42,7 +42,6 @@ from t3_telemetry.ui import (
     subagent_count,
     kind_bar_line,
     activity_range_label,
-    activity_preview_lines,
     subagent_inspector_lines,
     breakdown_lines,
     boxed,
@@ -54,8 +53,6 @@ from t3_telemetry.ui import (
     format_tokens,
     format_ago,
     CHART_AQUA,
-    build_action_detail_lines,
-    build_activity_table,
     build_provider_model_table,
     build_scopes_summary,
     context_graph_lines,
@@ -67,7 +64,7 @@ from t3_telemetry.ui import (
     session_header,
     tab_title,
 )
-from t3_telemetry.usage import PERIOD_LABELS, TokenBreakdown, node_cost, stats_for_node
+from t3_telemetry.usage import TokenBreakdown, node_cost, stats_for_node
 
 
 def _identity_line(node: ThreadTelemetryNode, width: int, measure: str = "tokens") -> Text:
@@ -158,7 +155,7 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
         selected = child.thread_id == selected_id
         highlighted = selected and focused
         title = Text()
-        title.append("▶ " if selected else "  ", style="bold" if highlighted else "bold cyan")
+        title.append(f"{ROW_POINTER} " if selected else "  ", style="bold" if highlighted else "bold cyan")
         title.append(child.title or child.thread_id, style="" if highlighted else (get_status_style(child.status) or "bold"))
         # Recursive counts of the child's own descendants; running is distinct from the total.
         running = child.rollup_metrics.active_subagents
@@ -207,54 +204,12 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
     return table
 
 
-def _activity_tab_body(
-    node: ThreadTelemetryNode,
-    nav: NavigationState,
-    screen: ScreenState,
-    entries: list,
-    inner_height: int,
-    inner_width: int,
-) -> list:
-    """Render the windowed activity list and its optional preview."""
-    if inner_height <= 0:
-        return []
-    list_w, list_h, preview_w, preview_h = inspector_layout(inner_width, inner_height, nav.inspector)
-    table_w = max(1, list_w - 4)
-    header, rows = table_geometry(max(0, list_h - 2))
-    ids = [entry.entry_id for entry in entries]
-    selected = ids.index(screen.selected_activity_id) if screen.selected_activity_id in ids else max(0, len(entries) - 1)
-    start = window_start(len(entries), selected, screen.activity_offset, rows)
-    screen.activity_offset = start
-    window = entries[start:start + rows]
-    note = activity_range_label(start, len(window), len(entries)) + _unit_note(nav.measure)
-    if entries:
-        table = build_activity_table(
-            window, selected_id=ids[selected], focused=True, interactive=True,
-            show_header=header > 0, measure=nav.measure, model=node.model,
-            syncing=node.store_state == "syncing", detailed=True, width=table_w,
-        )
-        content = renderable_lines(table, table_w)
-    else:
-        content = [Text("No recorded activity for this agent.", style="dim italic")]
-    listing = boxed(content, list_w, title="Activity", note=note, focused=True, height=list_h)[:list_h]
-    if not preview_h:
-        return listing
-    preview = activity_preview_lines(
-        entries[selected] if entries else None, nav.measure, preview_w, preview_h,
-        model=node.model, family=family_label(node.provider or provider_key(node.driver, node.provider_instance_id)),
-    )
-    if list_h < inner_height:
-        return listing + preview
-    return hstack([listing, preview], [list_w, preview_w], gap=1)
-
-
 def _subagents_tab_body(
     node: ThreadTelemetryNode,
     nav: NavigationState,
     screen: ScreenState,
     inner_height: int,
     inner_width: int,
-    entries: list | None = None,
 ) -> list:
     """Render the windowed subagent list and its optional inspector."""
     if inner_height <= 0:
@@ -457,37 +412,26 @@ def session_frame(
     cache_history: ChatCacheSnapshot | None = None,
     ttl_profiles: Mapping[str, ProviderTTLProfile] | None = None,
 ) -> tuple[Text, Panel]:
-    """Header line and body panel for any screen with nav.stack non-empty (tabs, activity detail, action detail)."""
-    inner_height = max(1, height - 4)
+    """Header line and body panel for any Session screen (Overview + optional Subagents)."""
+    del max_steps, limits
+    inner_height = max(1, height - 5)
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
 
     screen = nav.current_screen or ScreenState(node_id=node.thread_id)
-    entries = build_activity_entries(node, max_steps)
-    if nav.current_screen is screen:
-        nav.sync_activities([e.entry_id for e in entries], launch_targets(entries))
-    detail_entry = next((e for e in entries if e.entry_id == screen.detail_activity_id), None) if screen.detail_activity_id else None
-    action_lines = None
-    if detail_entry is not None and screen.action_open:
-        action_lines = build_action_detail_lines(detail_entry.detail, screen.detail_item, inner_width)
-        if action_lines is None:
-            screen.close_action()
-            nav.notice = "Action is no longer available"
-    if action_lines is not None:
-        body = _action_detail_body(node, screen, action_lines, inner_height, inner_width, nav.measure)
-    elif detail_entry is not None:
-        body = _activity_detail_body(node, screen, detail_entry, inner_height, inner_width, nav.measure)
-    elif screen.focus == "activity":
-        body = _activity_tab_body(node, nav, screen, entries, inner_height, inner_width)
-    elif screen.focus == "subagents":
-        body = _subagents_tab_body(node, nav, screen, inner_height, inner_width, entries=entries)
+    has_subagents = bool(node.subagents)
+    active = "subagents" if (screen.focus == "subagents" and has_subagents) else "overview"
+
+    if active == "subagents":
+        body = _subagents_tab_body(node, nav, screen, inner_height, inner_width)
     else:
         body = _overview_body(
-            node, nav, screen, entries, inner_height, inner_width, width,
+            node, nav, screen, [], inner_height, inner_width, width,
             now=today, cache_history=cache_history, ttl_profiles=ttl_profiles,
         )
-    tabs = [("overview", "Overview"), ("activity", f"Activity {len(entries)}")]
-    if node.subagents:
+
+    tabs: list[tuple[str, str]] = [("overview", "Overview")]
+    if has_subagents:
         direct_count = len(node.subagents)
         total_desc = node.rollup_metrics.total_subagents
         running_desc = node.rollup_metrics.active_subagents
@@ -498,12 +442,11 @@ def session_frame(
         if running_desc > 0:
             sub_label += f" · {running_desc} running"
         tabs.append(("subagents", sub_label))
-    active = "activity" if screen.detail_activity_id else screen.focus
-    body_panel = Panel(Group(*body), title=tab_title(tabs, active), title_align="left", box=box.ROUNDED, expand=True)
+
+    panel_title = tab_title(tabs, active) if len(tabs) > 1 else Text(" Overview ", style="bold cyan")
+    body_panel = Panel(Group(*body), title=panel_title, title_align="left", box=box.ROUNDED, expand=True)
     crumbs = [s.title or s.node_id[:8] for s in nav.stack]
     if nav.stack and not nav.stack[-1].title:
         crumbs[-1] = node.title
-    if nav.period:
-        crumbs.insert(0, PERIOD_LABELS[nav.period])
-    header = session_header(node, crumbs, nav.measure, width, today)
+    header = inset_header(session_header(node, crumbs, nav.measure, max(0, width - 2), today, flash_message=nav.flash_message))
     return header, body_panel

@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import pytest
@@ -10,15 +11,18 @@ from t3_telemetry.usage import TokenBreakdown, UsageStats
 from t3_telemetry.ui import (
     BOX_DIM_STYLE,
     BOX_FOCUSED_STYLE,
+    CHART_AQUA,
     CHART_BLUE,
     CHART_NEUTRAL,
     MODEL_DOT,
     PROVIDER_STYLES,
+    ROW_POINTER,
     SELECTED_ROW_STYLE,
     SPARK_BLOCKS,
     UNIT_MILLIONS_STYLE,
     boxed,
     format_ago,
+    header_right_badge,
     hstack,
     inspector_lines,
     magnitude_text,
@@ -423,115 +427,45 @@ def test_kind_legend_lines_and_kpi_lines_hierarchy_rebalance():
 def test_model_pill():
     pill = model_pill("claude-opus-5-5", "Claude")
     assert "[" not in pill.plain and "]" not in pill.plain
-    assert pill.plain == f"{MODEL_DOT} opus-5.5"
+    assert pill.plain == "● opus-5.5"
     assert pill.style == PROVIDER_STYLES["Claude"]
 
     pill_codex = model_pill("gpt-6-astra", "Codex")
     assert "[" not in pill_codex.plain and "]" not in pill_codex.plain
-    assert pill_codex.plain == f"{MODEL_DOT} astra-6"
+    assert pill_codex.plain == "● astra-6"
     assert pill_codex.style == PROVIDER_STYLES["Codex"]
+
+    pill_agy = model_pill("gemini-4-neon", "Antigravity")
+    assert pill_agy.plain == "● neon-4"
+    assert pill_agy.style == PROVIDER_STYLES["Antigravity"]
 
     pill_none = model_pill(None, "Other")
     assert "[" not in pill_none.plain and "]" not in pill_none.plain
-    assert pill_none.plain == f"{MODEL_DOT} unknown"
+    assert pill_none.plain == "● unknown"
     assert pill_none.style == PROVIDER_STYLES["Other"]
 
     pill_unknown_family = model_pill("m", "nonexistent")
     assert "[" not in pill_unknown_family.plain and "]" not in pill_unknown_family.plain
-    assert pill_unknown_family.plain == f"{MODEL_DOT} m"
+    assert pill_unknown_family.plain == "● m"
     assert pill_unknown_family.style == CHART_NEUTRAL
 
 
-def test_usage_card_lines():
-    spark = [1.0, 2.0, 3.0, 4.0]
+def test_row_selection_constants_and_header_right_badge():
+    assert SELECTED_ROW_STYLE == "bold cyan"
+    assert ROW_POINTER == "▶"
 
-    # 1. returns 5 lines of width
-    stats = SimpleNamespace(
-        cost=CostBreakdown(input=1.0, output=2.0),
-        tokens=TokenBreakdown(input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=500, output_tokens=1500),
-        thinking_tokens=300,
-    )
-    for w in [20, 40, 60]:
-        lines = usage_card_lines(stats, "tokens", w, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-        assert len(lines) == 6
-        for l in lines:
-            assert l.cell_len == w
-            assert l.no_wrap is True
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    date_badge = header_right_badge(now, None)
+    assert date_badge.plain == "Sat 14 Nov"
+    assert date_badge.style == "dim"
 
-    # 2. shows ▶ Today when selected
-    card_sel = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=True)
-    assert "▶ Today" in card_sel[0].plain
-    card_unsel = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert "▶ Today" not in card_unsel[0].plain
-    assert "Today" in card_unsel[0].plain
+    ok_badge = header_right_badge(now, "Provider: Claude")
+    assert ok_badge.plain == "✓ Provider: Claude"
+    assert CHART_AQUA in str(ok_badge.style)
 
-    # 3. uses a bold cyan border only when selected and focused
-    card_sel_foc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=True, selected=True)
-    assert any(s.style == BOX_FOCUSED_STYLE for s in card_sel_foc[0].spans)
-
-    card_sel_unfoc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=True)
-    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_sel_unfoc[0].spans)
-    assert any(s.style == BOX_DIM_STYLE for s in card_sel_unfoc[0].spans)
-
-    card_unsel_foc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=True, selected=False)
-    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_unsel_foc[0].spans)
-
-    card_unsel_unfoc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_unsel_unfoc[0].spans)
-
-    # 4. Mix comes before total, and no numeric thinking count is shown
-    card_think = usage_card_lines(stats, "tokens", 40, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert set(card_think[1].plain.strip("│ ")) == {"█"}
-    assert "5.0k" in card_think[2].plain
-    assert "think" not in "\n".join(l.plain for l in card_think)
-
-    # 5. stats=None shows …
-    card_none = usage_card_lines(None, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert len(card_none) == 6
-    assert "░" in card_none[1].plain
-    assert "…" in card_none[2].plain
-
-
-def test_usage_row_line():
-    stats = SimpleNamespace(
-        cost=CostBreakdown(input=1.0, output=2.0),
-        tokens=TokenBreakdown(input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=500, output_tokens=1500),
-    )
-
-    # 1. exactly width cells at 60 and 100 columns
-    row_60 = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=False)
-    assert row_60.cell_len == 60
-    assert row_60.no_wrap is True
-
-    row_100 = usage_row_line("Today", "Nov 14", stats, "tokens", 100, pointed=False, focused=False)
-    assert row_100.cell_len == 100
-    assert row_100.no_wrap is True
-
-    # 2. includes bar glyphs at 100
-    assert any(g in row_100.plain for g in ["█", "▓", "▒", "░"])
-
-    # 3. omits the bar when narrow
-    row_narrow = usage_row_line("Today", "Nov 14", stats, "tokens", 20, pointed=False, focused=False)
-    assert row_narrow.cell_len == 20
-    assert not any(g in row_narrow.plain for g in ["█", "▓", "▒"])
-
-    # 4. pointed and focused styling
-    row_pf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=True)
-    assert row_pf.plain.startswith("▶ ")
-    assert any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_pf.plain) for s in row_pf.spans)
-
-    row_p_unf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=False)
-    assert row_p_unf.plain.startswith("▶ ")
-    assert not any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_p_unf.plain) for s in row_p_unf.spans)
-
-    row_unp_f = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=True)
-    assert row_unp_f.plain.startswith("  ")
-    assert not any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_unp_f.plain) for s in row_unp_f.spans)
-
-    # 5. stats=None
-    row_none = usage_row_line("Today", "Nov 14", None, "tokens", 60, pointed=False, focused=False)
-    assert row_none.cell_len == 60
-    assert "…" in row_none.plain
+    warn_badge = header_right_badge(now, "! Offline mode")
+    assert warn_badge.plain == "⚠ Offline mode"
+    assert "yellow" in str(warn_badge.style)
 
 
 def test_inspector_lines():
@@ -563,7 +497,7 @@ def test_inspector_lines():
         recent_days=[100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400],
     )
 
-    # 1. Uses its content height and keeps each line within the requested width.
+    # 1. Honors exact requested fixed height and keeps each line within the requested width.
     lines = inspector_lines(
         title="My Thread",
         status="running",
@@ -577,8 +511,8 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    # Reasoning shares the model row when it fits.
-    assert len(lines) == 9
+    # Fixed height == requested height; reasoning shares the model row.
+    assert len(lines) == 18
     assert any("Claude" in l.plain and "reasoning: high" in l.plain for l in lines)
     for l in lines:
         assert l.cell_len == 60
@@ -590,7 +524,8 @@ def test_inspector_lines():
     assert "opus-5.5" in full_text
     assert "Cache hit" in full_text
     assert "Total" in full_text
-    assert "created Nov 14 · active now · steps 1,204" in full_text
+    assert "active now · 1,204 steps" in full_text
+    assert "created Nov 14" not in full_text
     assert "Model history" not in full_text and "thinking tokens" not in full_text
     assert "Last 14 days" not in full_text
     assert "■ Cache hit" in full_text
@@ -618,7 +553,7 @@ def test_inspector_lines():
     for l in lines_clipped:
         assert l.cell_len == 50
 
-    # 4. usage=None shows No usage recorded
+    # 4. usage=None shows No usage recorded and still keeps exact fixed height
     lines_none = inspector_lines(
         title="My Thread",
         status="running",
@@ -632,7 +567,7 @@ def test_inspector_lines():
         height=10,
         now=now,
     )
-    assert len(lines_none) == 6
+    assert len(lines_none) == 10
     full_none = "\n".join(l.plain for l in lines_none)
     assert "No usage recorded" in full_none
 
@@ -650,7 +585,7 @@ def test_inspector_lines():
         height=18,
         now=now,
     )
-    assert len(lines_usd) == 9
+    assert len(lines_usd) == 18
     full_usd = "\n".join(l.plain for l in lines_usd)
     assert "$0.02" in full_usd or "$0.021" in full_usd
     total = next(line for line in lines_usd if "Total cost" in line.plain)
@@ -660,7 +595,7 @@ def test_inspector_lines():
 
 
 def test_short_inspector_keeps_all_four_kinds_beside_the_live_line():
-    """At 80 columns the legend wraps; the live line must not push Output out of the box."""
+    """At 80 columns the legend wraps; the streamlined Inspector keeps all four kinds visible."""
     from t3_telemetry.live_activity import LiveActivity
 
     now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
@@ -677,10 +612,9 @@ def test_short_inspector_keeps_all_four_kinds_beside_the_live_line():
         live_activity=act,
     )
     roomy = "\n".join(line.plain for line in inspector_lines(**common, height=20))
-    assert "reasoning" in roomy and "created Nov 14" in roomy
+    assert "reasoning" in roomy and "created Nov 14" not in roomy
 
-    # Eight content rows plus borders need 10; one row short, the created/steps row goes.
-    # Reasoning rides on the model row, so it stays.
+    # Streamlined Inspector: title + model/reasoning + live line + bar + total + 2-row legend = 7 content rows (+2 borders = 9)
     lines = inspector_lines(**common, height=9)
     text = "\n".join(line.plain for line in lines)
     assert len(lines) == 9
@@ -748,7 +682,8 @@ def test_inspector_lines_cache_estimate():
         now=now,
         cache_estimate=None,
     )
-    assert len(with_cache) == len(without_cache) + 1
+    # Fixed height stays identical regardless of whether cache estimate is present.
+    assert len(with_cache) == len(without_cache) == 18
     assert any("Cache expiring 5m" in line.plain for line in with_cache)
     assert not any("Cache expiring" in line.plain for line in without_cache)
 
@@ -779,7 +714,7 @@ def test_inspector_lines_cache_estimate():
         now=now,
         cache_estimate=unknown_est,
     )
-    assert len(with_unknown) == len(without_cache)
+    assert len(with_unknown) == len(without_cache) == 18
 
 
 def test_tab_title():
@@ -875,20 +810,6 @@ def test_renderable_lines():
 
 
 
-def test_usage_row_line_bars_start_in_the_same_column():
-    from t3_telemetry.usage import UsageStats
-    from t3_telemetry.ui import usage_row_line
-    from datetime import datetime, timezone
-
-    stats = UsageStats()
-    stats.add("claude-sonnet-4", datetime(2026, 11, 4, tzinfo=timezone.utc), 100, 900, 0, 20, False, family="Claude")
-    today = usage_row_line("Today", "Nov 15", stats, "tokens", 70, pointed=True, focused=True)
-    week = usage_row_line("This week", "Nov 09–Nov 15", stats, "tokens", 70, pointed=False, focused=True)
-    first_bar = lambda line: min(i for i, ch in enumerate(line.plain) if ch in "█▓▒░")
-    assert first_bar(today) == first_bar(week)
-    assert today.cell_len == week.cell_len == 70
-
-
 def _session_node():
     from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary
     descendant = ThreadTelemetryNode("nested", "Nested", "claude", None, "claude-sonnet-4",
@@ -925,27 +846,6 @@ def test_session_header_segments_and_unicode_truncation():
     assert "Total $" in usd and "$0.00" not in usd
 
 
-def test_activity_preview_content_and_truncated_tools():
-    from t3_telemetry.activity import ActivityEntry
-    from t3_telemetry.models import ModelStep
-    from t3_telemetry.ui import activity_preview_lines
-    empty = activity_preview_lines(None, "tokens", 36, 8)
-    assert len(empty) == 8 and all(line.cell_len == 36 for line in empty)
-    assert "Nothing selected" in empty[1].plain
-    entry = ActivityEntry("id", "Action", "model", "completed", 0, 1, "inference step")
-    assert any("No token usage" in line.plain for line in activity_preview_lines(entry, "tokens", 36, 12))
-    step = ModelStep(1, input_tokens=100, output_tokens=40, thinking_tokens=12,
-                     tool_calls=[f"tool{i}" for i in range(12)])
-    entry = ActivityEntry("id", "Action", "model", "completed", 140, 1, "inference step", detail=step)
-    preview = activity_preview_lines(entry, "tokens", 36, 15)
-    assert len(preview) == 15 and all(line.cell_len == 36 for line in preview)
-    assert not any("thinking" in line.plain for line in preview)
-    assert any("Total" in line.plain and "140" in line.plain for line in preview)
-    assert sum(line.plain.count("■") for line in preview) == 2  # the shared legend, one key per kind
-    assert sum(1 for line in preview if "█" in line.plain) == 1
-    assert "+7 more" in preview[-2].plain
-
-
 def test_subagent_inspector_uses_descendant_rollup():
     from t3_telemetry.ui import subagent_inspector_lines
     inspector = subagent_inspector_lines(_session_node(), "tokens", 36, 14)
@@ -966,3 +866,105 @@ def test_sparkline_distinguishes_gap_zero_unpriced_and_partial():
     assert sp.plain[3] in SPARK_BLOCKS
     assert sp.plain[4] == "█"
     assert any(s.start == 3 and s.style == CHART_YELLOW for s in sp.spans)
+
+
+def test_pace_runout_seconds():
+    from t3_telemetry.limits import WINDOW
+    from t3_telemetry.ui import pace_runout_seconds
+
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    # 25% elapsed (1.25h elapsed, 3.75h remaining): 50% used -> ~1.25h (4500s) until 100%
+    resets_25 = now + timedelta(hours=3, minutes=45)
+    eta = pace_runout_seconds(0.50, resets_25, now, WINDOW)
+    assert eta == pytest.approx(4500.0)
+
+    # Under pace (20% used at 25% elapsed) -> None
+    assert pace_runout_seconds(0.20, resets_25, now, WINDOW) is None
+    # On pace (25% used at 25% elapsed) -> None
+    assert pace_runout_seconds(0.25, resets_25, now, WINDOW) is None
+    # Exhausted (100% used) -> None
+    assert pace_runout_seconds(1.0, resets_25, now, WINDOW) is None
+    # Zero used -> None
+    assert pace_runout_seconds(0.0, resets_25, now, WINDOW) is None
+    # Very early (1% elapsed = 3m into 5h window) -> None
+    resets_early = now + timedelta(hours=4, minutes=57)
+    assert pace_runout_seconds(0.20, resets_early, now, WINDOW) is None
+    # Expired window -> None
+    assert pace_runout_seconds(0.50, now - timedelta(minutes=1), now, WINDOW) is None
+
+
+def test_usage_card_lines_and_usage_row_line():
+    stats = UsageStats()
+    stats.add("claude-sonnet-4-5", None, input=2_000, cache_read=40_000, cache_write=1_000, output=1_500, subagent=False)
+
+    card = usage_card_lines(
+        stats,
+        "tokens",
+        26,
+        title="Today",
+        date_label="Nov 14",
+        spark=[0, 100, 300, None],
+        focused=False,
+        selected=False,
+    )
+    assert len(card) == 6
+    assert all(line.cell_len == 26 and line.no_wrap is True for line in card)
+    plain_card = "\n".join(line.plain for line in card)
+    assert "Today" in plain_card and "Nov 14" in plain_card and "44.5k" in plain_card
+
+    loading_card = usage_card_lines(
+        None,
+        "usd",
+        24,
+        title="This week",
+        date_label="",
+        spark=[],
+        focused=False,
+        selected=False,
+    )
+    assert len(loading_card) == 6
+    assert all(line.cell_len == 24 for line in loading_card)
+    assert "…" in "\n".join(line.plain for line in loading_card)
+
+    row_plain = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=False)
+    assert row_plain.cell_len == 60 and row_plain.no_wrap is True
+    assert "▶" not in row_plain.plain and "Today" in row_plain.plain and "44.5k" in row_plain.plain
+
+    row_sel = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=True)
+    assert row_sel.cell_len == 60
+    assert row_sel.plain.startswith("▶ Today")
+    assert any(SELECTED_ROW_STYLE in str(s.style) for s in row_sel.spans)
+
+
+def test_limit_lines_pace_and_runout_forecast():
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.ui import limit_lines
+
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    # 50% used at 25% of 5h window -> over pace, run-out in 1h 15m
+    row = LimitRow(
+        "claudeAgent", "claude", "Claude",
+        used=0.50, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
+        weekly_used=0.20, weekly_resets_at=now + timedelta(days=4),
+    )
+    wide = limit_lines([row], now, 130)[0]
+    assert wide.cell_len <= 130
+    # used/on-pace % (25% of the window elapsed), bar, countdown, forecast.
+    assert re.search(r"50% / 25%\s+█+░+\s+3h 45m · out in 1h 15m", wide.plain)
+    assert "out in 1h 15m" in wide.plain
+    assert any(s.style == "yellow" and "out in" in wide.plain[s.start:s.end] for s in wide.spans)
+
+    # Narrower width drops forecast cleanly without clipping
+    narrow = limit_lines([row], now, 60)[0]
+    assert narrow.cell_len <= 60
+    assert "out in" not in narrow.plain
+    assert "│" in narrow.plain
+
+    # High usage (>85%) styles forecast red
+    hot_row = LimitRow(
+        "codex", "codex", "Codex",
+        used=0.90, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
+    )
+    hot_line = limit_lines([hot_row], now, 130)[0]
+    assert "out in" in hot_line.plain
+    assert any(s.style == "red" and "out in" in hot_line.plain[s.start:s.end] for s in hot_line.spans)

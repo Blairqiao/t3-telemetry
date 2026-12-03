@@ -1,3 +1,4 @@
+import re
 import io
 import json
 import os
@@ -167,12 +168,13 @@ def test_limit_lines_states():
         LimitRow("agy", "antigravity", "Gemini - Main", note="not available offline"),
     ]
     text = [line.plain for line in limit_lines(rows, NOW, 100)]
-    assert "43%" in text[0] and "resets 14:10 · in 2h 10m" in text[0] and "as of 11:55" in text[0]
-    for line in text[1:3]:  # Reset window and no reading: empty bar, reset unknown.
-        assert "--% ░░░░░░░░░░" in line and "reset time unknown" in line
+    # used/pace (2h 10m left of 5h -> 57% elapsed), bar, countdown.
+    assert re.search(r"43% / 57%\s+█+░+\s+2h 10m", text[0]) and "as of 11:55" in text[0]
+    for line in text[1:3]:  # Reset window and no reading: empty bar, no pace, reset unknown.
+        assert re.search(r"--% / --\s+░+\s+reset unknown", line)
     assert "not available offline" in text[3]
     narrow = limit_lines(rows[:1], NOW, 40)[0].plain
-    assert narrow.endswith("2h 10m") and len(narrow) <= 40
+    assert re.search(r"43% / 57%\s+█+░+\s+2h 10m", narrow) and len(narrow) <= 40
 
 
 def test_format_countdown():
@@ -187,13 +189,13 @@ def test_home_frame_shows_limits_section():
     console.print(_browser_frame([], None, NavigationState(), 30, 100, now=NOW, limits=rows))
     out = console.file.getvalue()
     assert "Limits" in out and "43%" in out
-    assert out.index("Limits") < out.index("Today")
+    assert out.index("Limits") < out.index("Chats")
 
 
 def test_home_frame_drops_limits_when_short():
     rows = [LimitRow("claudeAgent", "claude", "Claude", 0.43, NOW + timedelta(hours=1), NOW)]
-    console = Console(file=io.StringIO(), width=80, height=16, color_system=None)
-    console.print(_browser_frame([], None, NavigationState(), 16, 80, now=NOW, limits=rows))
+    console = Console(file=io.StringIO(), width=80, height=14, color_system=None)
+    console.print(_browser_frame([], None, NavigationState(), 14, 80, now=NOW, limits=rows))
     assert "Limits" not in console.file.getvalue()
 
 
@@ -420,13 +422,15 @@ def test_limit_lines_weekly_column():
         LimitRow("agy", "antigravity", "Gemini", 0.1, NOW + timedelta(hours=1), NOW),
     ]
     wide = [line.plain for line in limit_lines(rows, NOW, 120)]
-    assert "week  20%" in wide[0] and "Fri 14:00 · in 4d 02h" in wide[0]
-    assert wide[0].index("week") == wide[1].index("week")  # columns line up
-    assert "week --%" in wide[1]  # expired weekly window: no guess
-    assert "week" not in wide[2]  # no weekly reading at all
+    assert re.search(r"│\s+20% / 42%\s+█+░+\s+4d 02h", wide[0])
+    # Spare room goes to longer bars: both grow past their 10/6-cell minimum.
+    assert all(len(bar) > 10 for bar in re.findall(r"[█░]+", wide[0]))
+    assert wide[0].index("│") == wide[1].index("│")  # columns line up
+    assert re.search(r"│\s+--% / --", wide[1])  # expired weekly window: no guess
+    assert "│" not in wide[2]  # no weekly reading at all
     for width in range(20, 121):
         assert all(line.cell_len <= width for line in limit_lines(rows, NOW, width))
-    narrow = limit_lines(rows, NOW, 50)[0].plain
+    narrow = limit_lines(rows, NOW, 60)[0].plain
     assert "2h 10m" in narrow and "20%" in narrow
 
 
@@ -441,8 +445,8 @@ def test_limits_strip_weekly():
 def test_limit_lines_divider_before_weekly():
     row = LimitRow("claudeAgent", "claude", "Claude", 0.43, NOW + timedelta(hours=2), NOW,
                    weekly_used=0.2, weekly_resets_at=NOW + timedelta(days=4))
-    assert "2h 00m  │ week  20%" in limit_lines([row], NOW, 120)[0].plain
-    assert "│" not in limit_lines([LimitRow("c", "codex", "Codex", 0.1, NOW + timedelta(hours=1), NOW)], NOW, 120)[0].plain
+    assert re.search(r"2h 00m\s+│\s+20% / 43%", limit_lines([row], NOW, 120)[0].plain)
+    assert "  │" not in limit_lines([LimitRow("c", "codex", "Codex", 0.1, NOW + timedelta(hours=1), NOW)], NOW, 120)[0].plain
 
 
 def test_session_pace_tracks_elapsed_window():
@@ -450,10 +454,12 @@ def test_session_pace_tracks_elapsed_window():
     for used, arrow in ((0.7, "↑"), (0.3, "↓"), (0.5, "→")):
         row = LimitRow("c", "codex", "Codex", used, NOW + timedelta(hours=2.5), NOW)
         assert arrow in limits_strip([row], NOW, 80).plain
-        assert arrow in limit_lines([row], NOW, 80)[0].plain
+        # limit_lines shows used / on-pace % (50% of the window elapsed) instead of an arrow.
+        line = limit_lines([row], NOW, 80)[0].plain
+        assert re.search(rf"{round(used * 100)}% / 50%\s+█", line) and not any(a in line for a in "↑↓→")
     expired = LimitRow("c", "codex", "Codex", 0.7, NOW, NOW)
-    for line in (limits_strip([expired], NOW, 80), *limit_lines([expired], NOW, 80)):
-        assert not any(arrow in line.plain for arrow in "↑↓→")
+    assert not any(arrow in limits_strip([expired], NOW, 80).plain for arrow in "↑↓→")
+    assert "--% / --" in limit_lines([expired], NOW, 80)[0].plain
 
 
 def test_weekly_pace_tracks_seven_day_window():
@@ -461,10 +467,12 @@ def test_weekly_pace_tracks_seven_day_window():
         row = LimitRow("c", "codex", "Codex", weekly_used=used,
                        weekly_resets_at=NOW + timedelta(days=3.5))
         assert f"(wk {round(used * 100)}% {arrow})" in limits_strip([row], NOW, 100).plain
-        assert f"{round(used * 100)}% {arrow}" in limit_lines([row], NOW, 100)[0].plain
+        line = limit_lines([row], NOW, 100)[0].plain
+        assert re.search(rf"│\s+{round(used * 100)}% / 50%\s+█", line) and not any(a in line for a in "↑↓→")
+        assert line.count("│") == 1  # weekly divider
     expired = LimitRow("c", "codex", "Codex", weekly_used=0.7, weekly_resets_at=NOW)
-    for line in (limits_strip([expired], NOW, 100), *limit_lines([expired], NOW, 100)):
-        assert not any(arrow in line.plain for arrow in "↑↓→")
+    assert not any(arrow in limits_strip([expired], NOW, 100).plain for arrow in "↑↓→")
+    assert re.search(r"│\s+--% / --", limit_lines([expired], NOW, 100)[0].plain)
 
 
 def test_limits_reader_uses_stored_quota_readings(tmp_path):
