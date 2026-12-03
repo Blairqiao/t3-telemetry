@@ -365,25 +365,30 @@ def antigravity_rate_model(model: str) -> str:
     return base
 
 
-def parse_rate_table(document: Any) -> dict[str, _ModelRates]:
-    """Parse a LiteLLM rate document into normalized keys + deterministic bare aliases."""
-    table: dict[str, _ModelRates] = {}
-    if not isinstance(document, Mapping):
-        return table
-    for name, raw in document.items():
-        if not isinstance(name, str) or not isinstance(raw, Mapping):
-            continue
-        standard = _read_token_rates(raw, "")
-        if standard is None:
-            continue
-        key = normalize_rate_key(name)
-        if not key:
-            continue
-        table[key] = _ModelRates(
-            speed=_read_speed_rates(raw, standard),
-            context_tiers=_read_context_tiers(raw, standard),
-        )
+def _intern_model_rates(
+    rates: _ModelRates,
+    intern_tr: dict[_TokenRates, _TokenRates],
+    intern_sr: dict[_SpeedRates, _SpeedRates],
+    intern_mr: dict[_ModelRates, _ModelRates],
+) -> _ModelRates:
+    def intern_speed(sr: _SpeedRates) -> _SpeedRates:
+        std = intern_tr.setdefault(sr.standard, sr.standard)
+        fast = intern_tr.setdefault(sr.fast, sr.fast) if sr.fast is not None else None
+        uf = intern_tr.setdefault(sr.ultrafast, sr.ultrafast) if sr.ultrafast is not None else None
+        cand = _SpeedRates(standard=std, fast=fast, ultrafast=uf)
+        return intern_sr.setdefault(cand, cand)
 
+    speed = intern_speed(rates.speed)
+    tiers = (
+        tuple(_ContextTier(threshold_tokens=t.threshold_tokens, rate=intern_speed(t.rate)) for t in rates.context_tiers)
+        if rates.context_tiers
+        else ()
+    )
+    cand = _ModelRates(speed=speed, context_tiers=tiers)
+    return intern_mr.setdefault(cand, cand)
+
+
+def _add_bare_aliases(table: dict[str, _ModelRates]) -> dict[str, _ModelRates]:
     alias_candidates: dict[str, tuple[_ModelRates | None, bool]] = {}
     for key, rate in table.items():
         slash = key.find("/")
@@ -401,6 +406,180 @@ def parse_rate_table(document: Any) -> dict[str, _ModelRates]:
         if rate is not None:
             table[alias] = rate
     return table
+
+
+def _parse_fetched_at_ms(raw_fetched: Any) -> int | None:
+    if not isinstance(raw_fetched, bool) and isinstance(raw_fetched, (int, float)):
+        try:
+            is_valid = math.isfinite(raw_fetched) and raw_fetched >= 0
+        except OverflowError:
+            is_valid = False
+        if is_valid:
+            return int(raw_fetched)
+    return None
+
+
+def _stream_rate_file(file_path: Path) -> tuple[int | None, dict[str, _ModelRates]]:
+    """Stream-parse a T3 usage-model-rates.json file one model entry at a time.
+
+    Avoids materializing the entire raw multi-MB LiteLLM JSON dict tree in memory.
+    """
+    dec = json.JSONDecoder()
+    chunk_size = 65536
+    buf = ""
+    pos = 0
+    eof = False
+
+    with file_path.open("r", encoding="utf-8") as fp:
+        def refill(min_avail: int = 16384) -> None:
+            nonlocal buf, pos, eof
+            if eof or len(buf) - pos >= min_avail:
+                return
+            if pos > 0:
+                buf = buf[pos:]
+                pos = 0
+            while len(buf) < min_avail:
+                chunk = fp.read(chunk_size)
+                if not chunk:
+                    eof = True
+                    break
+                buf += chunk
+
+        def skip_ws() -> None:
+            nonlocal pos
+            while True:
+                refill(1)
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < len(buf) or eof:
+                    return
+
+        def decode_next() -> Any:
+            nonlocal pos
+            while True:
+                skip_ws()
+                if pos >= len(buf):
+                    raise json.JSONDecodeError("Unexpected EOF", buf, pos)
+                try:
+                    val, end = dec.raw_decode(buf, pos)
+                    pos = end
+                    return val
+                except json.JSONDecodeError:
+                    if eof:
+                        raise
+                    old_len = len(buf)
+                    refill(len(buf) - pos + chunk_size)
+                    if len(buf) == old_len and eof:
+                        raise
+
+        skip_ws()
+        if pos >= len(buf) or buf[pos] != "{":
+            # Validate non-object JSON or raise JSONDecodeError if invalid.
+            decode_next()
+            skip_ws()
+            if pos < len(buf) or not eof:
+                raise json.JSONDecodeError("Extra data", buf, pos)
+            return None, {}
+
+        pos += 1
+        fetched_at_ms: int | None = None
+        table: dict[str, _ModelRates] = {}
+        intern_tr: dict[_TokenRates, _TokenRates] = {}
+        intern_sr: dict[_SpeedRates, _SpeedRates] = {}
+        intern_mr: dict[_ModelRates, _ModelRates] = {}
+        first_top = True
+        while True:
+            skip_ws()
+            if pos >= len(buf):
+                raise json.JSONDecodeError("Unexpected EOF", buf, pos)
+            if buf[pos] == "}":
+                pos += 1
+                break
+            if not first_top:
+                if buf[pos] != ",":
+                    raise json.JSONDecodeError("Expected ','", buf, pos)
+                pos += 1
+                skip_ws()
+            first_top = False
+            top_key = decode_next()
+            if not isinstance(top_key, str):
+                raise json.JSONDecodeError("Expected string key", buf, pos)
+            skip_ws()
+            if pos >= len(buf) or buf[pos] != ":":
+                raise json.JSONDecodeError("Expected ':'", buf, pos)
+            pos += 1
+            skip_ws()
+            if top_key == "document" and pos < len(buf) and buf[pos] == "{":
+                pos += 1
+                table.clear()
+                first_doc = True
+                while True:
+                    skip_ws()
+                    if pos >= len(buf):
+                        raise json.JSONDecodeError("Unexpected EOF", buf, pos)
+                    if buf[pos] == "}":
+                        pos += 1
+                        break
+                    if not first_doc:
+                        if buf[pos] != ",":
+                            raise json.JSONDecodeError("Expected ','", buf, pos)
+                        pos += 1
+                        skip_ws()
+                    first_doc = False
+                    name = decode_next()
+                    if not isinstance(name, str):
+                        raise json.JSONDecodeError("Expected string key", buf, pos)
+                    skip_ws()
+                    if pos >= len(buf) or buf[pos] != ":":
+                        raise json.JSONDecodeError("Expected ':'", buf, pos)
+                    pos += 1
+                    raw = decode_next()
+                    if isinstance(raw, Mapping):
+                        standard = _read_token_rates(raw, "")
+                        if standard is not None:
+                            key = normalize_rate_key(name)
+                            if key:
+                                mr = _ModelRates(
+                                    speed=_read_speed_rates(raw, standard),
+                                    context_tiers=_read_context_tiers(raw, standard),
+                                )
+                                table[key] = _intern_model_rates(mr, intern_tr, intern_sr, intern_mr)
+            else:
+                val = decode_next()
+                if top_key == "fetchedAtMs":
+                    fetched_at_ms = _parse_fetched_at_ms(val)
+                elif top_key == "document":
+                    table.clear()
+        skip_ws()
+        if pos < len(buf) or not eof:
+            raise json.JSONDecodeError("Extra data", buf, pos)
+    return fetched_at_ms, _add_bare_aliases(table)
+
+
+def parse_rate_table(document: Any) -> dict[str, _ModelRates]:
+    """Parse a LiteLLM rate document into normalized keys + deterministic bare aliases."""
+    table: dict[str, _ModelRates] = {}
+    if not isinstance(document, Mapping):
+        return table
+    intern_tr: dict[_TokenRates, _TokenRates] = {}
+    intern_sr: dict[_SpeedRates, _SpeedRates] = {}
+    intern_mr: dict[_ModelRates, _ModelRates] = {}
+    for name, raw in document.items():
+        if not isinstance(name, str) or not isinstance(raw, Mapping):
+            continue
+        standard = _read_token_rates(raw, "")
+        if standard is None:
+            continue
+        key = normalize_rate_key(name)
+        if not key:
+            continue
+        mr = _ModelRates(
+            speed=_read_speed_rates(raw, standard),
+            context_tiers=_read_context_tiers(raw, standard),
+        )
+        table[key] = _intern_model_rates(mr, intern_tr, intern_sr, intern_mr)
+
+    return _add_bare_aliases(table)
 
 
 def _rates_at(model_rates: _ModelRates, speed: str, prompt_tokens: int) -> _TokenRates:
@@ -573,15 +752,7 @@ class RateCatalog:
     def from_payload(cls, payload: Any, *, source_path: Path | None = None) -> "RateCatalog":
         if not isinstance(payload, Mapping):
             return cls.empty(source_path=source_path)
-        raw_fetched = payload.get("fetchedAtMs")
-        fetched_at_ms: int | None = None
-        if not isinstance(raw_fetched, bool) and isinstance(raw_fetched, (int, float)):
-            try:
-                is_valid = math.isfinite(raw_fetched) and raw_fetched >= 0
-            except OverflowError:
-                is_valid = False
-            if is_valid:
-                fetched_at_ms = int(raw_fetched)
+        fetched_at_ms = _parse_fetched_at_ms(payload.get("fetchedAtMs"))
         document = payload.get("document")
         if not isinstance(document, Mapping):
             return cls(
@@ -595,10 +766,14 @@ class RateCatalog:
     def from_file(cls, path: Path) -> "RateCatalog":
         file_path = Path(path)
         try:
-            raw = json.loads(file_path.read_text(encoding="utf-8"))
+            fetched_at_ms, table = _stream_rate_file(file_path)
         except (OSError, ValueError, TypeError):
             return cls.empty(source_path=file_path)
-        return cls.from_payload(raw, source_path=file_path)
+        return cls(
+            fetched_at_ms=fetched_at_ms,
+            _table=MappingProxyType(table),
+            source_path=file_path,
+        )
 
     @classmethod
     def from_t3_dir(cls, t3_userdata: Path | None = None) -> "RateCatalog":

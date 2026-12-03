@@ -1971,7 +1971,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     t3_dir = paths.t3_dir(args.t3_dir)
-    rate_catalog = configure_rate_catalog(t3_dir)
     if args.headless:
         store = TelemetryStore(paths.store_path(args.store))
         collector = Collector(store, default_roots(t3_dir), host=paths.local_host(args.host))
@@ -2028,6 +2027,7 @@ def main(argv: list[str] | None = None) -> int:
                 store.close()
 
     if args.quota:
+        configure_rate_catalog(t3_dir)
         store, _ = _synced_store(args, t3_dir)
         try:
             if not offline_mode(args.offline) and not quota_poll_running(store):
@@ -2047,6 +2047,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.days is not None and args.days <= 0:
             print("t3-top: --days must be a positive integer", file=sys.stderr)
             return 2
+        configure_rate_catalog(t3_dir)
         store, _ = _synced_store(args, t3_dir)
         try:
             report = build_reasoning_report(
@@ -2066,6 +2067,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.days is not None and args.days <= 0:
             print("t3-top: --days must be a positive integer", file=sys.stderr)
             return 2
+        configure_rate_catalog(t3_dir)
         store, _ = _synced_store(args, t3_dir)
         try:
             profiles, by_model = collect_ttl_profiles_from_store(
@@ -2138,6 +2140,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.sync:
                 return 0
+            configure_rate_catalog(t3_dir)
             if args.list:
                 nodes = list_root_nodes(snapshot, store, limit=50)
                 if args.json:
@@ -2163,7 +2166,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Mode 4: Live TUI mode
     try:
-        return run_live_loop(args, console=console, _rate_catalog=rate_catalog)
+        return run_live_loop(args, console=console)
     except KeyboardInterrupt:
         return 0
 
