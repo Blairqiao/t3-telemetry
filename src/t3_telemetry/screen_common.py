@@ -159,11 +159,11 @@ _HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "Navigation",
         (
-            ("1 / 2 / 3", "Switch Overview / Usage / Quota"),
+            ("1 / 2 / 3", "Switch main tabs"),
             ("Tab  ←/→", "Cycle top-level tabs"),
             ("f / F", "Filter provider"),
-            ("?", "Toggle this help overlay"),
-            ("Esc", "Back / return to Overview"),
+            ("?", "Toggle this help"),
+            ("Esc", "Back / Overview"),
             ("q / Ctrl+C", "Quit"),
         ),
     ),
@@ -171,18 +171,18 @@ _HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "Overview & Session",
         (
             ("↑↓ / j k", "Move row selection"),
-            ("Enter / e", "Open chat or subagent"),
-            ("t", "Toggle T3 / All chats"),
-            ("i", "Toggle Inspector pane"),
-            ("Tab / 1 2", "Session Overview / Subagents"),
-            ("m", "Expand per-model rows"),
-            ("$ / c", "Toggle tokens / est. cost"),
+            ("Enter / e", "Open chat / subagent"),
+            ("t", "Toggle T3 / All"),
+            ("i", "Toggle Inspector"),
+            ("Tab / 1 2", "Overview / Subagents"),
+            ("m", "Expand model rows"),
+            ("$ / c", "Toggle tokens / cost"),
         ),
     ),
     (
         "Usage",
         (
-            ("Enter / d", "Cycle window (7/14/30/90d)"),
+            ("Enter / d", "Window (7/14/30/90d)"),
             ("↑↓ / j k", "Scroll dashboard"),
             ("r", "Refresh usage data"),
         ),
@@ -191,11 +191,11 @@ _HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         "Quota",
         (
             ("↑↓ / j k", "Select model / scroll"),
-            ("Enter / e", "Toggle inline effort levels"),
-            ("v / V", "Cycle window (all / 5h / wk)"),
-            ("u / b", "Cycle effort unit / baseline"),
-            ("m", "Show all / confident fits"),
-            ("$ / c", "Toggle tokens / est. cost"),
+            ("Enter / e", "Toggle effort levels"),
+            ("v / V", "Window (all / 5h / wk)"),
+            ("u / b", "Effort unit / baseline"),
+            ("m", "All / confident fits"),
+            ("$ / c", "Toggle tokens / cost"),
             ("r", "Refresh quota data"),
         ),
     ),
@@ -264,7 +264,7 @@ def help_modal_overlay(base_lines: list[Text], width: int, height: int) -> list[
     inner_w = max(1, box_w - 4)
 
     if inner_w >= 60:
-        col_gap = 2
+        col_gap = 3
         left_w = (inner_w - col_gap) // 2
         right_w = inner_w - col_gap - left_w
         left_col = [
@@ -273,9 +273,9 @@ def help_modal_overlay(base_lines: list[Text], width: int, height: int) -> list[
             *_help_group_lines(_HELP_GROUPS[1][0], _HELP_GROUPS[1][1], left_w, key_w=10),
         ]
         right_col = [
-            *_help_group_lines(_HELP_GROUPS[2][0], _HELP_GROUPS[2][1], right_w, key_w=10),
+            *_help_group_lines(_HELP_GROUPS[2][0], _HELP_GROUPS[2][1], right_w, key_w=9),
             Text(" " * right_w, no_wrap=True),
-            *_help_group_lines(_HELP_GROUPS[3][0], _HELP_GROUPS[3][1], right_w, key_w=10),
+            *_help_group_lines(_HELP_GROUPS[3][0], _HELP_GROUPS[3][1], right_w, key_w=9),
         ]
         content = hstack([left_col, right_col], [left_w, right_w], gap=col_gap)
     else:

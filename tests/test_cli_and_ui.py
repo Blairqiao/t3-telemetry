@@ -4492,6 +4492,8 @@ def test_browser_frame_all_routes_and_help_modal_at_reference_and_narrow(height:
             assert "Keyboard Shortcuts" in text
             assert "Esc / ? close" in text
             assert "Navigation" in text and "Usage" in text and "Quota" in text
+            modal_rows = [l for l in lines if "│" in l and ("Switch" in l or "Cycle" in l or "Toggle" in l or "Window" in l)]
+            assert modal_rows and all("..." not in l and "…" not in l for l in modal_rows), modal_rows
         else:
             assert "1" in lines[1] and "Overview" in lines[1] and "Usage" in lines[1] and "Quota" in lines[1]
             assert "? keys" in lines[-1] and "q quit" in lines[-1]
