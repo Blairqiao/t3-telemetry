@@ -1595,7 +1595,8 @@ def _overview_usage_strip(usage, nav, inner_height: int, inner_width: int, now: 
             usage_card_lines(
                 stats, nav.measure, width,
                 title=PERIOD_LABELS.get(key, "Lifetime"),
-                date_label=date_label,
+                # Cards are too narrow for a date beside the title; it only got cut off.
+                date_label="",
                 spark=period_spark(period, nav.measure, now, nav.home_provider) if period else [],
                 focused=False,
                 selected=False,
