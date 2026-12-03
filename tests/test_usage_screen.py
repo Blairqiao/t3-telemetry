@@ -201,7 +201,6 @@ def test_heatmap_and_highlights_details():
         active_days=5,
         daily_avg_tokens=1_500_000,
         daily_avg_usd=3.10,
-        cost_per_1m_usd=2.05,
         busiest_date=date(2026, 11, 3),
         busiest_tokens=3_200_000,
         busiest_usd=5.40,
@@ -216,5 +215,6 @@ def test_heatmap_and_highlights_details():
     assert "busiest Wed" in full
     assert "■" in full and "□" in full
     assert "5/7" in full and "Cache hit" in full and "Subagents" in full
+    assert "Cost per 1M" not in full
     assert any(ch in full for ch in ("━", "╸", "─"))
     assert all(l.cell_len == 106 for l in row_lines)

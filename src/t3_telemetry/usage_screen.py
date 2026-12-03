@@ -227,13 +227,6 @@ def _highlights_body(pace: PaceHighlights, iw: int) -> list[Text]:
         avg_val = Text("—", style=DIM_STYLE)
     lines.append(_kv("Daily avg", avg_val))
 
-    # Cost per 1M
-    if pace.cost_per_1m_usd is not None:
-        cpm_val = Text(f"~{format_usd(pace.cost_per_1m_usd)}", style=COST_STYLE)
-    else:
-        cpm_val = Text("—", style=DIM_STYLE)
-    lines.append(_kv("Cost per 1M", cpm_val))
-
     # Busiest day
     if pace.busiest_date is not None and pace.busiest_tokens > 0:
         b_val = Text(no_wrap=True)

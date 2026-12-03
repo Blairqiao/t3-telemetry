@@ -1601,7 +1601,6 @@ def test_dashboard_empty_store():
     assert dash.pace.active_days == 0
     assert dash.pace.daily_avg_tokens == 0
     assert dash.pace.daily_avg_usd == 0.0
-    assert dash.pace.cost_per_1m_usd is None
     assert dash.pace.busiest_date is None
     assert dash.pace.cache_hit_pct is None
     assert dash.pace.subagent_share_pct is None
@@ -1744,14 +1743,11 @@ def test_dashboard_unpriced_and_partial_pricing_states(tmp_path):
     dash_codex = report.dashboard(days=7, provider="codex")
     assert dash_codex.today.pricing_state == "all_unpriced"
     assert dash_codex.today.cost_usd == 0.0
-    assert dash_codex.pace.cost_per_1m_usd is None
     assert dash_codex.models[0].pricing_state == "all_unpriced"
 
     dash_all = report.dashboard(days=7, provider="all")
     assert dash_all.today.pricing_state == "partial"
     assert dash_all.today.cost_usd > 0.0
-    assert dash_all.pace.cost_per_1m_usd is not None
-    assert dash_all.pace.cost_per_1m_usd > 0.0
     store.close()
 
 
@@ -1833,7 +1829,6 @@ def test_pace_highlights_for_calendar_rolling_empty_and_unpriced(tmp_path):
     assert pace_today.busiest_date == date(2026, 11, 4)
     assert pace_today.busiest_tokens == 5500
     assert pace_today.subagent_share_pct == pytest.approx(1000 / 5500 * 100.0)
-    assert pace_today.cost_per_1m_usd is not None and pace_today.cost_per_1m_usd > 0.0
 
     # This week (Mon..Wed elapsed = 3 days; Mon 21_000 + Wed 5500 + 99_000 because Wed midnight <= NOW)
     week_p = report.period("week", 0, "claude")
@@ -1849,7 +1844,6 @@ def test_pace_highlights_for_calendar_rolling_empty_and_unpriced(tmp_path):
     assert pace_codex.active_days == 1
     assert pace_codex.daily_avg_tokens == 5000
     assert pace_codex.daily_avg_usd == 0.0
-    assert pace_codex.cost_per_1m_usd is None
     assert pace_codex.busiest_date == date(2026, 10, 20)
 
     # Empty provider period
@@ -1858,7 +1852,6 @@ def test_pace_highlights_for_calendar_rolling_empty_and_unpriced(tmp_path):
     assert pace_empty.active_days == 0
     assert pace_empty.daily_avg_tokens == 0
     assert pace_empty.daily_avg_usd == 0.0
-    assert pace_empty.cost_per_1m_usd is None
     assert pace_empty.busiest_date is None
     assert pace_empty.cache_hit_pct is None
     assert pace_empty.subagent_share_pct is None

@@ -116,7 +116,6 @@ class PaceHighlights:
     active_days: int
     daily_avg_tokens: int
     daily_avg_usd: float
-    cost_per_1m_usd: float | None
     busiest_date: date | None
     busiest_tokens: int
     busiest_usd: float
@@ -769,7 +768,6 @@ class UsageReport:
 
         day_tokens: dict[date, int] = {}
         day_usd: dict[date, float] = {}
-        day_unpriced: dict[date, int] = {}
         elapsed_dates: set[date] = set()
         non_future_indices: list[int] = []
 
@@ -789,10 +787,6 @@ class UsageReport:
                 usd = sum(period.cost_buckets[i].values())
                 if usd:
                     day_usd[d] = day_usd.get(d, 0.0) + usd
-            if i < len(period.unpriced_buckets):
-                unp = sum(period.unpriced_buckets[i].values())
-                if unp:
-                    day_unpriced[d] = day_unpriced.get(d, 0) + unp
 
         if elapsed_dates:
             window_days = len(elapsed_dates)
@@ -803,7 +797,6 @@ class UsageReport:
         active_days = 0
         w_total = 0
         w_usd = 0.0
-        w_unp = 0
         busiest_date: date | None = None
         busiest_tokens = 0
         busiest_usd = 0.0
@@ -816,7 +809,6 @@ class UsageReport:
             active_days += 1
             w_total += d_tok
             w_usd += d_usd
-            w_unp += day_unpriced.get(d, 0)
             if d_tok > busiest_tokens:
                 busiest_tokens = d_tok
                 busiest_date = d
@@ -824,13 +816,6 @@ class UsageReport:
 
         daily_avg_tokens = round(w_total / active_days) if active_days > 0 else 0
         daily_avg_usd = (w_usd / active_days) if active_days > 0 else 0.0
-        w_pstate = pricing_state(w_total, w_unp)
-        priced_tokens = w_total - w_unp
-        cost_per_1m_usd = (
-            (w_usd * 1_000_000.0 / priced_tokens)
-            if priced_tokens > 0 and w_pstate != "all_unpriced"
-            else None
-        )
 
         if period.scope_buckets:
             w_sub = sum(
@@ -849,7 +834,6 @@ class UsageReport:
             active_days=active_days,
             daily_avg_tokens=daily_avg_tokens,
             daily_avg_usd=daily_avg_usd,
-            cost_per_1m_usd=cost_per_1m_usd,
             busiest_date=busiest_date,
             busiest_tokens=busiest_tokens,
             busiest_usd=busiest_usd,
@@ -1045,7 +1029,7 @@ class UsageReport:
 
         # Pace highlights over the selected `days` window.
         active_days = 0
-        w_total = w_prompt = w_cr = w_unp = w_sub = 0
+        w_total = w_prompt = w_cr = w_sub = 0
         w_usd = 0.0
         busiest_date: date | None = None
         busiest_tokens = 0
@@ -1062,7 +1046,6 @@ class UsageReport:
                     w_prompt += d_prompt
                     w_cr += row[1]
                     w_usd += row[4]
-                    w_unp += row[5]
                     w_sub += row[6]
                     if d_total > busiest_tokens:
                         busiest_tokens = d_total
@@ -1072,19 +1055,11 @@ class UsageReport:
 
         daily_avg_tokens = round(w_total / active_days) if active_days > 0 else 0
         daily_avg_usd = (w_usd / active_days) if active_days > 0 else 0.0
-        w_pstate = pricing_state(w_total, w_unp)
-        priced_tokens = w_total - w_unp
-        cost_per_1m_usd = (
-            (w_usd * 1_000_000.0 / priced_tokens)
-            if priced_tokens > 0 and w_pstate != "all_unpriced"
-            else None
-        )
         pace = PaceHighlights(
             window_days=norm_days,
             active_days=active_days,
             daily_avg_tokens=daily_avg_tokens,
             daily_avg_usd=daily_avg_usd,
-            cost_per_1m_usd=cost_per_1m_usd,
             busiest_date=busiest_date,
             busiest_tokens=busiest_tokens,
             busiest_usd=busiest_usd,
