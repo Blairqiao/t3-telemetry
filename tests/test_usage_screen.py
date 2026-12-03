@@ -106,8 +106,9 @@ def test_usage_frame_renders_all_calendar_and_rolling_periods_without_scroll_at_
 
     # Side-by-side Activity heatmap | Highlights at inner_width=106 (>= 90).
     assert any("Activity heatmap" in line.plain and "Highlights" in line.plain for line in body)
-    # Distinct provider shapes rendered in Providers & models.
-    assert "● Claude" in full and "▲ Codex" in full and "◆ Antigravity" in full
+    # Providers & models rows name providers without shape markers.
+    assert "Claude" in full and "Codex" in full and "Antigravity" in full
+    assert not any(ch in full for ch in "◆▲○")
 
 
 def test_usage_frame_graph_split_models_expanded_and_narrow_scroll():
@@ -120,7 +121,7 @@ def test_usage_frame_graph_split_models_expanded_and_narrow_scroll():
     scope_text = "\n".join(line.plain for line in body_scope)
     assert "scope" in scope_text
     assert "Main" in scope_text and "Subagents" in scope_text
-    assert "▾ ● Claude · 2 models" in scope_text
+    assert "▾ Claude · 2 models" in scope_text
     assert "claude-opus-5-5" in scope_text and "claude-sonnet-5-5" in scope_text
 
     # Narrow 80x24 stacks Activity heatmap & Highlights and scrolls cleanly with clamping.
@@ -142,7 +143,7 @@ def test_usage_frame_graph_split_models_expanded_and_narrow_scroll():
     assert any("Highlights" in l.plain for l in tall_narrow)
 
 
-def test_usage_frame_header_flash_toast_provider_shape_and_loading_empty():
+def test_usage_frame_header_flash_toast_and_loading_empty():
     report = _build_multi_provider_report()
 
     nav = NavigationState(

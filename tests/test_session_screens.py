@@ -436,7 +436,7 @@ def test_subagents_table_narrow_keeps_total_and_drops_detail_as_a_group():
         assert all(len(line) <= width for line in lines)
 
 
-def test_subagents_tab_selection_highlight_and_provider_shapes():
+def test_subagents_tab_selection_highlight_and_model_pills():
     from t3_telemetry.session_screens import _subagents_tab_body
 
     agy_child = ThreadTelemetryNode(
@@ -460,8 +460,8 @@ def test_subagents_tab_selection_highlight_and_provider_shapes():
     lines = _subagents_tab_body(parent, nav, screen, 20, 120)
     full = "\n".join(l.plain for l in lines)
     assert "▶ Agy Child" in full
-    assert "◆ neon-4" in full
-    assert "▲ sol-6.1" in full
+    assert "● neon-4" in full
+    assert "● sol-6.1" in full
     assert "● opus-5.5" in full
     selected_line = next(l for l in lines if "▶ Agy Child" in l.plain)
     assert any("bold cyan" in str(s.style) for s in selected_line.spans)

@@ -234,7 +234,7 @@ def test_quota_page_shows_capacity_cost_left_and_relative_without_burn_reset_blo
     text = "\n".join(line.plain for line in body)
 
     # Providers each have their own panels with distinct provider shapes.
-    assert "◆ Antigravity" in text and "● Claude" in text and "▲ Codex" in text
+    assert "Antigravity" in text and "Claude" in text and "Codex" in text
 
     # Both 5h and weekly sections appear with active-unit capacity, remaining, and relative usage.
     assert "5-hour quota" in text and "Weekly quota" in text
@@ -265,9 +265,9 @@ def test_quota_page_expanded_and_filters():
     exp_text = "\n".join(line.plain for line in _quota_body(report, nav_exp, 40, 116, now))
     assert "claude-haiku-5-5" in exp_text and "(low)" in exp_text
     assert "collecting (2/5)" in exp_text
-    assert "▲ Codex" in exp_text
+    assert "─ Codex " in exp_text
     # Within Codex's panel, both 5h collecting and weekly weak fit are separated
-    codex_panel_section = exp_text.split("▲ Codex", 1)[1]
+    codex_panel_section = exp_text.split("─ Codex ", 1)[1]
     assert "5-hour quota" in codex_panel_section and "Weekly quota" in codex_panel_section
 
     # Window filter: 5h only vs weekly only.

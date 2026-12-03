@@ -29,7 +29,6 @@ from t3_telemetry.ui import (
     format_tokens,
     header_right_badge,
     magnitude_text,
-    provider_shape,
     renderable_lines,
     section_rule,
     short_model,
@@ -376,7 +375,6 @@ def _window_section_lines(
                 entry.instance_id, entry.pool, compact=True, omit_all=True, account_labels=account_labels
             )
             header = Text(no_wrap=True)
-            header.append(f"{provider_shape(fam)} ", style=PROVIDER_STYLES.get(fam, "dim"))
             header.append(label, style="bold")
             if status_note:
                 header.append(f"  ({status_note})", style="dim")
@@ -468,7 +466,6 @@ def _window_section_lines(
             entry.instance_id, entry.pool, compact=compact_names, omit_all=True, account_labels=account_labels
         )
         pool_cell = Text(no_wrap=True)
-        pool_cell.append(f"{provider_shape(fam)} ", style=PROVIDER_STYLES.get(fam, "dim"))
         pool_cell.append(label, style="bold")
         if status_note:
             pool_cell.append(f"  ({status_note})", style="dim")
@@ -604,7 +601,6 @@ def _quota_body(
         if provider_lines:
             note = "all models" if nav.quota_expanded else "confident fits"
             title = Text.assemble(
-                (f"{provider_shape(family)} ", PROVIDER_STYLES.get(family, "dim")),
                 (family, f"bold {PROVIDER_STYLES.get(family, 'cyan')}"),
             )
             current_body_len = len(body)

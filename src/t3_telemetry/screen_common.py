@@ -7,7 +7,7 @@ from rich.text import Text
 from t3_telemetry.models import ThreadTelemetryNode
 from t3_telemetry.providers import family_label
 from t3_telemetry.tui import TOP_TABS, NavigationState
-from t3_telemetry.ui import PROVIDER_STYLES, boxed, format_measure, hstack, provider_shape
+from t3_telemetry.ui import PROVIDER_STYLES, boxed, format_measure, hstack
 from t3_telemetry.usage import node_cost, pricing_state
 
 _TAB_INACTIVE_STYLE = "#8a8a8a"
@@ -76,7 +76,7 @@ def _provider_chip(provider: str, *, short: bool = False) -> Text:
         chip.append("All", style="dim")
     else:
         fam = family_label(provider)
-        chip.append(f"{provider_shape(fam)} {fam}", style=f"bold {PROVIDER_STYLES.get(fam, 'cyan')}")
+        chip.append(fam, style=f"bold {PROVIDER_STYLES.get(fam, 'cyan')}")
     chip.append(" (f)", style="dim")
     return chip
 

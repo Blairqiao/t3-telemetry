@@ -19,7 +19,6 @@ from t3_telemetry.ui import (
     CHART_VIOLET,
     CHART_YELLOW,
     HEADER_SEP,
-    PROVIDER_SHAPES,
     PROVIDER_STYLES,
     _period_cost_text,
     boxed,
@@ -33,7 +32,6 @@ from t3_telemetry.ui import (
     period_model_rows,
     period_speed_lines,
     period_summary_lines,
-    provider_shape,
     renderable_lines,
     usage_graph_lines,
 )

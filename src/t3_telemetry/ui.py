@@ -91,12 +91,6 @@ CHART_VIOLET = "#af87ff"
 CHART_NEUTRAL = "#a8a8a8"
 
 PROVIDER_STYLES = {"Claude": CHART_ORANGE, "Codex": CHART_AQUA, "Antigravity": CHART_VIOLET, "Other": CHART_NEUTRAL}
-PROVIDER_SHAPES: dict[str, str] = {
-    "Antigravity": "◆",
-    "Claude": "●",
-    "Codex": "▲",
-    "Other": "○",
-}
 _REASONING_STYLES = {
     "minimal": CHART_BLUE,
     "low": CHART_AQUA,
@@ -154,19 +148,10 @@ def subagent_count(n: int) -> str:
     return f"{n} sub" if n == 1 else f"{n} subs"
 
 
-def provider_shape(family: str | None) -> str:
-    """Return the distinct geometric marker for a provider family."""
-    if not family:
-        return PROVIDER_SHAPES["Other"]
-    if family in PROVIDER_SHAPES:
-        return PROVIDER_SHAPES[family]
-    return PROVIDER_SHAPES.get(family_label(family.lower()), PROVIDER_SHAPES["Other"])
-
-
 def model_pill(model: str | None, family: str | None = None) -> Text:
-    """Formatted model badge with provider shape and short model name."""
+    """Formatted model badge with provider dot and short model name."""
     style = PROVIDER_STYLES.get(family, CHART_NEUTRAL)
-    return Text(f"{provider_shape(family)} {short_model(split_model_reasoning(model)[0])}", style=style)
+    return Text(f"{MODEL_DOT} {short_model(split_model_reasoning(model)[0])}", style=style)
 
 
 def model_provider_line(model: str | None, family: str | None, provider_label: str | None = None) -> Text:
@@ -659,7 +644,7 @@ def _provider_model_rows(
     if len(providers) > max_rows:
         visible = providers[:max_rows - 1]
         return [
-            PeriodModelRow(f"{provider_shape(p)} {p}", f"bold {PROVIDER_STYLES[p]}", provider_usage(p), provider=p.lower()) for p in visible
+            PeriodModelRow(p, f"bold {PROVIDER_STYLES[p]}", provider_usage(p), provider=p.lower()) for p in visible
         ] + [PeriodModelRow(f"+{len(providers) - len(visible)} more providers", "dim", None)]
     remaining = max_rows - len(providers)
     rows: list[PeriodModelRow] = []
@@ -667,21 +652,20 @@ def _provider_model_rows(
         models = stats.provider_models.get(p, {})
         usage = provider_usage(p)
         style = f"bold {PROVIDER_STYLES[p]}"
-        shape = provider_shape(p)
         if len(models) == 1:
             name = next(iter(models))
-            rows.append(PeriodModelRow(f"{shape} {p} · {name}", style, usage, model_key(p, name), p.lower()))
+            rows.append(PeriodModelRow(f"{p} · {name}", style, usage, model_key(p, name), p.lower()))
         elif expanded and len(models) >= 2 and len(models) <= remaining:
-            rows.append(PeriodModelRow(f"▾ {shape} {p} · {len(models)} models", style, None))
+            rows.append(PeriodModelRow(f"▾ {p} · {len(models)} models", style, None))
             ordered = sorted(models.items(), key=lambda item: _model_sort_key(item, measure))
             for i, (name, model) in enumerate(ordered):
                 rows.append(PeriodModelRow(f"  {'└' if i == len(ordered) - 1 else '├'} {name}",
                                            "", model, model_key(p, name), p.lower()))
             remaining -= len(models)
         elif len(models) >= 2:
-            rows.append(PeriodModelRow(f"▸ {shape} {p} · {len(models)} models", style, usage, provider=p.lower()))
+            rows.append(PeriodModelRow(f"▸ {p} · {len(models)} models", style, usage, provider=p.lower()))
         else:
-            rows.append(PeriodModelRow(f"{shape} {p}", style, usage, provider=p.lower()))
+            rows.append(PeriodModelRow(p, style, usage, provider=p.lower()))
     return rows
 
 

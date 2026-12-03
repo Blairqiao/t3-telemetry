@@ -1890,18 +1890,18 @@ def test_provider_model_table_rows_and_widths():
         console = Console(width=width, record=True)
         console.print(table)
         output = console.export_text()
-        assert output.index('▾ ● Claude · 2 models') < output.index('├ claude-opus') < output.index('└ claude-sonnet') < output.index('▲ Codex')
+        assert output.index('▾ Claude · 2 models') < output.index('├ claude-opus') < output.index('└ claude-sonnet') < output.index('Codex')
         assert table.row_count == provider_model_row_count(stats, 4, expanded=True) == 4
         assert len(output.splitlines()) == 5
         # The expanded provider row is a label only: its totals live in the model rows.
-        header_row = next(line for line in output.splitlines() if '▾ ● Claude' in line)
-        assert header_row.replace('▾ ● Claude · 2 models', '').strip() == ''
+        header_row = next(line for line in output.splitlines() if '▾ Claude' in line)
+        assert header_row.replace('▾ Claude · 2 models', '').strip() == ''
     # Collapsed (the default): one row of totals per provider, even with room to spare.
     table = build_provider_model_table(stats, 'tokens', 120, max_rows=10)
     console = Console(width=120, record=True)
     console.print(table)
     output = console.export_text()
-    assert '▸ ● Claude · 2 models' in output and 'claude-opus' not in output
+    assert '▸ Claude · 2 models' in output and 'claude-opus' not in output
     assert table.row_count == provider_model_row_count(stats, 10) == 2
     # Active Total precedes the kind columns, which follow the Mix bar's order.
     head = output.splitlines()[0]
@@ -1910,7 +1910,7 @@ def test_provider_model_table_rows_and_widths():
     console = Console(width=120, record=True)
     console.print(table)
     output = console.export_text()
-    assert '▸ ● Claude · 2 models' in output
+    assert '▸ Claude · 2 models' in output
     assert '$' in output and 'unpriced' in output
     assert table.row_count == provider_model_row_count(stats, 2) == 2
     assert provider_model_row_count(UsageStats(), 2) == 1
@@ -2490,17 +2490,17 @@ def test_tab_bar_line_and_footer():
 
     nav_claude = NavigationState(tab="usage", home_provider="claude")
     bar_claude = tab_bar_line(nav_claude, 110)
-    assert "2 ● Usage" in bar_claude.plain and "Provider: ● Claude (f)" in bar_claude.plain
+    assert "2 ● Usage" in bar_claude.plain and "Provider: Claude (f)" in bar_claude.plain
 
     nav_agy = NavigationState(tab="overview", home_provider="antigravity")
-    assert "Provider: ◆ Antigravity (f)" in tab_bar_line(nav_agy, 110).plain
+    assert "Provider: Antigravity (f)" in tab_bar_line(nav_agy, 110).plain
 
     nav_narrow = NavigationState(tab="quota", home_provider="codex")
     bar_narrow = tab_bar_line(nav_narrow, 60)
     assert bar_narrow.cell_len == 60
     assert "3 ● Quota" in bar_narrow.plain
     assert "Provider:" not in bar_narrow.plain
-    assert "▲ Codex (f)" in bar_narrow.plain
+    assert "Codex (f)" in bar_narrow.plain
 
     nav_sess = NavigationState(stack=[ScreenState("t1", child_ids=["c1"])])
     bar_sess = tab_bar_line(nav_sess, 110, session_subagents=2, session_focus="overview")

@@ -14,7 +14,6 @@ from t3_telemetry.ui import (
     CHART_BLUE,
     CHART_NEUTRAL,
     MODEL_DOT,
-    PROVIDER_SHAPES,
     PROVIDER_STYLES,
     ROW_POINTER,
     SELECTED_ROW_STYLE,
@@ -27,7 +26,6 @@ from t3_telemetry.ui import (
     inspector_lines,
     magnitude_text,
     model_pill,
-    provider_shape,
     renderable_lines,
     short_model,
     sparkline,
@@ -426,15 +424,6 @@ def test_kind_legend_lines_and_kpi_lines_hierarchy_rebalance():
 
 
 def test_model_pill():
-    assert PROVIDER_SHAPES == {"Antigravity": "◆", "Claude": "●", "Codex": "▲", "Other": "○"}
-    assert provider_shape("Antigravity") == "◆"
-    assert provider_shape("Claude") == "●"
-    assert provider_shape("Codex") == "▲"
-    assert provider_shape("Other") == "○"
-    assert provider_shape("antigravity") == "◆"
-    assert provider_shape(None) == "○"
-    assert provider_shape("nonexistent") == "○"
-
     pill = model_pill("claude-opus-5-5", "Claude")
     assert "[" not in pill.plain and "]" not in pill.plain
     assert pill.plain == "● opus-5.5"
@@ -442,21 +431,21 @@ def test_model_pill():
 
     pill_codex = model_pill("gpt-6-astra", "Codex")
     assert "[" not in pill_codex.plain and "]" not in pill_codex.plain
-    assert pill_codex.plain == "▲ astra-6"
+    assert pill_codex.plain == "● astra-6"
     assert pill_codex.style == PROVIDER_STYLES["Codex"]
 
     pill_agy = model_pill("gemini-4-neon", "Antigravity")
-    assert pill_agy.plain == "◆ neon-4"
+    assert pill_agy.plain == "● neon-4"
     assert pill_agy.style == PROVIDER_STYLES["Antigravity"]
 
     pill_none = model_pill(None, "Other")
     assert "[" not in pill_none.plain and "]" not in pill_none.plain
-    assert pill_none.plain == "○ unknown"
+    assert pill_none.plain == "● unknown"
     assert pill_none.style == PROVIDER_STYLES["Other"]
 
     pill_unknown_family = model_pill("m", "nonexistent")
     assert "[" not in pill_unknown_family.plain and "]" not in pill_unknown_family.plain
-    assert pill_unknown_family.plain == "○ m"
+    assert pill_unknown_family.plain == "● m"
     assert pill_unknown_family.style == CHART_NEUTRAL
 
 
