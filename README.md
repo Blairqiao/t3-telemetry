@@ -217,7 +217,7 @@ an unavailable comparison, such as a model without baseline samples.
 | `--unit turn\|step\|both` | Choose the aggregation unit for reasoning report text output. |
 | `--baseline LEVEL` | Set the reasoning level used for comparison. Defaults to `medium`. |
 | `--provider PROVIDER` | Filter the reasoning report by provider. Defaults to `all`. |
-| `--headless` | Track without the dashboard until Ctrl-C: sync session files every 5 seconds and record quota readings every 60. See [Headless tracking](#headless-tracking). |
+| `--headless` | Track without the dashboard until Ctrl-C: sync session files every 5 seconds while sessions are active (every 30 when idle) and record quota readings every 60. See [Headless tracking](#headless-tracking). |
 | `--view-only` | Open the dashboard without syncing or polling, reading a store that a `--headless` process keeps current. |
 | `--quota-poll` | Record quota readings every 60 seconds without the dashboard or session sync. |
 | `--offline` | Run offline: disable live 5h and weekly limits from `agy`, `claude`, or `codex` (env: `T3_TELEMETRY_OFFLINE=1`). |

@@ -4750,7 +4750,7 @@ def test_run_headless_syncs_and_polls_until_stopped(tmp_path, monkeypatch):
     store = TelemetryStore(tmp_path / "store.db")
     collector, poller = Collector(), Poller()
     assert cli.run_headless(store, collector, poller, tmp_path, out=output.append, stop=stop,
-                            sync_seconds=0.01, max_quota_rounds=1) == 0
+                            sync_seconds=0.01, idle_sync_seconds=0.01, max_quota_rounds=1) == 0
     assert stop.is_set() and poller.polls == 1 and collector.syncs >= 2
     assert tracker_running(store) and quota_poll_running(store)
     notes = [line.split(" ", 1)[1] for line in output if " recorded " not in line]
@@ -4773,4 +4773,35 @@ def test_run_headless_offline_only_syncs(tmp_path):
     assert cli.run_headless(store, Collector(), None, tmp_path, out=lambda _line: None, stop=stop) == 0
     from t3_telemetry.quota_log import quota_poll_running, tracker_running
     assert tracker_running(store) and not quota_poll_running(store)
+    store.close()
+
+
+def test_run_headless_slows_syncing_when_sessions_go_quiet(tmp_path):
+    import threading
+    from types import SimpleNamespace
+    from t3_telemetry import cli
+    from t3_telemetry.store import TelemetryStore
+
+    waits: list[float] = []
+    clock = [0.0]
+    reads = iter([1, 0, 0])
+
+    class Collector:
+        def sync(self, _snapshot):
+            return SimpleNamespace(files_read=next(reads), steps_written=0)
+
+    class Stop(threading.Event):
+        def wait(self, timeout=None):
+            if timeout is None or timeout >= 3600:
+                return super().wait(timeout)
+            waits.append(timeout)
+            clock[0] += 200  # New data at t=0 is older than two minutes by the next sync.
+            if len(waits) == 3:
+                self.set()
+            return self.is_set()
+
+    store = TelemetryStore(tmp_path / "store.db")
+    assert cli.run_headless(store, Collector(), None, tmp_path, out=lambda _l: None, stop=Stop(),
+                            sync_seconds=5, idle_sync_seconds=30, _clock=lambda: clock[0]) == 0
+    assert waits == [5, 30, 30]
     store.close()

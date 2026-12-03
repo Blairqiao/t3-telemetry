@@ -156,6 +156,8 @@ ASLEEP_INTERVAL_SECONDS = 5.0
 ACTIVE_SYNC_SECONDS = 5.0
 IDLE_SYNC_SECONDS = 30.0
 QUOTA_POLL_SECONDS = 60
+# --headless keeps the fast sync cadence this long after a sync last found new data.
+HEADLESS_ACTIVE_SECONDS = 120.0
 # The quota poll prunes the sync change log about hourly (a hub never pushes, so nothing else would).
 PRUNE_EVERY_ROUNDS = 60
 
@@ -240,8 +242,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--quota-poll", action="store_true",
                         help="Record 5h and weekly quota readings every 60 seconds until Ctrl-C, without the TUI.")
     parser.add_argument("--headless", action="store_true",
-                        help="Track without the TUI until Ctrl-C: sync session files every 5 seconds and record "
-                             "quota readings every 60. A dashboard opened meanwhile only renders.")
+                        help="Track without the TUI until Ctrl-C: sync session files every 5 seconds while "
+                             "sessions are active (30 when idle) and record quota readings every 60. "
+                             "A dashboard opened meanwhile only renders.")
     parser.add_argument("--view-only", action="store_true",
                         help="Open the dashboard without tracking: no session sync and no quota polls. "
                              "Pair with a --headless process that keeps the store current.")
@@ -1887,16 +1890,26 @@ def run_headless(
     out: Callable[[str], None] = print,
     stop: threading.Event | None = None,
     sync_seconds: float = ACTIVE_SYNC_SECONDS,
+    idle_sync_seconds: float = IDLE_SYNC_SECONDS,
     max_quota_rounds: int | None = None,
+    _clock: Callable[[], float] = time.monotonic,
 ) -> int:
-    """Sync session files every ``sync_seconds`` and, unless offline, run the quota poll alongside."""
+    """Sync session files and, unless offline, run the quota poll alongside.
+
+    Syncs every ``sync_seconds`` while sessions are writing (new data within
+    ``HEADLESS_ACTIVE_SECONDS``), else every ``idle_sync_seconds``: an idle sync still
+    stats every session file, which is wasted work around the clock.
+    """
     stop = stop or threading.Event()
 
     def sync_loop() -> None:
         reported: str | None = None
+        last_data: float | None = None
         while not stop.is_set():
             try:
-                collector.sync(_read_t3_or_empty(t3_dir))
+                stats = collector.sync(_read_t3_or_empty(t3_dir))
+                if getattr(stats, "files_read", 0) or getattr(stats, "steps_written", 0):
+                    last_data = _clock()
                 mark_tracker(store)
                 error = None
             except Exception as exc:  # A bad file or locked store must not end tracking.
@@ -1904,7 +1917,8 @@ def run_headless(
             if error != reported:
                 out(f"{datetime.now():%H:%M:%S} session sync {'failed: ' + error if error else 'ok'}")
                 reported = error
-            stop.wait(sync_seconds)
+            active = last_data is not None and _clock() - last_data < HEADLESS_ACTIVE_SECONDS
+            stop.wait(sync_seconds if active else idle_sync_seconds)
 
     syncer = threading.Thread(target=sync_loop, name="telemetry-sync", daemon=True)
     syncer.start()
