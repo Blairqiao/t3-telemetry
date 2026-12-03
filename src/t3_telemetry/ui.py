@@ -3063,14 +3063,17 @@ _NO_READING = " --%/--  "  # same 9 cells as _used_pace
 # (5h tail variant, weekly variant) pairs, richest first; None drops that part.
 # 5h: 0 adds the run-out forecast. Week: 0 has a bar, 1 drops it, 2 drops the countdown.
 _LIMIT_LEVELS = ((0, 0), (1, 0), (1, 1), (1, 2), (1, None))
+# Bars start at these widths and grow into spare room up to the cap; gaps widen to 3.
+_LIMIT_BAR_MIN = (10, 6)
+_LIMIT_BAR_MAX = 24
 
 
-def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
+def _five_hour_tail(row: Any, now: datetime, variant: int, gap: str = "  ") -> Text:
     """Countdown after the 5h used/pace pair and bar."""
     state = row.state(now)
     if state == "current":
         left = format_countdown((row.resets_at - now).total_seconds())
-        tail = Text(f"  {left}", style="dim")
+        tail = Text(f"{gap}{left}", style="dim")
         if variant == 0 and row.used is not None:
             eta = pace_runout_seconds(row.used, row.resets_at, now, WINDOW)
             if eta is not None:
@@ -3078,26 +3081,26 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
                 tail.append(f" · out in {format_countdown(eta)}", style=forecast_style)
         return tail
     if state in ("reset", "no_data"):
-        return Text("  reset unknown", style="dim")
+        return Text(f"{gap}reset unknown", style="dim")
     return Text("")
 
 
-def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
+def _weekly_tail(row: Any, now: datetime, variant: int | None, gap: str = "  ", bar: int = 6) -> Text:
     """The weekly window after the 5h part: ``  │   20%/43%  █░░░░░  4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
-    tail.append("  │  ", style="dim")
+    tail.append(f"{gap}│{gap}", style="dim")
     if not row.weekly_current(now):
         tail.append(_NO_READING.rstrip(), style="dim")
         return tail
     week = timedelta(days=7)
     tail.append_text(_used_pace(row.weekly_used, row.weekly_resets_at, now, week))
     if variant == 0:
-        tail.append(" ")
-        tail.append_text(limit_bar(row.weekly_used, 6))
+        tail.append(gap[1:])
+        tail.append_text(limit_bar(row.weekly_used, bar))
     if variant < 2:
-        tail.append(f"  {format_countdown((row.weekly_resets_at - now).total_seconds())}", style="dim")
+        tail.append(f"{gap}{format_countdown((row.weekly_resets_at - now).total_seconds())}", style="dim")
     return tail
 
 
@@ -3105,54 +3108,68 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
     """One line per provider account: used/pace share of the 5-hour window, its bar and
     time to reset, then the same for the weekly window when the provider reports one.
     Every row uses the same layout so the columns line up; detail is dropped until the
-    widest row fits."""
+    widest row fits, then spare room widens the gaps and lengthens the bars."""
     if not rows:
         return [Text("No providers found", style="dim")]
     label_w = min(20, max(len(r.label) for r in rows)) + 2
 
-    def head(row: Any) -> Text:
+    def head(row: Any, gap: str, bar: int) -> Text:
         line = Text(row.label[: label_w - 2].ljust(label_w), style="bold")
         state = row.state(now)
         if state == "current":
             used = row.used if row.used is not None else 0.0
             line.append_text(_used_pace(used, row.resets_at, now, WINDOW))
-            line.append(" ")
-            line.append_text(limit_bar(used, 10))
+            line.append(gap[1:])
+            line.append_text(limit_bar(used, bar))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
             # Server-side windows run on their own clock, so don't guess a time or a 0%.
             line.append(_NO_READING, style="dim")
-            line.append(" " + "░" * 10, style="dim")
+            line.append(gap[1:] + "░" * bar, style="dim")
         else:
             line.append(row.note or "unavailable", style="dim")
         return line
 
-    def build(level: tuple[int, int | None]) -> list[Text]:
+    def build(level: tuple[int, int | None], gap: str = "  ", bars: tuple[int, int] = _LIMIT_BAR_MIN) -> list[Text]:
         five_variant, week_variant = level
-        tails = [_five_hour_tail(row, now, five_variant) for row in rows]
-        weeklies = [_weekly_tail(row, now, week_variant) for row in rows]
+        tails = [_five_hour_tail(row, now, five_variant, gap) for row in rows]
+        weeklies = [_weekly_tail(row, now, week_variant, gap, bars[1]) for row in rows]
         col = max(tail.cell_len for tail in tails) if any(w.cell_len for w in weeklies) else 0
         out = []
         for row, tail, weekly in zip(rows, tails, weeklies):
-            line = head(row)
+            line = head(row, gap, bars[0])
             line.append_text(tail)
             if weekly.cell_len:
                 if tail.cell_len < col:
                     line.append(" " * (col - tail.cell_len))
                 line.append_text(weekly)
+            line.rstrip()
             out.append(line)
         return out
 
-    lines = None
-    for level in _LIMIT_LEVELS:
-        candidate = build(level)
-        if all(line.cell_len <= width for line in candidate):
-            lines = candidate
+    def fits(lines: list[Text]) -> bool:
+        return all(line.cell_len <= width for line in lines)
+
+    level = next((lv for lv in _LIMIT_LEVELS if fits(build(lv))), _LIMIT_LEVELS[-1])
+    gap = "   " if fits(build(level, "   ")) else "  "
+    # Grow the bars into the spare room: the week bar catches up to the 5h bar first,
+    # then both grow together, up to the cap.
+    five, week = _LIMIT_BAR_MIN
+    has_week_bar = level[1] == 0 and any(
+        row.weekly_used is not None and row.weekly_current(now) for row in rows
+    )
+    while True:
+        if has_week_bar and week < five:
+            trial = (five, week + 1)
+        elif five < _LIMIT_BAR_MAX:
+            trial = (five + 1, week + 1 if has_week_bar else week)
+        else:
             break
-    if lines is None:
-        lines = build(_LIMIT_LEVELS[-1])
+        if not fits(build(level, gap, trial)):
+            break
+        five, week = trial
+    lines = build(level, gap, (five, week))
     for row, line in zip(rows, lines):
-        line.rstrip()
         if row.state(now) == "current":
             stamp = f"  as of {row.observed_at.astimezone(now.tzinfo):%H:%M}"
             if (now - row.observed_at).total_seconds() >= 120 and line.cell_len + len(stamp) <= width:

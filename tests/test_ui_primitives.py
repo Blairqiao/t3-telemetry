@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import pytest
@@ -949,7 +950,7 @@ def test_limit_lines_pace_and_runout_forecast():
     wide = limit_lines([row], now, 130)[0]
     assert wide.cell_len <= 130
     # used/on-pace % (25% of the window elapsed), bar, countdown, forecast.
-    assert "50%/25%  █████░░░░░  3h 45m · out in 1h 15m" in wide.plain
+    assert re.search(r"50%/25%\s+█+░+\s+3h 45m · out in 1h 15m", wide.plain)
     assert "out in 1h 15m" in wide.plain
     assert any(s.style == "yellow" and "out in" in wide.plain[s.start:s.end] for s in wide.spans)
 
