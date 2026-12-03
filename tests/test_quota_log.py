@@ -145,3 +145,14 @@ def test_quota_poll_heartbeat_goes_stale(tmp_path):
     assert not quota_poll_running(store, NOW + timedelta(minutes=4))
     assert not quota_poll_running(store, NOW - timedelta(minutes=1))  # a clock that went backwards
     store.close()
+
+
+def test_tracker_heartbeat_goes_stale_after_a_minute(tmp_path):
+    from t3_telemetry.quota_log import mark_tracker, tracker_running
+
+    store = TelemetryStore(tmp_path / "store.db")
+    assert not tracker_running(store, NOW)
+    mark_tracker(store, NOW)
+    assert tracker_running(store, NOW + timedelta(seconds=50))
+    assert not tracker_running(store, NOW + timedelta(seconds=70))
+    store.close()

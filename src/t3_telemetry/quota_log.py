@@ -14,6 +14,9 @@ SOURCES = ("agy_poll", "live", "t3_log", "codex_rollout")
 # own CLI polls while it is fresh instead of running every CLI twice a minute.
 POLL_HEARTBEAT_KEY = "quota_poll_heartbeat"
 POLL_HEARTBEAT_MAX_AGE = timedelta(minutes=3)
+# --headless stamps this after each session sync, every few seconds.
+TRACKER_HEARTBEAT_KEY = "tracker_heartbeat"
+TRACKER_HEARTBEAT_MAX_AGE = timedelta(minutes=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,11 +109,25 @@ def mark_quota_poll(store: TelemetryStore, now: datetime | None = None) -> None:
 
 
 def quota_poll_running(store: TelemetryStore | None, now: datetime | None = None) -> bool:
-    """Whether a --quota-poll process stamped this store within ``POLL_HEARTBEAT_MAX_AGE``."""
+    """Whether a --quota-poll or --headless process stamped this store within ``POLL_HEARTBEAT_MAX_AGE``."""
+    return _heartbeat_fresh(store, POLL_HEARTBEAT_KEY, POLL_HEARTBEAT_MAX_AGE, now)
+
+
+def mark_tracker(store: TelemetryStore, now: datetime | None = None) -> None:
+    store.set_meta(TRACKER_HEARTBEAT_KEY, utc_iso(now or datetime.now(timezone.utc)))
+
+
+def tracker_running(store: TelemetryStore | None, now: datetime | None = None) -> bool:
+    """Whether a --headless process synced session files into this store within the last minute."""
+    return _heartbeat_fresh(store, TRACKER_HEARTBEAT_KEY, TRACKER_HEARTBEAT_MAX_AGE, now)
+
+
+def _heartbeat_fresh(store: TelemetryStore | None, key: str, max_age: timedelta,
+                     now: datetime | None) -> bool:
     if store is None:
         return False
     try:
-        stamp = store.get_meta(POLL_HEARTBEAT_KEY)
+        stamp = store.get_meta(key)
     except Exception:
         return False
     if not stamp:
@@ -120,4 +137,4 @@ def quota_poll_running(store: TelemetryStore | None, now: datetime | None = None
     except ValueError:
         return False
     age = (now or datetime.now(timezone.utc)) - last
-    return timedelta(0) <= age <= POLL_HEARTBEAT_MAX_AGE
+    return timedelta(0) <= age <= max_age

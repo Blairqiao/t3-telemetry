@@ -46,7 +46,9 @@ from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, is_display_asleep, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.live_activity import LiveActivity, build_live_index
-from t3_telemetry.quota_log import ingest_quota_files, mark_quota_poll, quota_poll_running, record_observation
+from t3_telemetry.quota_log import (
+    ingest_quota_files, mark_quota_poll, mark_tracker, quota_poll_running, record_observation, tracker_running,
+)
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
 from t3_telemetry.quota_screen import quota_frame
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL, split_model_reasoning
@@ -237,6 +239,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Filter --reasoning to a single provider (default: all).")
     parser.add_argument("--quota-poll", action="store_true",
                         help="Record 5h and weekly quota readings every 60 seconds until Ctrl-C, without the TUI.")
+    parser.add_argument("--headless", action="store_true",
+                        help="Track without the TUI until Ctrl-C: sync session files every 5 seconds and record "
+                             "quota readings every 60. A dashboard opened meanwhile only renders.")
+    parser.add_argument("--view-only", action="store_true",
+                        help="Open the dashboard without tracking: no session sync and no quota polls. "
+                             "Pair with a --headless process that keeps the store current.")
     parser.add_argument("--cache-ttl", action="store_true",
                         help="Print empirical prompt-cache TTL calibration by provider and model, then exit. "
                              "With --json, print JSON.")
@@ -314,9 +322,13 @@ def render_launchd_plist(
         }
     elif role == "hub":
         log_path = str(logs_dir / "t3-telemetry-hub.log")
+        program_args = [binary, "--headless"]
+        if host:
+            program_args.extend(["--host", host])
         plist = {
+            # The label predates --headless; keeping it lets a regenerated plist replace the old job.
             "Label": "com.t3-telemetry.hub-quota-poll",
-            "ProgramArguments": [binary, "--quota-poll"],
+            "ProgramArguments": program_args,
             "KeepAlive": True,
             "RunAtLoad": True,
             "StandardOutPath": log_path,
@@ -456,12 +468,16 @@ def run_live_loop(
 
     store_path = paths.store_path(args.store)
     store = TelemetryStore(store_path)
+    view_only = getattr(args, "view_only", False)
     collector = (
         None
-        if args.no_store
+        if args.no_store or view_only
         else (_collector or Collector(store, default_roots(t3_dir), host=paths.local_host(getattr(args, "host", None))))
     )
-    if _adapter is None and collector is not None and store.get_meta("last_sync_at") is None:
+    if view_only and not tracker_running(store):
+        browser.navigation.notice = "View-only and no t3-top --headless is updating the store"
+    if (_adapter is None and collector is not None and store.get_meta("last_sync_at") is None
+            and not tracker_running(store)):
         # First run: backfill before the full-screen view opens, with visible progress,
         # so the Usage section doesn't start from partial totals.
         _sync_with_progress(collector, _read_t3_or_empty(t3_dir))
@@ -508,7 +524,8 @@ def run_live_loop(
     last_sync = None
     poller = _agy_poller
     # Test-driven loops (_adapter or _max_iterations) never start the real CLIs.
-    if poller is None and _adapter is None and _max_iterations is None and not offline_mode(args.offline):
+    if (poller is None and _adapter is None and _max_iterations is None and not offline_mode(args.offline)
+            and not view_only):
         if args.no_store:
             poller = default_poller(t3_dir)
         else:
@@ -527,6 +544,8 @@ def run_live_loop(
         if last_sync is not None and now - last_sync < sync_interval:
             return
         last_sync = now
+        if tracker_running(store):
+            return  # A --headless process is syncing the same store.
         def run():
             try:
                 collector.sync(snapshot)
@@ -1863,6 +1882,44 @@ def run_quota_poll(
         poller.on_result = previous_callback
 
 
+def run_headless(
+    store: TelemetryStore, collector: Collector, poller: AgyQuotaPoller | None, t3_dir: Path, *,
+    out: Callable[[str], None] = print,
+    stop: threading.Event | None = None,
+    sync_seconds: float = ACTIVE_SYNC_SECONDS,
+    max_quota_rounds: int | None = None,
+) -> int:
+    """Sync session files every ``sync_seconds`` and, unless offline, run the quota poll alongside."""
+    stop = stop or threading.Event()
+
+    def sync_loop() -> None:
+        reported: str | None = None
+        while not stop.is_set():
+            try:
+                collector.sync(_read_t3_or_empty(t3_dir))
+                mark_tracker(store)
+                error = None
+            except Exception as exc:  # A bad file or locked store must not end tracking.
+                error = f"{type(exc).__name__}: {exc}"
+            if error != reported:
+                out(f"{datetime.now():%H:%M:%S} session sync {'failed: ' + error if error else 'ok'}")
+                reported = error
+            stop.wait(sync_seconds)
+
+    syncer = threading.Thread(target=sync_loop, name="telemetry-sync", daemon=True)
+    syncer.start()
+    try:
+        if poller is None:
+            while not stop.wait(3600):
+                pass
+            return 0
+        return run_quota_poll(store, poller, t3_dir, out=out, max_rounds=max_quota_rounds,
+                              sleep=lambda seconds: stop.wait(seconds))
+    finally:
+        stop.set()
+        syncer.join()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
@@ -1901,6 +1958,20 @@ def main(argv: list[str] | None = None) -> int:
 
     t3_dir = paths.t3_dir(args.t3_dir)
     rate_catalog = configure_rate_catalog(t3_dir)
+    if args.headless:
+        store = TelemetryStore(paths.store_path(args.store))
+        collector = Collector(store, default_roots(t3_dir), host=paths.local_host(args.host))
+        poller = None if offline_mode(args.offline) else default_poller(t3_dir)
+        out = lambda line: print(line, flush=True)  # noqa: E731
+        out(f"{datetime.now():%H:%M:%S} tracking {paths.store_path(args.store)}"
+            + (" (offline: no quota polls)" if poller is None else ""))
+        try:
+            return run_headless(store, collector, poller, t3_dir, out=out)
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            store.close()
+
     if args.quota_poll:
         if offline_mode(args.offline):
             print("t3-top: --quota-poll needs network access (drop --offline)", file=sys.stderr)

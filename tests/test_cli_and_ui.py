@@ -4528,7 +4528,7 @@ def test_cli_print_launchd_shipper_and_hub(capsys, monkeypatch: pytest.MonkeyPat
     assert hub["Label"] == "com.t3-telemetry.hub-quota-poll"
     assert hub["KeepAlive"] is True
     assert hub["RunAtLoad"] is True
-    assert hub["ProgramArguments"][1:] == ["--quota-poll"]
+    assert hub["ProgramArguments"][1:] == ["--headless"]
     # launchd's own PATH can't find npm's codex or the node it runs on.
     assert hub["EnvironmentVariables"]["PATH"] == os.environ["PATH"]
 
@@ -4717,3 +4717,60 @@ def test_chat_list_uniform_resting_color_and_multi_host_badges():
     single_rows = _root_list_rows([roots[0]], nav, 5, 100, None, focused=False, live_index=live_index, header=True)
     assert "▶ Mini Chat" in single_rows[1].plain
     assert "● Mini Chat" not in single_rows[1].plain
+
+
+def test_run_headless_syncs_and_polls_until_stopped(tmp_path, monkeypatch):
+    import threading
+    from t3_telemetry import cli
+    from t3_telemetry.quota_log import quota_poll_running, tracker_running
+    from t3_telemetry.store import TelemetryStore
+
+    monkeypatch.setattr(cli, "ingest_quota_files", lambda *_args: 0)
+    synced = threading.Event()
+    stop = threading.Event()
+
+    class Collector:
+        syncs = 0
+
+        def sync(self, _snapshot):
+            self.syncs += 1
+            if self.syncs == 1:
+                raise OSError("disk hiccup")
+            synced.set()
+
+    class Poller:
+        on_result = None
+        polls = 0
+
+        def poll_once(self):
+            assert synced.wait(2)
+            self.polls += 1
+
+    output = []
+    store = TelemetryStore(tmp_path / "store.db")
+    collector, poller = Collector(), Poller()
+    assert cli.run_headless(store, collector, poller, tmp_path, out=output.append, stop=stop,
+                            sync_seconds=0.01, max_quota_rounds=1) == 0
+    assert stop.is_set() and poller.polls == 1 and collector.syncs >= 2
+    assert tracker_running(store) and quota_poll_running(store)
+    notes = [line.split(" ", 1)[1] for line in output if " recorded " not in line]
+    assert notes[:2] == ["session sync failed: OSError: disk hiccup", "session sync ok"]
+    store.close()
+
+
+def test_run_headless_offline_only_syncs(tmp_path):
+    import threading
+    from t3_telemetry import cli
+    from t3_telemetry.store import TelemetryStore
+
+    stop = threading.Event()
+
+    class Collector:
+        def sync(self, _snapshot):
+            stop.set()
+
+    store = TelemetryStore(tmp_path / "store.db")
+    assert cli.run_headless(store, Collector(), None, tmp_path, out=lambda _line: None, stop=stop) == 0
+    from t3_telemetry.quota_log import quota_poll_running, tracker_running
+    assert tracker_running(store) and not quota_poll_running(store)
+    store.close()

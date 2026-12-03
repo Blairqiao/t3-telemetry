@@ -155,7 +155,7 @@ less (a row's weight halves every 7 days) so the estimate follows limit changes.
 output, or `--offline` to use stored quota readings and file history.
 
 Antigravity quota history starts when you first run t3-top with live polling enabled.
-Leave the dashboard open or run `t3-top --quota-poll` to keep recording readings
+Leave the dashboard open or run `t3-top --headless` to keep recording readings
 every minute. Pools display `collecting` until there is enough data for an estimate.
 
 - **Tokens / 1%** and **Tokens / 100%** estimate the token count for one percentage
@@ -217,7 +217,9 @@ an unavailable comparison, such as a model without baseline samples.
 | `--unit turn\|step\|both` | Choose the aggregation unit for reasoning report text output. |
 | `--baseline LEVEL` | Set the reasoning level used for comparison. Defaults to `medium`. |
 | `--provider PROVIDER` | Filter the reasoning report by provider. Defaults to `all`. |
-| `--quota-poll` | Record quota readings every 60 seconds without the dashboard. |
+| `--headless` | Track without the dashboard until Ctrl-C: sync session files every 5 seconds and record quota readings every 60. See [Headless tracking](#headless-tracking). |
+| `--view-only` | Open the dashboard without syncing or polling, reading a store that a `--headless` process keeps current. |
+| `--quota-poll` | Record quota readings every 60 seconds without the dashboard or session sync. |
 | `--offline` | Run offline: disable live 5h and weekly limits from `agy`, `claude`, or `codex` (env: `T3_TELEMETRY_OFFLINE=1`). |
 | `--sync` | Sync the store once, print counts, and exit. |
 | `--push TARGET` | Push local telemetry deltas over SSH to `TARGET` (env: `T3_TELEMETRY_PUSH_TARGET`). |
@@ -231,6 +233,21 @@ an unavailable comparison, such as a model without baseline samples.
 | `--t3-dir PATH` | Use a different T3 userdata directory. |
 | `--interval SECONDS` | Live refresh interval (default 0.5). |
 | `--max-steps N` | Recent activity entries to keep per thread (default 20). |
+
+## Headless tracking
+
+By default `t3-top` is one process: the dashboard also syncs session files and polls
+quota, and tracking stops when you close it. To keep tracking without a dashboard, for
+example on an always-on machine you reach over SSH, run the tracker on its own:
+
+```bash
+t3-top --headless        # or load it as a launchd agent: see Mac Mini hub setup below
+```
+
+While a `--headless` process is running, a dashboard opened against the same store
+only renders: it leaves syncing and quota polls to the tracker, so closing it, or a
+dropped SSH connection, loses no tracking. `--view-only` forces that behavior and never
+writes to the store.
 
 ## Multi-Machine Setup (Mac Mini Hub + MacBook Shipper)
 
@@ -249,7 +266,7 @@ rm /tmp/telemetry-backup.sqlite
 
 ### 2. Mac Mini hub setup
 
-Generate and load the `launchd` agent so the Mac Mini keeps recording 5h and weekly quota readings in the background.
+Generate and load the `launchd` agent so the Mac Mini runs `t3-top --headless` in the background, syncing its sessions and recording 5h and weekly quota readings. To replace an agent generated before `--headless`, run `launchctl unload` on the plist first, then these commands.
 
 ```bash
 mkdir -p ~/Library/LaunchAgents
