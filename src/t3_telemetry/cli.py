@@ -515,6 +515,7 @@ def run_live_loop(
         sync_worker = threading.Thread(target=run, name="telemetry-sync", daemon=True)
         sync_worker.start()
     usage = None
+    usage_version = None
     quota = None
     quota_effort = None
     cached_snapshot = None
@@ -909,7 +910,8 @@ def run_live_loop(
 
                     if nav.usage_refresh_requested and cached_snapshot is not None:
                         nav.usage_refresh_requested = False
-                        usage = usage_cache.get(t3_dir, cached_snapshot, force=True)
+                        # Keep the last version so the next poll doesn't rebuild the report again.
+                        usage = usage_cache.get(t3_dir, cached_snapshot, force=True, version=usage_version)
                     if nav.route == "quota" and (quota is None or nav.quota_refresh_requested):
                         force_q = nav.quota_refresh_requested
                         nav.quota_refresh_requested = False

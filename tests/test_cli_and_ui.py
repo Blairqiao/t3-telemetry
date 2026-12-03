@@ -4498,3 +4498,40 @@ def test_browser_frame_all_routes_and_help_modal_at_reference_and_narrow(height:
             assert "1" in lines[1] and "Overview" in lines[1] and "Usage" in lines[1] and "Quota" in lines[1]
             assert "? keys" in lines[-1] and "q quit" in lines[-1]
             assert "Activity" not in lines[2]
+
+
+def test_live_usage_refresh_key_rebuilds_once_and_keeps_version(synthetic_t3_dir, monkeypatch):
+    from contextlib import closing
+    from datetime import datetime, timedelta
+
+    from t3_telemetry import cli
+    from t3_telemetry.usage import UsageCache, build_store_usage_report
+
+    args = _live_loop_args(synthetic_t3_dir)
+    now = 0.0
+    started_at = datetime(2026, 11, 24, 12, 0, 0).astimezone()
+    stamps = []
+    steps = [(1, "2"), (2, "r"), (30, None), (60, None)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return started_at + timedelta(seconds=now)
+
+    class Adapter(ScriptedAdapter):
+        def read_key(self, timeout):
+            nonlocal now
+            now, key = self.actions.pop(0)
+            return key
+
+    def read_usage(*_):
+        stamps.append(now)
+        with closing(TelemetryStore(args.store, read_only=True)) as store:
+            return build_store_usage_report(store, Clock.now())
+
+    monkeypatch.setattr(cli, "datetime", Clock)
+    run_live_loop(args, _clock=lambda: now, _max_iterations=len(steps) + 1,
+                  _live_cls=CaptureLive, _adapter=Adapter(steps), _usage_cache=UsageCache(reader=read_usage))
+
+    # The initial build and the forced `r` rebuild; later polls with unchanged databases reuse it.
+    assert stamps == [0, 2]
