@@ -892,37 +892,6 @@ def test_pace_runout_seconds():
     assert pace_runout_seconds(0.50, now - timedelta(minutes=1), now, WINDOW) is None
 
 
-def test_limit_bar_pace_marker_and_backward_compat():
-    from t3_telemetry.ui import limit_bar
-
-    # The bar fills as quota is used: 0% used is empty, 100% used is full.
-    assert limit_bar(0.0, 10).plain == "░░░░░░░░░░"
-    assert limit_bar(1.0, 10).plain == "██████████"
-    plain_bar = limit_bar(0.5, 10)
-    assert plain_bar.cell_len == 10
-    assert plain_bar.plain == "█████░░░░░"
-    assert "┃" not in plain_bar.plain
-
-    # The pace marker moves left to right with elapsed time: 0.0 -> 0, 0.5 -> 4, 1.0 -> 9.
-    # Under pace (20% used) at 50% and 100% elapsed -> white marker on the track.
-    for elapsed, expected_idx in ((0.0, 0), (0.5, 4), (1.0, 9)):
-        bar = limit_bar(0.2, 10, elapsed=elapsed)
-        assert bar.cell_len == 10
-        assert bar.plain[expected_idx] == "┃"
-        if elapsed >= 0.5:
-            assert any(s.start == expected_idx and s.style == "bold #ffffff" for s in bar.spans)
-
-    # Over pace: 80% used at 30% elapsed -> red marker drawn on the yellow fill, no gap.
-    over = limit_bar(0.8, 10, elapsed=0.3)
-    marker_pos = round(0.3 * 9)  # 3
-    assert over.plain[marker_pos] == "┃"
-    assert any(s.start == marker_pos and s.style == "bold #ff3030 on yellow" for s in over.spans)
-
-    # Over pace on a red fill: red would vanish, so the marker stays white.
-    red = limit_bar(0.9, 10, elapsed=0.3)
-    assert any(s.start == 3 and s.style == "bold #ffffff on red" for s in red.spans)
-
-
 def test_usage_card_lines_and_usage_row_line():
     stats = UsageStats()
     stats.add("claude-sonnet-4-5", None, input=2_000, cache_read=40_000, cache_write=1_000, output=1_500, subagent=False)
@@ -966,7 +935,7 @@ def test_usage_card_lines_and_usage_row_line():
     assert any(SELECTED_ROW_STYLE in str(s.style) for s in row_sel.spans)
 
 
-def test_limit_lines_embedded_marker_and_runout_forecast():
+def test_limit_lines_pace_and_runout_forecast():
     from t3_telemetry.limits import LimitRow
     from t3_telemetry.ui import limit_lines
 
@@ -977,9 +946,9 @@ def test_limit_lines_embedded_marker_and_runout_forecast():
         used=0.50, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
         weekly_used=0.20, weekly_resets_at=now + timedelta(days=4),
     )
-    wide = limit_lines([row], now, 110)[0]
-    assert wide.cell_len <= 110
-    assert "│" in wide.plain
+    wide = limit_lines([row], now, 120)[0]
+    assert wide.cell_len <= 120
+    assert "50% ↑ pace 25%" in wide.plain
     assert "out in 1h 15m" in wide.plain
     assert any(s.style == "yellow" and "out in" in wide.plain[s.start:s.end] for s in wide.spans)
 
@@ -994,6 +963,6 @@ def test_limit_lines_embedded_marker_and_runout_forecast():
         "codex", "codex", "Codex",
         used=0.90, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
     )
-    hot_line = limit_lines([hot_row], now, 110)[0]
+    hot_line = limit_lines([hot_row], now, 120)[0]
     assert "out in" in hot_line.plain
     assert any(s.style == "red" and "out in" in hot_line.plain[s.start:s.end] for s in hot_line.spans)

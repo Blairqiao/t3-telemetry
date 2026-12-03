@@ -3037,38 +3037,10 @@ def pace_runout_seconds(
     return eta if 0.0 < eta < remaining_secs else None
 
 
-PACE_MARKER = "┃"
-PACE_MARKER_WHITE = "bold #ffffff"
-PACE_MARKER_RED = "bold #ff3030"
-
-
-def limit_bar(used: float, width: int = 10, *, elapsed: float | None = None) -> Text:
-    if width <= 0:
-        return Text("")
-    clamped_used = max(0.0, min(1.0, used))
-    filled = max(0, min(width, round(clamped_used * width)))
-    fill_style = _limit_color(used)
-    if elapsed is None:
-        bar = Text("█" * filled, style=fill_style)
-        bar.append("░" * (width - filled), style="dim")
-        return bar
-    clamped_elapsed = max(0.0, min(1.0, elapsed))
-    marker_idx = max(0, min(width - 1, round(clamped_elapsed * (width - 1))))
-    over_pace = clamped_used > clamped_elapsed + 0.005
-    # A heavy line in pure white or strong red so it stands out from the fill and
-    # the track. Red on a red fill would vanish, so the marker turns white there.
-    marker_style = PACE_MARKER_RED if over_pace and fill_style != "red" else PACE_MARKER_WHITE
-    bar = Text()
-    for i in range(width):
-        if i == marker_idx:
-            # Inside the fill, paint the cell's background so the marker reads as
-            # a line drawn on the bar rather than a gap cut out of it.
-            bar.append(PACE_MARKER, style=f"{marker_style} on {fill_style}" if i < filled else marker_style)
-        elif i < filled:
-            bar.append("█", style=fill_style)
-        else:
-            bar.append("░", style="dim")
-    return bar
+def _pace_pct(resets_at: datetime, now: datetime, window: timedelta) -> Text:
+    """`` pace 40%``: the share of the window already elapsed, i.e. the usage you'd be
+    at if spending evenly. Read it against the used % and its ↑/↓ arrow."""
+    return Text(f" pace {round(_window_elapsed(resets_at, now, window) * 100)}%", style="dim")
 
 
 # (5h tail variant, weekly variant) pairs, richest first; None drops that part.
@@ -3076,7 +3048,7 @@ _LIMIT_LEVELS = ((0, 0), (1, 0), (2, 0), (2, 1), (3, 1), (3, 2), (3, 3), (3, Non
 
 
 def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
-    """Styled text after the 5h bar."""
+    """Styled text after the 5h percentage and pace arrow."""
     state = row.state(now)
     if state == "current":
         reset = row.resets_at.astimezone(now.tzinfo)
@@ -3087,7 +3059,8 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
             f"  resets in {left}",
             f"  {left}",
         )[variant]
-        tail = Text(base, style="dim")
+        tail = _pace_pct(row.resets_at, now, WINDOW) if variant < 3 and row.used is not None else Text()
+        tail.append(base, style="dim")
         if variant == 0 and row.used is not None:
             eta = pace_runout_seconds(row.used, row.resets_at, now, WINDOW)
             if eta is not None:
@@ -3101,7 +3074,7 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
 
 
 def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week  20% █┃░░░░  Sat 13:59 · in 4d 10h``."""
+    """The weekly window after the 5h part: ``│ week  20% ↓ pace 43%  Sat 13:59 · in 4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
@@ -3113,11 +3086,10 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
     used = row.weekly_used
     tail.append(tag, style="dim")
     tail.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
+    tail.append_text(_session_pace(row, now, weekly=True))
     left = format_countdown((row.weekly_resets_at - now).total_seconds())
     if variant < 2:
-        tail.append(" ")
-        elapsed = _window_elapsed(row.weekly_resets_at, now, timedelta(days=7))
-        tail.append_text(limit_bar(used, 6, elapsed=elapsed))
+        tail.append_text(_pace_pct(row.weekly_resets_at, now, timedelta(days=7)))
         reset = row.weekly_resets_at.astimezone(now.tzinfo)
         tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}", style="dim")
     elif variant == 2:
@@ -3138,14 +3110,13 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
         state = row.state(now)
         if state == "current":
             used = row.used if row.used is not None else 0.0
-            elapsed = _window_elapsed(row.resets_at, now, WINDOW)
-            line.append(f"{round(used * 100):>3d}% ", style=_limit_color(used))
-            line.append_text(limit_bar(used, 10, elapsed=elapsed))
+            line.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
+            # ↑ red: using quota faster than time passes; ↓ green: slower; → on pace.
+            line.append_text(_session_pace(row, now))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
             # Server-side windows run on their own clock, so don't guess a time or a 0%.
-            line.append(" --% ", style="dim")
-            line.append("░" * 10, style="dim")
+            line.append(" --%  ", style="dim")
         else:
             line.append(row.note or "unavailable", style="dim")
         return line
