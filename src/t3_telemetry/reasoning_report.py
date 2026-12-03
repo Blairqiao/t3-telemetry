@@ -18,7 +18,7 @@ from rich.console import RenderableType
 from rich.table import Table
 from rich.text import Text
 
-from t3_telemetry.prices import model_key, step_cost
+from t3_telemetry.prices import get_active_catalog, model_key, step_cost
 from t3_telemetry.providers import PROVIDER_KEYS, family_label, provider_key
 from t3_telemetry.reasoning import (
     DEFAULT_BASELINE_LEVEL,
@@ -215,88 +215,120 @@ def _compare_models(buckets: _Buckets, baseline: str) -> tuple[ModelReasoningCom
     )))
 
 
+def _stream_reasoning_rows(
+    store: TelemetryStore,
+    start_utc: str | None = None,
+    end_utc: str | None = None,
+    *,
+    provider: str | None = None,
+):
+    if hasattr(store, "iter_reasoning_steps"):
+        yield from store.iter_reasoning_steps(start_utc, end_utc, provider=provider)
+        return
+    if start_utc is None or end_utc is None:
+        rows = store.all_steps()
+    else:
+        rows = store.steps_between(start_utc, end_utc)
+    for row in rows:
+        if provider is not None and row["provider"] != provider:
+            continue
+        keys = row.keys()
+        yield (
+            row["ts"],
+            row["provider"],
+            row["session_key"],
+            row["model"],
+            row["input_tokens"],
+            row["cache_read_tokens"],
+            row["cache_creation_tokens"],
+            row["output_tokens"],
+            row["thinking_tokens"],
+            row["turn_id"],
+            row["reasoning_level"],
+            row["user_turn_id"],
+            row["speed"] if "speed" in keys else None,
+            row["cache_write_1h"] if "cache_write_1h" in keys else 0,
+        )
+
+
 def build_reasoning_report(
     store: TelemetryStore, now: datetime, *, days: int | None = None,
     baseline: str = DEFAULT_BASELINE_LEVEL, provider: str = "all",
 ) -> ReasoningReport:
-    if days is None:
-        rows = store.all_steps()
-    else:
-        rows = store.steps_between(utc_iso(now - timedelta(days=days)), utc_iso(now))
-    if provider != "all":
-        rows = [row for row in rows if row["provider"] == provider]
-    return _build_reasoning_report(rows, now, days=days, baseline=baseline, provider=provider)
+    start_utc = utc_iso(now - timedelta(days=days)) if days is not None else None
+    end_utc = utc_iso(now) if days is not None else None
+    rows = _stream_reasoning_rows(store, start_utc, end_utc, provider=None if provider == "all" else provider)
+    return _build_reasoning_report_tuples(rows, now, days=days, baseline=baseline, provider=provider)
 
 
 def build_period_reasoning_report(
     store: TelemetryStore, now: datetime, scope: ReasoningScope, *,
     baseline: str = DEFAULT_BASELINE_LEVEL,
 ) -> ReasoningReport:
-    rows = store.steps_between(utc_iso(scope.start), utc_iso(scope.end))
+    rows = _stream_reasoning_rows(store, utc_iso(scope.start), utc_iso(scope.end))
     session_models = {session.session_key: session.model for session in store.sessions()}
-    return _build_reasoning_report(
+    return _build_reasoning_report_tuples(
         rows, now, days=None, baseline=baseline, provider=scope.provider,
         model_filter=(None if scope.provider == "all" else scope.provider, scope.model),
         session_models=session_models,
     )
 
 
-def _build_reasoning_report(
-    rows: list[Row], now: datetime, *, days: int | None, baseline: str, provider: str,
+def _build_reasoning_report_tuples(
+    rows, now: datetime, *, days: int | None, baseline: str, provider: str,
     model_filter: tuple[str | None, str | None] | None = None, session_models: dict[str, str | None] | None = None,
 ) -> ReasoningReport:
     baseline = normalize_reasoning_level(baseline) or DEFAULT_BASELINE_LEVEL
+    catalog = get_active_catalog()
     step_buckets: _Buckets = defaultdict(lambda: defaultdict(list))
     turn_accum: dict[tuple[_ModelKey, str, str, str], _Sample] = defaultdict(_Sample)
     total_steps = unlabeled_steps = ungrouped_turn_steps = 0
-    for row in rows:
-        raw_provider = row["provider"]
+    for (
+        _raw_ts, raw_provider, session_key, raw_model,
+        input_tokens, cache_read, cache_creation, output, thinking_tokens,
+        raw_turn_id, raw_reasoning_level, raw_user_turn_id, raw_speed, raw_cw1h,
+    ) in rows:
         if model_filter is None:
-            model = (row["model"] or "").strip()
+            model = (raw_model or "").strip()
             source = raw_provider if raw_provider in PROVIDER_KEYS else "other"
+            name = ""
         else:
             source = provider_key(raw_provider) or "other"
             if model_filter[0] is not None and source != model_filter[0]:
                 continue
-            model = row["model"]
+            model = raw_model
             if not model and session_models is not None:
-                model = session_models.get(row["session_key"])
+                model = session_models.get(session_key)
             name = model_key(model) or (model if model and not model.startswith("<") else "unknown")
             if model_filter[1] is not None and name != model_filter[1]:
                 continue
 
         total_steps += 1
-        level = normalize_reasoning_level(row["reasoning_level"]) or extract_model_reasoning_level(model)
+        level = normalize_reasoning_level(raw_reasoning_level) or extract_model_reasoning_level(model)
         if level is None or not model or not model.strip() or model.lstrip().startswith("<"):
             unlabeled_steps += 1
             continue
         key = (source, name) if model_filter is not None else (source, model_key(model) or model)
 
-        stamp = datetime.fromisoformat(row["ts"]).astimezone(timezone.utc)
-        input_tokens = row["input_tokens"]
-        cache_read = row["cache_read_tokens"]
-        cache_creation = row["cache_creation_tokens"]
-        output = row["output_tokens"]
-        keys = row.keys()
-        speed = (row["speed"] if "speed" in keys else None) or "standard"
-        cache_write_1h = (row["cache_write_1h"] if "cache_write_1h" in keys else 0) or 0
-        cb = step_cost(
-            model, stamp, input_tokens, cache_read, cache_creation, output,
+        speed = raw_speed or "standard"
+        cache_write_1h = raw_cw1h or 0
+        cb = catalog.step_cost(
+            model, input_tokens, cache_read, cache_creation, output,
             speed=speed, cache_write_1h=cache_write_1h,
         )
         cost = cb.total
-        th_cost = (row["thinking_tokens"] / output * cb.output) if output > 0 else 0.0
+        th_cost = (thinking_tokens / output * cb.output) if output > 0 else 0.0
         sample = _Sample(
-            row["thinking_tokens"], output, input_tokens + cache_read + cache_creation + output, cost, 1,
+            thinking_tokens, output, input_tokens + cache_read + cache_creation + output, cost, 1,
             th_cost, cb.output, cb.unpriced_tokens,
         )
         step_buckets[key][level].append(sample)
 
-        turn = (row["user_turn_id"] or "").strip()
+        turn = (raw_user_turn_id or "").strip()
         if not turn and source != "antigravity":
-            turn = (row["turn_id"] or "").strip()
+            turn = (raw_turn_id or "").strip()
         if turn:
-            turn_accum[key, level, row["session_key"], turn].add(sample)
+            turn_accum[key, level, session_key, turn].add(sample)
         else:
             ungrouped_turn_steps += 1
 
@@ -315,6 +347,27 @@ def _build_reasoning_report(
         ungrouped_turn_steps=ungrouped_turn_steps,
         per_turn=_compare_models(turn_buckets, baseline),
         per_step=_compare_models(step_buckets, baseline),
+    )
+
+
+def _build_reasoning_report(
+    rows: list[Row], now: datetime, *, days: int | None, baseline: str, provider: str,
+    model_filter: tuple[str | None, str | None] | None = None, session_models: dict[str, str | None] | None = None,
+) -> ReasoningReport:
+    tuples = (
+        (
+            row["ts"], row["provider"], row["session_key"], row["model"],
+            row["input_tokens"], row["cache_read_tokens"], row["cache_creation_tokens"],
+            row["output_tokens"], row["thinking_tokens"], row["turn_id"],
+            row["reasoning_level"], row["user_turn_id"],
+            row["speed"] if "speed" in row.keys() else None,
+            row["cache_write_1h"] if "cache_write_1h" in row.keys() else 0,
+        )
+        for row in rows
+    )
+    return _build_reasoning_report_tuples(
+        tuples, now, days=days, baseline=baseline, provider=provider,
+        model_filter=model_filter, session_models=session_models,
     )
 
 

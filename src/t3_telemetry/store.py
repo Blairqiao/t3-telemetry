@@ -851,6 +851,42 @@ class TelemetryStore:
             inserted += cursor.rowcount
         return inserted
 
+    def iter_quota_readings(
+        self,
+        since_utc: str | None = None,
+        until_utc: str | None = None,
+        *,
+        batch_size: int = 2048,
+    ) -> Iterator[tuple]:
+        """Stream quota reading tuples ordered by (instance_id, pool, win, observed_at)."""
+        sql = (
+            "SELECT instance_id, pool, win, observed_at, used, resets_at, source, host "
+            "FROM quota_readings"
+        )
+        clauses: list[str] = []
+        params: list[str] = []
+        if since_utc is not None:
+            clauses.append("observed_at >= ?")
+            params.append(utc_iso(since_utc))
+        if until_utc is not None:
+            clauses.append("observed_at <= ?")
+            params.append(utc_iso(until_utc))
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY instance_id, pool, win, observed_at"
+        with self.lock:
+            cur = self.conn.cursor()
+            cur.row_factory = None
+            try:
+                cur.execute(sql, params)
+                while True:
+                    batch = cur.fetchmany(batch_size)
+                    if not batch:
+                        break
+                    yield from batch
+            finally:
+                cur.close()
+
     def quota_readings(self, since_utc: str | None = None) -> list[sqlite3.Row]:
         """Return rows ordered by instance, pool, window and observation time."""
         query = "SELECT * FROM quota_readings"
@@ -999,6 +1035,49 @@ class TelemetryStore:
         elif end_utc is not None:
             sql += " WHERE steps.ts < ?"
             params = (end_utc,)
+        sql += " ORDER BY steps.ts"
+        with self.lock:
+            cur = self.conn.cursor()
+            cur.row_factory = None
+            try:
+                cur.execute(sql, params)
+                while True:
+                    batch = cur.fetchmany(batch_size)
+                    if not batch:
+                        break
+                    yield from batch
+            finally:
+                cur.close()
+
+    def iter_reasoning_steps(
+        self,
+        start_utc: str | None = None,
+        end_utc: str | None = None,
+        *,
+        provider: str | None = None,
+        batch_size: int = 2048,
+    ) -> Iterator[tuple]:
+        """Stream minimal reasoning step columns joined with provider as raw tuples."""
+        sql = (
+            "SELECT steps.ts, sessions.provider, steps.session_key, steps.model, "
+            "steps.input_tokens, steps.cache_read_tokens, steps.cache_creation_tokens, "
+            "steps.output_tokens, steps.thinking_tokens, steps.turn_id, "
+            "steps.reasoning_level, steps.user_turn_id, steps.speed, steps.cache_write_1h "
+            "FROM steps JOIN sessions ON sessions.session_key=steps.session_key"
+        )
+        clauses: list[str] = []
+        params: list[str] = []
+        if start_utc is not None:
+            clauses.append("steps.ts >= ?")
+            params.append(start_utc)
+        if end_utc is not None:
+            clauses.append("steps.ts < ?")
+            params.append(end_utc)
+        if provider is not None:
+            clauses.append("sessions.provider = ?")
+            params.append(provider)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY steps.ts"
         with self.lock:
             cur = self.conn.cursor()

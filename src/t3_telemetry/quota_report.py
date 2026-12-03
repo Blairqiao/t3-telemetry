@@ -24,8 +24,10 @@ from t3_telemetry.quota_fit import (
     Estimate, Headroom, ModelFit, PoolFit, cost_squared_error, fit_pool, headroom, rows_for_fit,
 )
 from t3_telemetry.quota_intervals import (
-    Interval, PoolKey, argon_split_until, build_intervals, group_readings, pool_usage, session_accounts,
+    Interval, PoolKey, _parse_utc, argon_split_until, build_intervals, group_readings, pool_usage,
+    pool_usage_from_iter, session_accounts,
 )
+from t3_telemetry.quota_log import QuotaReading
 from t3_telemetry.store import TelemetryStore, utc_iso
 from t3_telemetry.ui import format_tokens
 
@@ -91,44 +93,146 @@ def local_first(rows: list, local_host: str) -> list:
     return [row for row in rows if is_local(row) or (row["instance_id"], row["pool"], row["win"]) not in local_keys]
 
 
+def _stream_grouped_readings(
+    store: TelemetryStore, since: str, until: str, local_host: str, now: datetime, days: int,
+) -> tuple[dict[PoolKey, list[QuotaReading]], dict[str, datetime], set[str]]:
+    """Stream quota readings pool-by-pool, applying local_first, retired-pool filtering and deduplication."""
+    grouped: dict[PoolKey, list[QuotaReading]] = {}
+    split: dict[str, datetime] = {}
+    agy_poll_ids: set[str] = set()
+    min_keep_by_win = {
+        win: now - timedelta(days=min(days, fit_days)) - timedelta(hours=6)
+        for win, fit_days in FIT_DAYS.items()
+    }
+
+    def flush_pool(key: PoolKey, local_rows: list[tuple], remote_rows: list[tuple]) -> None:
+        chosen = local_rows if local_rows else remote_rows
+        if not chosen:
+            return
+        instance_id, pool, win = key
+        if pool == "argon":
+            latest = _parse_utc(chosen[-1][0])
+            prev = split.get(instance_id)
+            split[instance_id] = latest if prev is None or latest > prev else prev
+            return
+        if pool in RETIRED_POOLS:
+            return
+        cutoff = min_keep_by_win.get(win)
+        deduped: list[QuotaReading] = []
+        last_ts: datetime | None = None
+        last_reading: QuotaReading | None = None
+        last_reset_raw: str | None = None
+        last_reset_dt: datetime | None = None
+        pre_cutoff: tuple[str, float, str, str, datetime] | None = None
+        for obs_raw, used, reset_raw, source in chosen:
+            if source == "agy_poll":
+                agy_poll_ids.add(instance_id)
+            obs_dt = _parse_utc(obs_raw)
+            if cutoff is not None and obs_dt < cutoff:
+                if pre_cutoff is None or obs_dt > pre_cutoff[4] or (obs_dt == pre_cutoff[4] and used > pre_cutoff[1]):
+                    pre_cutoff = (obs_raw, used, reset_raw, source, obs_dt)
+                continue
+            if pre_cutoff is not None:
+                _, p_used, p_reset_raw, p_source, p_obs_dt = pre_cutoff
+                last_reset_raw = p_reset_raw
+                last_reset_dt = _parse_utc(p_reset_raw)
+                last_reading = QuotaReading(instance_id, pool, win, p_used, last_reset_dt, p_obs_dt, p_source)
+                deduped.append(last_reading)
+                last_ts = p_obs_dt
+                pre_cutoff = None
+            if last_ts is not None and obs_dt == last_ts:
+                if used > last_reading.used:
+                    if reset_raw != last_reset_raw:
+                        last_reset_raw = reset_raw
+                        last_reset_dt = _parse_utc(reset_raw)
+                    last_reading = QuotaReading(instance_id, pool, win, used, last_reset_dt, obs_dt, source)
+                    deduped[-1] = last_reading
+                continue
+            if reset_raw != last_reset_raw:
+                last_reset_raw = reset_raw
+                last_reset_dt = _parse_utc(reset_raw)
+            reading = QuotaReading(instance_id, pool, win, used, last_reset_dt, obs_dt, source)
+            deduped.append(reading)
+            last_ts = obs_dt
+            last_reading = reading
+        if pre_cutoff is not None and not deduped:
+            _, p_used, p_reset_raw, p_source, p_obs_dt = pre_cutoff
+            deduped.append(QuotaReading(instance_id, pool, win, p_used, _parse_utc(p_reset_raw), p_obs_dt, p_source))
+        if deduped:
+            grouped[key] = deduped
+
+    cur_key: PoolKey | None = None
+    local_rows: list[tuple] = []
+    remote_rows: list[tuple] = []
+    for instance_id, pool, win, obs_raw, used, reset_raw, source, host in store.iter_quota_readings(since, until):
+        key = (instance_id, pool, win)
+        if key != cur_key:
+            if cur_key is not None:
+                flush_pool(cur_key, local_rows, remote_rows)
+            cur_key = key
+            local_rows = []
+            remote_rows = []
+        if host is None or host == local_host:
+            local_rows.append((obs_raw, used, reset_raw, source))
+        elif not local_rows:
+            remote_rows.append((obs_raw, used, reset_raw, source))
+    if cur_key is not None:
+        flush_pool(cur_key, local_rows, remote_rows)
+    return grouped, split, agy_poll_ids
+
+
 def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, days: int = 14) -> QuotaReport:
     since = utc_iso(now - timedelta(days=days))
     until = utc_iso(now)
-    window = local_first([row for row in store.quota_readings(since) if row["observed_at"] <= until],
-                         paths.local_host())
-    # Argon used its own cap until agy merged it into Gemini; earlier Argon steps stay out of the Gemini fit.
-    split = argon_split_until(window)
-    readings = [row for row in window if row["pool"] not in RETIRED_POOLS]
-    steps = store.steps_between(since, until)
+    host = paths.local_host()
+    if hasattr(store, "iter_quota_readings"):
+        grouped, split, agy_poll_ids = _stream_grouped_readings(store, since, until, host, now, days)
+    else:
+        window = local_first([row for row in store.quota_readings(since) if row["observed_at"] <= until], host)
+        split = argon_split_until(window)
+        readings = [row for row in window if row["pool"] not in RETIRED_POOLS]
+        grouped = group_readings(readings)
+        agy_poll_ids = {row["instance_id"] for row in readings if row["source"] == "agy_poll"}
+
     accounts = session_accounts(store, t3_dir, agy_homes=load_agy_config()[0],
                                 home=Path.home(), cli_dir=paths.antigravity_cli_dir())
 
     # Pricing every step dominates the build; the lag search below reuses one pass.
-    usage = pool_usage(steps, accounts, argon_split_until=split)
-    grouped = group_readings(readings)
-    intervals = build_intervals(readings, steps, accounts, usage=usage, groups=grouped)
+    if hasattr(store, "iter_usage_steps"):
+        usage, unmapped_steps, has_steps = pool_usage_from_iter(
+            store.iter_usage_steps(since, until), accounts, argon_split_until=split,
+        )
+    else:
+        steps = store.steps_between(since, until)
+        usage = pool_usage(steps, accounts, argon_split_until=split)
+        unmapped_steps = sum(step["session_key"] not in accounts for step in steps)
+        has_steps = bool(steps)
+
+    min_end_by_win = {win: now - timedelta(days=min(days, fit_days)) for win, fit_days in FIT_DAYS.items()}
+    intervals = build_intervals([], [], accounts, usage=usage, groups=grouped, min_end_by_win=min_end_by_win)
     groups = _group_intervals(intervals, now, days)
-    intervals = [interval for group in groups.values() for interval in group]
+    del intervals
     lag = 0
     precise_pools = {key for key, group in groups.items() if group[0].precise}
-    if precise_pools and steps:
+    if precise_pools and has_steps:
         best_error = fsum(cost_squared_error(rows_for_fit(groups[key])) for key in sorted(precise_pools))
+        precise_groups = {key: group for key, group in grouped.items() if key in precise_pools}
         for candidate in LAG_CANDIDATES[1:]:
             shifted = _group_intervals(build_intervals(
-                [], steps, accounts, lag=timedelta(seconds=candidate), usage=usage,
-                groups={key: group for key, group in grouped.items() if key in precise_pools},
+                [], [], accounts, lag=timedelta(seconds=candidate), usage=usage,
+                groups=precise_groups, min_end_by_win=min_end_by_win,
             ), now, days)
             error = fsum(cost_squared_error(rows_for_fit(group)) for group in shifted.values())
             if error < best_error:
                 best_error = error
                 lag = candidate
                 groups.update(shifted)
-                intervals = [interval for group in groups.values() for interval in group]
+    del usage
 
-    keys = {(row["instance_id"], row["pool"], row["win"]) for row in readings}
+    keys = set(grouped.keys())
     agy_ids = {key for key, config in read_settings_instances(t3_dir).items()
                if config.get("driver") == "antigravity"}
-    agy_ids.update(row["instance_id"] for row in readings if row["source"] == "agy_poll")
+    agy_ids.update(agy_poll_ids)
     for instance in agy_ids - {key[0] for key in keys}:
         keys.update((instance, pool, win) for pool, win in AGY_POOLS)
 
@@ -150,10 +254,9 @@ def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, da
         else:
             fits.append(fit)
 
-    remaining = headroom(readings, fits, intervals, now, groups=grouped)
+    remaining = headroom([], fits, [], now, groups=grouped)
     remaining.sort(key=lambda row: pool_order((row.instance_id, row.pool, row.win)))
-    return QuotaReport(now, days, fits, collecting, remaining,
-                       sum(step["session_key"] not in accounts for step in steps))
+    return QuotaReport(now, days, fits, collecting, remaining, unmapped_steps)
 
 
 def _percent(fraction: float | None) -> str:

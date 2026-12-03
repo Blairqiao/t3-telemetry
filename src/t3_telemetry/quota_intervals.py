@@ -13,7 +13,7 @@ import re
 from sqlite3 import Row
 
 from t3_telemetry.limits import read_settings_instances
-from t3_telemetry.prices import KINDS, step_cost
+from t3_telemetry.prices import KINDS, get_active_catalog, step_cost
 from t3_telemetry.quota_log import POOL_ALL, QuotaReading
 from t3_telemetry.store import TelemetryStore
 
@@ -168,6 +168,72 @@ class _Usage:
 PoolUsage = dict[tuple[str, str], tuple[list[datetime], list[_Usage]]]
 
 
+_EMPTY_TOKENS: dict[tuple[str, str], int] = {}
+_EMPTY_COSTS: dict[str, float] = {}
+_EMPTY_UNPRICED: frozenset[str] = frozenset()
+
+
+def pool_usage_from_iter(
+    step_tuples,
+    accounts: dict[str, str],
+    *,
+    extra_pools: dict[str, tuple[str, ...]] | None = None,
+    argon_split_until: dict[str, datetime] | None = None,
+) -> tuple[PoolUsage, int, bool]:
+    """Stream minimal step tuples into PoolUsage, returning (usage, unmapped_steps, has_steps)."""
+    extras_by_model = defaultdict(set)
+    for pool, models in (extra_pools or {}).items():
+        for model in models:
+            extras_by_model[model].add(pool)
+
+    catalog = get_active_catalog()
+    usage = defaultdict(list)
+    unmapped = 0
+    has_steps = False
+    for (raw_ts, raw_provider, session_key, _eid, raw_model,
+         inp, cache_read, cache_write, out, _thinking, raw_speed, raw_cw1h) in step_tuples:
+        has_steps = True
+        account = accounts.get(session_key)
+        if account is None:
+            unmapped += 1
+            continue
+        model = base_model(raw_model)
+        if model is None:
+            continue
+        ts = _parse_utc(raw_ts)
+        speed = raw_speed or "standard"
+        cache_write_1h = raw_cw1h or 0
+        cost = catalog.step_cost(
+            model,
+            inp,
+            cache_read,
+            cache_write,
+            out,
+            speed=speed,
+            cache_write_1h=cache_write_1h,
+        )
+        counts = (cache_read, cache_write, inp, out)
+        pool = pool_for(raw_provider, model)
+        split_until = (argon_split_until or {}).get(account)
+        if pool == "gemini" and "argon" in model and split_until is not None and ts <= split_until:
+            pool = "argon"
+        extra = extras_by_model.get(model)
+        if not extra:
+            usage[account, pool].append(_Usage(ts, model, counts, cost.total, cost.unpriced_tokens > 0))
+        else:
+            rec = _Usage(ts, model, counts, cost.total, cost.unpriced_tokens > 0)
+            usage[account, pool].append(rec)
+            for ep in extra:
+                if ep != pool:
+                    usage[account, ep].append(rec)
+
+    prepared: PoolUsage = {}
+    for key, records in usage.items():
+        records.sort(key=lambda record: record.ts)
+        prepared[key] = ([record.ts for record in records], records)
+    return prepared, unmapped, has_steps
+
+
 def pool_usage(
     steps: list[Row], accounts: dict[str, str], *,
     extra_pools: dict[str, tuple[str, ...]] | None = None,
@@ -183,6 +249,7 @@ def pool_usage(
         for model in models:
             extras_by_model[model].add(pool)
 
+    catalog = get_active_catalog()
     usage = defaultdict(list)
     for step in steps:
         account = accounts.get(step["session_key"])
@@ -195,9 +262,8 @@ def pool_usage(
         keys = step.keys()
         speed = (step["speed"] if "speed" in keys else None) or "standard"
         cache_write_1h = (step["cache_write_1h"] if "cache_write_1h" in keys else 0) or 0
-        cost = step_cost(
+        cost = catalog.step_cost(
             model,
-            ts,
             step["input_tokens"],
             cache_read,
             cache_write,
@@ -228,6 +294,7 @@ def build_intervals(
     argon_split_until: dict[str, datetime] | None = None,
     usage: PoolUsage | None = None,
     groups: dict[PoolKey, list[QuotaReading]] | None = None,
+    min_end_by_win: dict[str, datetime] | None = None,
 ) -> list[Interval]:
     """Quota deltas between consecutive readings, with the steps that ran in between.
 
@@ -242,9 +309,12 @@ def build_intervals(
 
     intervals = []
     for (account, pool, win), group in groups.items():
+        if not group:
+            continue
         precise = all(row.source == "agy_poll" for row in group)
         times, records = usage.get((account, pool), ((), ()))
         observations = unique_observations(group)
+        min_end = min_end_by_win.get(win) if min_end_by_win is not None else None
         start = observations[0]
         for idx in range(1, len(observations)):
             end = observations[idx]
@@ -265,20 +335,28 @@ def build_intervals(
                     continue
             if not precise and delta < min_delta and not isclose(delta, min_delta):
                 continue
+            if min_end is not None and end.observed_at < min_end:
+                start = end
+                continue
             first = bisect_right(times, start.observed_at - lag)
             last = bisect_right(times, end.observed_at - lag)
-            tokens = defaultdict(int)
-            costs = defaultdict(float)
-            unpriced = set()
-            for record in records[first:last]:
-                for kind, count in zip(KINDS, record.counts):
-                    if count:
-                        tokens[record.model, kind] += count
-                if record.unpriced:
-                    unpriced.add(record.model)
-                elif record.cost:
-                    costs[record.model] += record.cost
-            intervals.append(Interval(account, pool, win, start.observed_at, end.observed_at,
-                                      max(0.0, delta), dict(tokens), dict(costs), frozenset(unpriced), precise))
+            if first == last:
+                intervals.append(Interval(account, pool, win, start.observed_at, end.observed_at,
+                                          max(0.0, delta), _EMPTY_TOKENS, _EMPTY_COSTS, _EMPTY_UNPRICED, precise))
+            else:
+                tokens = defaultdict(int)
+                costs = defaultdict(float)
+                unpriced = set()
+                for record in records[first:last]:
+                    for kind, count in zip(KINDS, record.counts):
+                        if count:
+                            tokens[record.model, kind] += count
+                    if record.unpriced:
+                        unpriced.add(record.model)
+                    elif record.cost:
+                        costs[record.model] += record.cost
+                intervals.append(Interval(account, pool, win, start.observed_at, end.observed_at,
+                                          max(0.0, delta), dict(tokens), dict(costs),
+                                          frozenset(unpriced) if unpriced else _EMPTY_UNPRICED, precise))
             start = end
     return intervals
