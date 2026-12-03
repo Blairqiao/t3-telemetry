@@ -1596,3 +1596,32 @@ def test_usage_cache_backs_off_per_failed_version(tmp_path):
     now[0] = 6
     assert cache.get(tmp_path, None, version=3) == "new"
     assert attempts == [0.0, 0.0, 1, 6]
+
+
+def test_store_usage_report_streams_without_retaining_steps_and_bounds_period_cache(tmp_path):
+    from datetime import timedelta
+    from t3_telemetry.store import SessionRecord, StepRecord, TelemetryStore, utc_iso
+    from t3_telemetry.usage import MAX_CACHED_PERIODS, build_store_usage_report
+
+    store = TelemetryStore(tmp_path / "lazy.sqlite")
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1", model="claude-sonnet-5-5")])
+    steps = [
+        StepRecord("claude:s1", f"e{day}", utc_iso(NOW - timedelta(days=day)), input_tokens=100 + day)
+        for day in range(MAX_CACHED_PERIODS + 4)
+    ]
+    store.upsert_steps(steps)
+
+    report = build_store_usage_report(store, NOW)
+    # File-backed reports do not eagerly materialize UsageStep lists in RAM.
+    assert report._steps is None
+    assert report.min_offset("today") == -(MAX_CACHED_PERIODS + 3)
+
+    # On-demand historical periods stream from SQLite and respect the LRU bound.
+    for offset in range(-1, -(MAX_CACHED_PERIODS + 4), -1):
+        period = report.period("today", offset)
+        assert period.total.input_tokens == 100 - offset
+    assert len(report._period_cache) == MAX_CACHED_PERIODS
+
+    # Accessing .steps lazily loads all steps without breaking callers.
+    assert len(report.steps) == MAX_CACHED_PERIODS + 4
+    store.close()

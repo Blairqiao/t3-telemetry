@@ -540,3 +540,26 @@ def test_authored_default_catalog_smoke():
     assert rate_for("gpt-6.2-sol", None, 300_000) == Rate(4.0, 15.0, 0.2, 5.0)
     assert rate_for("codex-auto-review", None) is None
     assert CostBreakdown().total == 0
+
+
+def test_stream_rate_file_edge_cases_and_interning(tmp_path):
+    # fetchedAtMs after document, plus identical rates that should be interned.
+    p = tmp_path / "rates.json"
+    p.write_text(
+        '{"document": {"a": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}, '
+        '"b": {"input_cost_per_token": 1e-6, "output_cost_per_token": 2e-6}}, '
+        '"fetchedAtMs": 1700000000000}',
+        encoding="utf-8",
+    )
+    cat = RateCatalog.from_file(p)
+    assert cat.fetched_at_ms == 1700000000000
+    assert cat.resolve("a") is cat.resolve("b")
+
+    # Trailing garbage and non-object roots fall back cleanly to empty catalog.
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"document": {}} trailing', encoding="utf-8")
+    assert RateCatalog.from_file(bad).is_empty
+
+    arr = tmp_path / "arr.json"
+    arr.write_text('[1, 2, 3]', encoding="utf-8")
+    assert RateCatalog.from_file(arr).is_empty

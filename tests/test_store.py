@@ -843,3 +843,48 @@ def test_v10_to_v11_migration_adds_quota_host_and_keeps_readings(tmp_path):
     row, = store.quota_readings()
     assert (row["used"], row["host"]) == (0.25, None)
     store.close()
+
+
+def test_streaming_iterators_and_live_session_summaries(tmp_path):
+    from t3_telemetry.quota_log import QuotaReading
+    from t3_telemetry.store import TurnRecord
+
+    store = TelemetryStore(tmp_path / "stream.sqlite")
+    store.upsert_sessions([SessionRecord("claude:s1", "claude", "s1", model="claude-sonnet-5-5")])
+    store.upsert_turns([
+        TurnRecord("claude:s1", "t1", kind="provider_turn", started_at="2026-11-01T10:00:00Z", status="completed"),
+        TurnRecord("claude:s1", "t2", kind="model_step", started_at="2026-11-01T10:05:00Z",
+                   completed_at="2026-11-01T10:06:00Z", status="failed"),
+    ])
+    store.upsert_steps([
+        StepRecord("claude:s1", "e1", "2026-11-01T10:00:01Z", model="claude-sonnet-5-5",
+                   input_tokens=10, output_tokens=5, reasoning_level="high"),
+        StepRecord("claude:s1", "e2", "2026-11-01T10:05:30Z", model="claude-sonnet-5-5",
+                   input_tokens=20, output_tokens=8, reasoning_level="medium"),
+    ])
+    now = datetime(2026, 11, 1, 12, tzinfo=timezone.utc)
+    store.insert_quota_readings([QuotaReading("claudeAgent", "all", "5h", 0.4, now + timedelta(hours=5), now, "live")])
+
+    assert store.earliest_step_ts() == "2026-11-01T10:00:01Z"
+    usage_rows = list(store.iter_usage_steps())
+    assert len(usage_rows) == 2
+    assert usage_rows[0][0] == "2026-11-01T10:00:01Z"
+    assert usage_rows[0][5] == 10
+
+    reasoning_rows = list(store.iter_reasoning_steps(provider="claude"))
+    assert len(reasoning_rows) == 2
+    assert reasoning_rows[0][10] == "high"
+
+    quota_rows = list(store.iter_quota_readings())
+    assert len(quota_rows) == 1
+    assert quota_rows[0][4] == 0.4
+
+    summaries = store.live_session_summaries()
+    assert summaries["claude:s1"] == (
+        "failed",
+        "2026-11-01T10:05:00Z",
+        "2026-11-01T10:06:00Z",
+        "2026-11-01T10:05:30Z",
+        "2026-11-01T10:06:00Z",
+    )
+    store.close()
