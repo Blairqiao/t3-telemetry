@@ -9,7 +9,9 @@ from .aggregator import snapshot_thread_status
 from .db_t3 import T3StateSnapshot
 
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 
@@ -18,11 +20,11 @@ from .cache_cost import (
     TTL_WARM_CACHE_SHARE,
     ChatCacheSnapshot,
     ProviderTTLProfile,
-    build_ttl_profiles,
+    TTLAccumulator,
     detect_cold_rewrite,
 )
 from .models import ModelStep, ThreadTelemetryNode, normalize_speed
-from .prices import CostBreakdown, model_key, step_cost
+from .prices import CostBreakdown, get_active_catalog, model_key, step_cost
 from .providers import FAMILY_LABELS, family_label, provider_key
 from .store import TelemetryStore, attribute_session, utc_iso
 
@@ -547,42 +549,115 @@ class ChatModelHistory:
     models_by_provider: dict[str, tuple[str, ...]]
 
 
-@dataclass(slots=True)
+MAX_CACHED_PERIODS = 12
+
+
 class UsageReport:
-    generated_at: datetime
-    periods: dict[str, PeriodUsage]
-    # Lifetime totals per root thread (or unbound session), across every recorded step.
-    all_time: dict[str, ThreadUsage] = field(default_factory=dict)
-    # Chats run outside T3.
-    external: list[ExternalChat] = field(default_factory=list)
-    lifetime_stats: UsageStats = field(default_factory=UsageStats)
-    steps: list[UsageStep] = field(default_factory=list)
-    _period_cache: dict[tuple[str, int, str], PeriodUsage] = field(default_factory=dict, repr=False, compare=False)
-    chat_history: dict[str, ChatModelHistory] = field(default_factory=dict)
-    cache_snapshots: dict[str, ChatCacheSnapshot] = field(default_factory=dict)
-    ttl_profiles: dict[str, ProviderTTLProfile] = field(default_factory=dict)
+    __slots__ = (
+        "generated_at",
+        "periods",
+        "all_time",
+        "external",
+        "lifetime_stats",
+        "_steps",
+        "_period_cache",
+        "chat_history",
+        "cache_snapshots",
+        "ttl_profiles",
+        "_earliest_ts",
+        "_period_loader",
+        "_steps_loader",
+    )
+
+    def __init__(
+        self,
+        generated_at: datetime,
+        periods: dict[str, PeriodUsage],
+        all_time: dict[str, ThreadUsage] | None = None,
+        external: list[ExternalChat] | None = None,
+        lifetime_stats: UsageStats | None = None,
+        steps: list[UsageStep] | None = None,
+        chat_history: dict[str, ChatModelHistory] | None = None,
+        cache_snapshots: dict[str, ChatCacheSnapshot] | None = None,
+        ttl_profiles: dict[str, ProviderTTLProfile] | None = None,
+        *,
+        _earliest_ts: datetime | None = None,
+        _period_loader: Callable[[PeriodWindow, str], PeriodUsage] | None = None,
+        _steps_loader: Callable[[], list[UsageStep]] | None = None,
+    ) -> None:
+        self.generated_at = generated_at
+        self.periods = periods
+        self.all_time = all_time if all_time is not None else {}
+        self.external = external if external is not None else []
+        self.lifetime_stats = lifetime_stats if lifetime_stats is not None else UsageStats()
+        if steps is not None:
+            self._steps: list[UsageStep] | None = steps
+        elif _steps_loader is not None:
+            self._steps = None
+        else:
+            self._steps = []
+        self._period_cache: OrderedDict[tuple[str, int, str], PeriodUsage] = OrderedDict()
+        self.chat_history = chat_history if chat_history is not None else {}
+        self.cache_snapshots = cache_snapshots if cache_snapshots is not None else {}
+        self.ttl_profiles = ttl_profiles if ttl_profiles is not None else {}
+        self._earliest_ts = _earliest_ts
+        self._period_loader = _period_loader
+        self._steps_loader = _steps_loader
+
+    @property
+    def steps(self) -> list[UsageStep]:
+        if self._steps is not None:
+            return self._steps
+        if self._steps_loader is not None:
+            return self._steps_loader()
+        return []
+
+    @steps.setter
+    def steps(self, value: list[UsageStep]) -> None:
+        self._steps = value
+
+    def _earliest(self) -> datetime | None:
+        if self._earliest_ts is not None:
+            return self._earliest_ts
+        if self._steps:
+            return self._steps[0].t
+        return None
 
     def cached_period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage | None:
         """Return a ready period without aggregating steps."""
         if offset == 0 and provider == "all" and key in self.periods:
             return self.periods[key]
-        return self._period_cache.get((key, offset, provider))
+        cache_key = (key, offset, provider)
+        cached = self._period_cache.get(cache_key)
+        if cached is not None:
+            self._period_cache.move_to_end(cache_key)
+        return cached
 
     def period(self, key: str, offset: int = 0, provider: str = "all") -> PeriodUsage:
         cached = self.cached_period(key, offset, provider)
         if cached is not None:
             return cached
         first_date = None
-        if key == "lifetime" and self.steps:
-            first_date = _to_local(self.steps[0].t, self.generated_at.tzinfo).date()
-        built = build_period(period_window(key, self.generated_at, offset, first_date=first_date), self.steps, provider)
-        self._period_cache[(key, offset, provider)] = built
+        earliest = self._earliest()
+        if key == "lifetime" and earliest is not None:
+            first_date = _to_local(earliest, self.generated_at.tzinfo).date()
+        window = period_window(key, self.generated_at, offset, first_date=first_date)
+        if self._period_loader is not None:
+            built = self._period_loader(window, provider)
+        else:
+            built = build_period(window, self._steps or (), provider)
+        cache_key = (key, offset, provider)
+        self._period_cache[cache_key] = built
+        self._period_cache.move_to_end(cache_key)
+        while len(self._period_cache) > MAX_CACHED_PERIODS:
+            self._period_cache.popitem(last=False)
         return built
 
     def min_offset(self, key: str) -> int:
-        if not self.steps or key == "lifetime":
+        earliest = self._earliest()
+        if earliest is None or key == "lifetime":
             return 0
-        return min(0, offset_for(key, self.steps[0].t, self.generated_at))
+        return min(0, offset_for(key, earliest, self.generated_at))
 
     def root_total(self, period: str, thread_id: str, measure: str = "tokens") -> float:
         return next((row.value(measure) for row in self.periods[period].threads if row.thread_id == thread_id), 0)
@@ -839,6 +914,193 @@ def build_period(window: PeriodWindow, steps: Sequence[UsageStep], provider: str
     return usage
 
 
+_TZ_PAD = timedelta(hours=14)
+
+
+def _session_attribution_map(
+    sessions: dict,
+    bindings: dict[str, str],
+    threads: dict,
+    prompts: dict[str, str],
+    statuses: dict[str, str],
+) -> dict[str, tuple[str, bool, str, str, str | None]]:
+    """Precompute ``session_key -> (row_id, is_subagent, title, status, fallback_model)``."""
+    attr: dict[str, tuple[str, bool, str, str, str | None]] = {}
+    row_meta: dict[str, tuple[str, str]] = {}
+    for sk, session in sessions.items():
+        row_id, is_subagent = attribute_session(sk, sessions, bindings, threads)
+        meta = row_meta.get(row_id)
+        if meta is None:
+            if row_id.startswith("session:"):
+                root_key = row_id[len("session:"):]
+                meta = (session_title(sessions[root_key], prompts.get(root_key)), "idle")
+            else:
+                thread = threads.get(row_id)
+                meta = ((thread["title"] if thread else None) or row_id, statuses.get(row_id, "idle"))
+            row_meta[row_id] = meta
+        attr[sk] = (row_id, is_subagent, meta[0], meta[1], session.model)
+    return attr
+
+
+def _stream_store_steps(store: Any, start_utc: str | None = None, end_utc: str | None = None):
+    """Yield normalized step tuples ``(ts, provider, session_key, event_id, model, inp, cr, cw, out, thinking, speed, cw1h)``."""
+    if hasattr(store, "iter_usage_steps"):
+        yield from store.iter_usage_steps(start_utc, end_utc)
+        return
+    rows = (
+        store.steps_between(start_utc, end_utc)
+        if (start_utc is not None and end_utc is not None)
+        else (store.all_steps() if hasattr(store, "all_steps") else ())
+    )
+    for step in rows:
+        step_keys = step.keys()
+        yield (
+            step["ts"],
+            step["provider"],
+            step["session_key"],
+            step["event_id"],
+            step["model"],
+            step["input_tokens"],
+            step["cache_read_tokens"],
+            step["cache_creation_tokens"],
+            step["output_tokens"],
+            step["thinking_tokens"] if "thinking_tokens" in step_keys else 0,
+            step["speed"] if "speed" in step_keys else None,
+            int(step["cache_write_1h"] or 0) if "cache_write_1h" in step_keys else 0,
+        )
+
+
+def _accumulate_period_step(
+    period: PeriodUsage,
+    utc_starts: list[datetime],
+    rows: dict[str, tuple[ThreadUsage, set[str]]],
+    t: datetime,
+    family: str,
+    row_id: str,
+    title: str,
+    status: str,
+    is_subagent: bool,
+    model: str | None,
+    counts: tuple[int, int, int, int],
+    cost: CostBreakdown,
+    thinking: int,
+    speed: str | None,
+    cache_write_1h: int,
+) -> None:
+    period.stats.add(
+        model, t, *counts, subagent=is_subagent,
+        family=family, thinking=thinking, cost=cost,
+        speed=speed, cache_write_1h=cache_write_1h,
+    )
+    _add_to_period(
+        period, bisect_right(utc_starts, t) - 1, family,
+        "Subagents" if is_subagent else "Main", counts, cost,
+    )
+    entry = rows.get(row_id)
+    if entry is None:
+        entry = (ThreadUsage(row_id, title, status, [], TokenBreakdown()), set())
+        rows[row_id] = entry
+    row, families = entry
+    row.tokens.add_counts(*counts)
+    row.cost.add(cost)
+    row.thinking_tokens += thinking
+    row.steps += 1
+    if counts[0] + counts[1] + counts[2] + counts[3]:
+        families.add(family)
+
+
+def _finalize_period_rows(period: PeriodUsage, rows: dict[str, tuple[ThreadUsage, set[str]]]) -> PeriodUsage:
+    for row, families in rows.values():
+        if row.tokens.total > 0:
+            row.providers = [f for f in PROVIDER_ORDER if f in families]
+            period.threads.append(row)
+    _finish_period(period)
+    return period
+
+
+def _build_period_from_store_path(
+    store_path: Path,
+    statuses: dict[str, str],
+    window: PeriodWindow,
+    provider: str,
+    known_titles: dict[str, str] | None = None,
+) -> PeriodUsage:
+    period = _new_period(window)
+    start_utc = window.start.astimezone(timezone.utc)
+    end_utc = window.end.astimezone(timezone.utc)
+    target_family = None if provider == "all" else FAMILY_LABELS.get(provider, provider)
+    utc_starts = [d.astimezone(timezone.utc) for d in window.bucket_starts]
+    rows: dict[str, tuple[ThreadUsage, set[str]]] = {}
+    catalog = get_active_catalog()
+    q_start = None if window.key == "lifetime" else utc_iso(start_utc - _TZ_PAD)
+    q_end = None if window.key == "lifetime" else utc_iso(end_utc + _TZ_PAD)
+    with closing(TelemetryStore(store_path, read_only=True)) as reader:
+        sessions = {s.session_key: s for s in reader.sessions()}
+        bindings, threads = reader.bindings(), reader.t3_threads()
+        prompts = None if known_titles is not None else reader.first_prompts()
+        session_attr: dict[str, tuple[str, bool, str, str, str | None]] = {}
+        for sk, session in sessions.items():
+            row_id, is_subagent = attribute_session(sk, sessions, bindings, threads)
+            title = known_titles.get(row_id) if known_titles is not None else None
+            if title is None:
+                if row_id.startswith("session:"):
+                    if prompts is None:
+                        prompts = reader.first_prompts()
+                    root_key = row_id[len("session:"):]
+                    title = session_title(sessions[root_key], prompts.get(root_key))
+                else:
+                    thread = threads.get(row_id)
+                    title = (thread["title"] if thread else None) or row_id
+            status = "idle" if row_id.startswith("session:") else statuses.get(row_id, "idle")
+            session_attr[sk] = (row_id, is_subagent, title, status, session.model)
+        for (raw_ts, raw_provider, session_key, _eid, raw_model,
+             inp, cr, cw, out, thinking, raw_speed, raw_cw1h) in reader.iter_usage_steps(q_start, q_end):
+            family = provider_family(raw_provider)
+            if target_family is not None and family != target_family:
+                continue
+            t = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+            if t < start_utc or t >= end_utc:
+                continue
+            row_id, is_subagent, title, status, fallback_model = session_attr[session_key]
+            model = raw_model or fallback_model
+            speed = normalize_speed(raw_speed)
+            cw1h = int(raw_cw1h or 0)
+            counts = (inp, cr, cw, out)
+            cost = catalog.step_cost(model, inp, cr, cw, out, speed=_speed_key(speed), cache_write_1h=cw1h)
+            _accumulate_period_step(
+                period, utc_starts, rows, t, family, row_id, title, status,
+                is_subagent, model, counts, cost, thinking, speed, cw1h,
+            )
+    return _finalize_period_rows(period, rows)
+
+
+def _load_steps_from_store_path(store_path: Path, statuses: dict[str, str]) -> list[UsageStep]:
+    catalog = get_active_catalog()
+    steps: list[UsageStep] = []
+    with closing(TelemetryStore(store_path, read_only=True)) as reader:
+        sessions = {s.session_key: s for s in reader.sessions()}
+        bindings, threads = reader.bindings(), reader.t3_threads()
+        prompts = reader.first_prompts()
+        session_attr = _session_attribution_map(sessions, bindings, threads, prompts, statuses)
+        for (raw_ts, raw_provider, session_key, _eid, raw_model,
+             inp, cr, cw, out, thinking, raw_speed, raw_cw1h) in reader.iter_usage_steps():
+            t = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+            family = provider_family(raw_provider)
+            row_id, is_subagent, title, status, fallback_model = session_attr[session_key]
+            model = raw_model or fallback_model
+            speed = normalize_speed(raw_speed)
+            cw1h = int(raw_cw1h or 0)
+            counts = (inp, cr, cw, out)
+            cost = catalog.step_cost(model, inp, cr, cw, out, speed=_speed_key(speed), cache_write_1h=cw1h)
+            steps.append(UsageStep(
+                t=t, family=family, row_id=row_id, title=title, status=status,
+                subagent=is_subagent, model=model, counts=counts, cost=cost, thinking=thinking,
+                speed=speed, cache_write_1h=cw1h,
+            ))
+    steps.sort(key=lambda s: s.t)
+    return steps
+
+
 def _chat_model_history(
     observations: list[tuple[datetime, str, str, str, str | None, bool]],
 ) -> ChatModelHistory:
@@ -866,51 +1128,113 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
     sessions = {s.session_key: s for s in store.sessions()}
     bindings, threads = store.bindings(), store.t3_threads()
     prompts = store.first_prompts() if hasattr(store, "first_prompts") else {}
-    statuses = statuses or {}
+    statuses = dict(statuses) if statuses else {}
     external = external_chats(sessions, bindings, threads, prompts)
+    session_attr = _session_attribution_map(sessions, bindings, threads, prompts, statuses)
+    catalog = get_active_catalog()
+
+    use_lazy = isinstance(store, TelemetryStore) and store.path.is_file()
+    if "lifetime" in windows and hasattr(store, "earliest_step_ts"):
+        raw_earliest = store.earliest_step_ts()
+        if raw_earliest:
+            earliest_dt = datetime.fromisoformat(raw_earliest.replace("Z", "+00:00")).astimezone(timezone.utc)
+            windows["lifetime"] = period_window("lifetime", now, first_date=_to_local(earliest_dt, now.tzinfo).date())
+
+    period_acc: dict[str, tuple[PeriodUsage, datetime, datetime, list[datetime], dict[str, tuple[ThreadUsage, set[str]]]]] = {}
+    for key, w in windows.items():
+        period_acc[key] = (
+            _new_period(w),
+            w.start.astimezone(timezone.utc),
+            w.end.astimezone(timezone.utc),
+            [d.astimezone(timezone.utc) for d in w.bucket_starts],
+            {},
+        )
+    period_acc_list = list(period_acc.values())
 
     all_time: dict[str, tuple[ThreadUsage, set[str]]] = {}
-    history_observations: dict[str, list[tuple[datetime, str, str, str, str | None, bool]]] = {}
+    # Streaming ChatModelHistory accumulators: O(unique models per chat) instead of O(all steps).
+    hist_start: dict[str, tuple[datetime, str, str, str, str | None]] = {}
+    hist_prov_first: dict[str, dict[str, tuple[datetime, str, str]]] = {}
+    hist_model_first: dict[str, dict[str, dict[str, tuple[datetime, str, str, str]]]] = {}
+
     lifetime_stats = UsageStats()
     prev_by_session: dict[str, tuple[datetime, int, int]] = {}
     cold_counts: dict[str, int] = {}
     cold_penalties: dict[str, float] = {}
     latest_own: dict[str, tuple[datetime, str, str | None, int, str | None]] = {}
-    ttl_observations: list[tuple[str, float, bool, datetime]] = []
-    start = min(w.start.astimezone(timezone.utc) for w in windows.values())
-    end = max(w.end.astimezone(timezone.utc) for w in windows.values())
-    period_steps = store.all_steps() if hasattr(store, "all_steps") else store.steps_between(utc_iso(start), utc_iso(end))
+    ttl_acc = TTLAccumulator(now=now)
     today_local = _to_local(now, now.tzinfo).date()
-    steps: list[UsageStep] = []
-    for step in period_steps:
-        t = datetime.fromisoformat(step["ts"].replace("Z", "+00:00")).astimezone(timezone.utc)
-        family = provider_family(step["provider"])
-        row_id, is_subagent = attribute_session(step["session_key"], sessions, bindings, threads)
-        history_observations.setdefault(row_id, []).append(
-            (t, step["session_key"], step["event_id"], family.lower(), step["model"], is_subagent)
-        )
-        if row_id.startswith("session:"):
-            root_key = row_id[len("session:"):]
-            title = session_title(sessions[root_key], prompts.get(root_key))
-            status = "idle"
-        else:
-            thread = threads.get(row_id)
-            title = (thread["title"] if thread else None) or row_id
-            status = statuses.get(row_id, "idle")
-        counts = tuple(step[name] for name in ("input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens"))
-        model = step["model"] or sessions[step["session_key"]].model if step["session_key"] in sessions else step["model"]
-        step_keys = step.keys()
-        raw_speed = step["speed"] if "speed" in step_keys else None
-        speed = normalize_speed(raw_speed)
-        cache_write_1h = int(step["cache_write_1h"] or 0) if "cache_write_1h" in step_keys else 0
-        cost = step_cost(model, t, *counts, speed=_speed_key(speed), cache_write_1h=cache_write_1h)
-        thinking = step["thinking_tokens"] if "thinking_tokens" in step_keys else 0
+    recent_cutoff_utc = _local_midnight(today_local - timedelta(days=RECENT_DAYS - 1), now.tzinfo).astimezone(timezone.utc)
+    min_t_seen: datetime | None = None
+    steps: list[UsageStep] | None = None if use_lazy else []
 
-        session_key = step["session_key"]
-        ctx = sum(counts)
-        prompt = counts[0] + counts[1] + counts[2]
-        if session_key in prev_by_session:
-            prev_ts, prev_ctx, prev_prompt = prev_by_session[session_key]
+    if hasattr(store, "iter_usage_steps") or hasattr(store, "all_steps"):
+        step_iter = _stream_store_steps(store)
+    else:
+        start = min(w.start.astimezone(timezone.utc) for w in windows.values())
+        end = max(w.end.astimezone(timezone.utc) for w in windows.values())
+        step_iter = _stream_store_steps(store, utc_iso(start), utc_iso(end))
+
+    for (raw_ts, raw_provider, session_key, event_id, raw_model,
+         inp, cr, cw, out, thinking, raw_speed, raw_cw1h) in step_iter:
+        t = datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone(timezone.utc)
+        if min_t_seen is None or t < min_t_seen:
+            min_t_seen = t
+        family = provider_family(raw_provider)
+        attr = session_attr.get(session_key)
+        if attr is not None:
+            row_id, is_subagent, title, status, fallback_model = attr
+        else:
+            row_id, is_subagent = attribute_session(session_key, sessions, bindings, threads)
+            if row_id.startswith("session:"):
+                root_key = row_id[len("session:"):]
+                title = session_title(sessions[root_key], prompts.get(root_key))
+                status = "idle"
+            else:
+                thread = threads.get(row_id)
+                title = (thread["title"] if thread else None) or row_id
+                status = statuses.get(row_id, "idle")
+            fallback_model = sessions[session_key].model if session_key in sessions else None
+
+        # Update streaming ChatModelHistory
+        fam_lower = family.lower()
+        clean_mod = (raw_model or "").strip()
+        if not clean_mod or clean_mod.lower() == "unknown" or clean_mod.startswith("<"):
+            clean_mod_opt: str | None = None
+        else:
+            clean_mod_opt = clean_mod
+        obs_order = (t, session_key, event_id)
+        provs = hist_prov_first.get(row_id)
+        if provs is None:
+            provs = {fam_lower: obs_order}
+            hist_prov_first[row_id] = provs
+        else:
+            prev_ord = provs.get(fam_lower)
+            if prev_ord is None or obs_order < prev_ord:
+                provs[fam_lower] = obs_order
+        if not is_subagent:
+            cur_start = hist_start.get(row_id)
+            if cur_start is None or obs_order < cur_start[:3]:
+                hist_start[row_id] = (t, session_key, event_id, fam_lower, clean_mod_opt)
+        if clean_mod_opt is not None:
+            mkey = model_key(clean_mod_opt) or clean_mod_opt
+            by_prov = hist_model_first.setdefault(row_id, {})
+            by_mod = by_prov.setdefault(fam_lower, {})
+            prev_mod = by_mod.get(mkey)
+            if prev_mod is None or obs_order < prev_mod[:3]:
+                by_mod[mkey] = (t, session_key, event_id, clean_mod_opt)
+
+        counts = (inp, cr, cw, out)
+        model = raw_model or fallback_model
+        speed = normalize_speed(raw_speed)
+        cache_write_1h = int(raw_cw1h or 0)
+        cost = catalog.step_cost(model, inp, cr, cw, out, speed=_speed_key(speed), cache_write_1h=cache_write_1h)
+
+        ctx = inp + cr + cw + out
+        prompt = inp + cr + cw
+        prev_sess = prev_by_session.get(session_key)
+        if prev_sess is not None:
+            prev_ts, prev_ctx, prev_prompt = prev_sess
             penalty = detect_cold_rewrite(
                 prev_ts, prev_ctx, t, family, model, counts, cost,
                 speed=speed, cache_write_1h=cache_write_1h,
@@ -921,15 +1245,19 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             if prev_prompt >= COLD_EVENT_MIN_TOKENS and prompt >= COLD_EVENT_MIN_TOKENS:
                 gap_min = (t - prev_ts).total_seconds() / 60.0
                 if gap_min >= 0.0:
-                    ttl_observations.append((family, gap_min, (counts[1] / prompt) >= TTL_WARM_CACHE_SHARE, t))
+                    ttl_acc.add(family, gap_min, (cr / prompt) >= TTL_WARM_CACHE_SHARE, t)
         prev_by_session[session_key] = (t, ctx, prompt)
         if not is_subagent and ctx > 0:
-            if row_id not in latest_own or t >= latest_own[row_id][0]:
+            prev_own = latest_own.get(row_id)
+            if prev_own is None or t >= prev_own[0]:
                 latest_own[row_id] = (t, family, model, ctx, speed)
-        if row_id not in all_time:
-            all_time[row_id] = (ThreadUsage(row_id, title, status, [], TokenBreakdown(), recent_days=[0] * RECENT_DAYS), set())
-        life, life_families = all_time[row_id]
-        life.tokens.add_counts(*counts)
+
+        life_entry = all_time.get(row_id)
+        if life_entry is None:
+            life_entry = (ThreadUsage(row_id, title, status, [], TokenBreakdown(), recent_days=[0] * RECENT_DAYS), set())
+            all_time[row_id] = life_entry
+        life, life_families = life_entry
+        life.tokens.add_counts(inp, cr, cw, out)
         life.cost.add(cost)
         life.thinking_tokens += thinking
         life.steps += 1
@@ -937,30 +1265,71 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
             life.first_ts = t
         if life.last_ts is None or t > life.last_ts:
             life.last_ts = t
-        # The system zone's fixed offset is today's; earlier days need their own DST offset.
-        offset = (today_local - _to_local(t, now.tzinfo).date()).days
-        if 0 <= offset < RECENT_DAYS:
-            life.recent_days[RECENT_DAYS - 1 - offset] += sum(counts)
-        if sum(counts):
+        if t >= recent_cutoff_utc:
+            offset = (today_local - _to_local(t, now.tzinfo).date()).days
+            if 0 <= offset < RECENT_DAYS:
+                life.recent_days[RECENT_DAYS - 1 - offset] += ctx
+        if ctx:
             life_families.add(family)
-        lifetime_stats.add(model, t, *counts, subagent=is_subagent, family=family,
+        lifetime_stats.add(model, t, inp, cr, cw, out, subagent=is_subagent, family=family,
                            thinking=thinking, cost=cost, speed=speed, cache_write_1h=cache_write_1h)
-        steps.append(UsageStep(
-            t=t, family=family, row_id=row_id, title=title, status=status,
-            subagent=is_subagent, model=model, counts=counts, cost=cost, thinking=thinking,
-            speed=speed, cache_write_1h=cache_write_1h,
-        ))
-    steps.sort(key=lambda s: s.t)
-    if "lifetime" in windows and steps:
-        earliest = _to_local(steps[0].t, now.tzinfo).date()
-        windows["lifetime"] = period_window("lifetime", now, first_date=earliest)
-    periods = {key: build_period(windows[key], steps) for key in PERIODS}
+
+        for p_usage, p_start, p_end, p_utc_starts, p_rows in period_acc_list:
+            if p_start <= t < p_end:
+                _accumulate_period_step(
+                    p_usage, p_utc_starts, p_rows, t, family, row_id, title, status,
+                    is_subagent, model, counts, cost, thinking, speed, cache_write_1h,
+                )
+
+        if steps is not None:
+            steps.append(UsageStep(
+                t=t, family=family, row_id=row_id, title=title, status=status,
+                subagent=is_subagent, model=model, counts=counts, cost=cost, thinking=thinking,
+                speed=speed, cache_write_1h=cache_write_1h,
+            ))
+
+    if steps is not None:
+        steps.sort(key=lambda s: s.t)
+
     lifetime = {}
     for row_id, (row, families) in all_time.items():
         row.providers = [f for f in PROVIDER_ORDER if f in families]
         lifetime[row_id] = row
-    chat_history = {row_id: _chat_model_history(observations)
-                    for row_id, observations in history_observations.items()}
+
+    period_loader: Callable[[PeriodWindow, str], PeriodUsage] | None = None
+    steps_loader: Callable[[], list[UsageStep]] | None = None
+    if use_lazy:
+        store_path = store.path
+        known_titles = {row_id: row.title for row_id, row in lifetime.items()}
+        period_loader = lambda w, prov: _build_period_from_store_path(store_path, statuses, w, prov, known_titles)
+        steps_loader = lambda: _load_steps_from_store_path(store_path, statuses)
+
+    periods: dict[str, PeriodUsage] = {}
+    for key, (p_usage, p_start, _p_end, _p_utc_starts, p_rows) in period_acc.items():
+        if key == "lifetime" and min_t_seen is not None and min_t_seen < p_start:
+            # Non-UTC offset timestamps can sort after earlier UTC moments in SQLite; rebuild lifetime if needed.
+            w = period_window("lifetime", now, first_date=_to_local(min_t_seen, now.tzinfo).date())
+            periods[key] = period_loader(w, "all") if period_loader is not None else build_period(w, steps or ())
+        else:
+            periods[key] = _finalize_period_rows(p_usage, p_rows)
+
+    chat_history: dict[str, ChatModelHistory] = {}
+    for row_id, provs in hist_prov_first.items():
+        ordered_provs = tuple(p for p, _ in sorted(provs.items(), key=lambda kv: kv[1]))
+        start_info = hist_start.get(row_id)
+        by_prov = hist_model_first.get(row_id)
+        models_by_prov = {
+            p: tuple(v[3] for v in sorted(by_prov[p].values(), key=lambda item: item[:3]))
+            if (by_prov is not None and p in by_prov) else ()
+            for p in ordered_provs
+        }
+        chat_history[row_id] = ChatModelHistory(
+            start_info[3] if start_info is not None else None,
+            start_info[4] if start_info is not None else None,
+            ordered_provs,
+            models_by_prov,
+        )
+
     cache_snapshots = {
         row_id: ChatCacheSnapshot(
             family=fam,
@@ -973,10 +1342,13 @@ def build_store_usage_report(store: TelemetryStore, now: datetime,
         )
         for row_id, (ts, fam, mod, ctx, spd) in latest_own.items()
     }
-    ttl_profiles = build_ttl_profiles(ttl_observations, now=now)
-    return UsageReport(now.astimezone(now.tzinfo), periods, lifetime, external,
-                       lifetime_stats=lifetime_stats, steps=steps, chat_history=chat_history,
-                       cache_snapshots=cache_snapshots, ttl_profiles=ttl_profiles)
+    ttl_profiles = ttl_acc.build()
+    return UsageReport(
+        now.astimezone(now.tzinfo), periods, lifetime, external,
+        lifetime_stats=lifetime_stats, steps=steps, chat_history=chat_history,
+        cache_snapshots=cache_snapshots, ttl_profiles=ttl_profiles,
+        _earliest_ts=min_t_seen, _period_loader=period_loader, _steps_loader=steps_loader,
+    )
 
 
 def read_store_usage_report(store: TelemetryStore, snapshot: T3StateSnapshot,

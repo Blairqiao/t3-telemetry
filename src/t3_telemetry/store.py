@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 import json
@@ -964,6 +964,55 @@ class TelemetryStore:
                 WHERE prompt IS NOT NULL AND TRIM(prompt) != '' GROUP BY session_key""").fetchall()
         return {row[0]: row[1] for row in rows}
 
+    def earliest_step_ts(self) -> str | None:
+        """Return the earliest step timestamp joined with sessions, or None."""
+        with self.lock:
+            row = self.conn.execute("""
+                SELECT steps.ts FROM steps
+                JOIN sessions ON sessions.session_key = steps.session_key
+                ORDER BY steps.ts LIMIT 1
+            """).fetchone()
+            return row[0] if row else None
+
+    def iter_usage_steps(
+        self,
+        start_utc: str | None = None,
+        end_utc: str | None = None,
+        *,
+        batch_size: int = 2048,
+    ) -> Iterator[tuple]:
+        """Stream minimal usage step columns joined with provider as raw tuples, ordered by ts."""
+        sql = (
+            "SELECT steps.ts, sessions.provider, steps.session_key, steps.event_id, "
+            "steps.model, steps.input_tokens, steps.cache_read_tokens, "
+            "steps.cache_creation_tokens, steps.output_tokens, steps.thinking_tokens, "
+            "steps.speed, steps.cache_write_1h "
+            "FROM steps JOIN sessions ON sessions.session_key=steps.session_key"
+        )
+        params: tuple[str, ...] = ()
+        if start_utc is not None and end_utc is not None:
+            sql += " WHERE steps.ts >= ? AND steps.ts < ?"
+            params = (start_utc, end_utc)
+        elif start_utc is not None:
+            sql += " WHERE steps.ts >= ?"
+            params = (start_utc,)
+        elif end_utc is not None:
+            sql += " WHERE steps.ts < ?"
+            params = (end_utc,)
+        sql += " ORDER BY steps.ts"
+        with self.lock:
+            cur = self.conn.cursor()
+            cur.row_factory = None
+            try:
+                cur.execute(sql, params)
+                while True:
+                    batch = cur.fetchmany(batch_size)
+                    if not batch:
+                        break
+                    yield from batch
+            finally:
+                cur.close()
+
     def steps_between(self, start_utc: str, end_utc: str) -> list[sqlite3.Row]:
         with self.lock:
             return self.conn.execute("""SELECT steps.*, sessions.provider FROM steps
@@ -1061,12 +1110,23 @@ def session_rows(store: TelemetryStore, limit: int = 50) -> list[dict]:
     token_names = ("input_tokens", "cache_read_tokens", "cache_creation_tokens", "output_tokens", "thinking_tokens")
     totals: dict[str, dict[str, int]] = defaultdict(lambda: {name: 0 for name in token_names})
     step_models: dict[str, str] = {}
-    for step in store.all_steps():
-        key = step["session_key"]
-        for name in token_names:
-            totals[key][name] += step[name]
-        if step["model"]:
-            step_models.setdefault(key, step["model"])
+    if hasattr(store, "iter_usage_steps"):
+        for _ts, _prov, key, _eid, model, inp, cr, cw, out, th, _spd, _cw1h in store.iter_usage_steps():
+            bucket = totals[key]
+            bucket["input_tokens"] += inp
+            bucket["cache_read_tokens"] += cr
+            bucket["cache_creation_tokens"] += cw
+            bucket["output_tokens"] += out
+            bucket["thinking_tokens"] += th
+            if model:
+                step_models.setdefault(key, model)
+    else:
+        for step in store.all_steps():
+            key = step["session_key"]
+            for name in token_names:
+                totals[key][name] += step[name]
+            if step["model"]:
+                step_models.setdefault(key, step["model"])
 
     rows = []
     for row_id, keys in groups.items():

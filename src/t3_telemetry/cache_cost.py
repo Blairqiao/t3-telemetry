@@ -292,6 +292,70 @@ def _calibrate_family_profile(
     )
 
 
+class TTLAccumulator:
+    """Streaming accumulator for empirical prompt-cache TTL gap buckets."""
+
+    __slots__ = ("_cutoff", "_all_counts", "_recent_counts", "_families")
+
+    def __init__(
+        self,
+        *,
+        now: datetime | None = None,
+        window_days: int | None = TTL_CALIBRATION_WINDOW_DAYS,
+    ) -> None:
+        self._cutoff = (
+            (_to_utc(now) - timedelta(days=window_days))
+            if (now is not None and window_days is not None)
+            else None
+        )
+        self._all_counts: dict[str, dict[tuple[int, int], list[int]]] = {}
+        self._recent_counts: dict[str, dict[tuple[int, int], list[int]]] = {}
+        self._families: set[str] = set()
+
+    def add(self, family: str, gap_minutes: float, warm: bool, ts: datetime) -> None:
+        if gap_minutes < 0:
+            return
+        bucket_key = None
+        for lo, hi in TTL_GAP_BUCKETS:
+            if lo <= gap_minutes < hi:
+                bucket_key = (lo, hi)
+                break
+        if bucket_key is None:
+            return
+        self._families.add(family)
+        fam_all = self._all_counts.setdefault(family, {})
+        pair = fam_all.get(bucket_key)
+        if pair is None:
+            pair = [0, 0]
+            fam_all[bucket_key] = pair
+        if warm:
+            pair[0] += 1
+        pair[1] += 1
+
+        if self._cutoff is None or _to_utc(ts) >= self._cutoff:
+            fam_rec = self._recent_counts.setdefault(family, {})
+            rpair = fam_rec.get(bucket_key)
+            if rpair is None:
+                rpair = [0, 0]
+                fam_rec[bucket_key] = rpair
+            if warm:
+                rpair[0] += 1
+            rpair[1] += 1
+
+    def build(self) -> dict[str, ProviderTTLProfile]:
+        profiles: dict[str, ProviderTTLProfile] = {}
+        for family in sorted(self._families):
+            rec = self._recent_counts.get(family, {})
+            rec_qual = sum(v[1] for (lo, _), v in rec.items() if lo >= 5)
+            chosen = (
+                rec
+                if (self._cutoff is None or rec_qual >= TTL_CALIBRATION_MIN_SAMPLES)
+                else self._all_counts.get(family, {})
+            )
+            profiles[family] = _calibrate_family_profile(family, chosen)
+        return profiles
+
+
 def build_ttl_profiles(
     observations: Sequence[tuple[str, float, bool, datetime]],
     *,
@@ -303,41 +367,10 @@ def build_ttl_profiles(
     Uses observations within ``window_days`` of ``now`` when a provider has enough recent
     samples (``gap >= 5m``); otherwise falls back to all provided observations for that provider.
     """
-    cutoff = (_to_utc(now) - timedelta(days=window_days)) if (now is not None and window_days is not None) else None
-
-    all_counts: dict[str, dict[tuple[int, int], list[int]]] = {}
-    recent_counts: dict[str, dict[tuple[int, int], list[int]]] = {}
-    families: set[str] = set()
-
+    acc = TTLAccumulator(now=now, window_days=window_days)
     for family, gap_minutes, warm, ts in observations:
-        if gap_minutes < 0:
-            continue
-        bucket_key = None
-        for lo, hi in TTL_GAP_BUCKETS:
-            if lo <= gap_minutes < hi:
-                bucket_key = (lo, hi)
-                break
-        if bucket_key is None:
-            continue
-        families.add(family)
-        fam_all = all_counts.setdefault(family, {})
-        pair = fam_all.setdefault(bucket_key, [0, 0])
-        pair[0] += 1 if warm else 0
-        pair[1] += 1
-
-        if cutoff is None or _to_utc(ts) >= cutoff:
-            fam_rec = recent_counts.setdefault(family, {})
-            rpair = fam_rec.setdefault(bucket_key, [0, 0])
-            rpair[0] += 1 if warm else 0
-            rpair[1] += 1
-
-    profiles: dict[str, ProviderTTLProfile] = {}
-    for family in sorted(families):
-        rec = recent_counts.get(family, {})
-        rec_qual = sum(v[1] for (lo, _), v in rec.items() if lo >= 5)
-        chosen = rec if (cutoff is None or rec_qual >= TTL_CALIBRATION_MIN_SAMPLES) else all_counts.get(family, {})
-        profiles[family] = _calibrate_family_profile(family, chosen)
-    return profiles
+        acc.add(family, gap_minutes, warm, ts)
+    return acc.build()
 
 
 def collect_ttl_profiles_from_store(
@@ -347,41 +380,71 @@ def collect_ttl_profiles_from_store(
     days: int | None = None,
 ) -> tuple[dict[str, ProviderTTLProfile], dict[tuple[str, str], ProviderTTLProfile]]:
     """Compute provider-level and (provider, model)-level empirical TTL profiles from a TelemetryStore."""
-    steps = store.all_steps()
     cutoff = (_to_utc(now) - timedelta(days=days)) if (now is not None and days is not None) else None
-    prev_by_session: dict[str, tuple[datetime, int]] = {}
-    family_obs: list[tuple[str, float, bool, datetime]] = []
-    model_obs: dict[tuple[str, str], list[tuple[str, float, bool, datetime]]] = {}
-
-    for step in steps:
-        raw_ts = step["ts"]
-        try:
-            ts = _to_utc(datetime.fromisoformat(raw_ts.replace("Z", "+00:00")))
-        except (ValueError, TypeError, AttributeError):
-            continue
-        sk = step["session_key"]
-        inp = int(step["input_tokens"] or 0)
-        cr = int(step["cache_read_tokens"] or 0)
-        cw = int(step["cache_creation_tokens"] or 0)
-        prompt = inp + cr + cw
-        family = family_label(step["provider"])
-        model = step["model"] or "unknown"
-
-        if sk in prev_by_session and prompt >= COLD_EVENT_MIN_TOKENS:
-            prev_ts, prev_prompt = prev_by_session[sk]
-            if prev_prompt >= COLD_EVENT_MIN_TOKENS:
-                gap = (ts - prev_ts).total_seconds() / 60.0
-                if gap >= 0.0 and (cutoff is None or ts >= cutoff):
-                    warm = (cr / prompt) >= TTL_WARM_CACHE_SHARE
-                    family_obs.append((family, gap, warm, ts))
-                    model_obs.setdefault((family, model), []).append((family, gap, warm, ts))
-        prev_by_session[sk] = (ts, prompt)
-
     window = None if days is not None else TTL_CALIBRATION_WINDOW_DAYS
-    profiles = build_ttl_profiles(family_obs, now=now, window_days=window)
+    prev_by_session: dict[str, tuple[datetime, int]] = {}
+    family_acc = TTLAccumulator(now=now, window_days=window)
+    model_accs: dict[tuple[str, str], TTLAccumulator] = {}
+
+    if hasattr(store, "iter_usage_steps"):
+        for raw_ts, raw_provider, sk, _eid, raw_model, inp_r, cr_r, cw_r, *_ in store.iter_usage_steps():
+            try:
+                ts = _to_utc(datetime.fromisoformat(raw_ts.replace("Z", "+00:00")))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            inp = int(inp_r or 0)
+            cr = int(cr_r or 0)
+            cw = int(cw_r or 0)
+            prompt = inp + cr + cw
+            family = family_label(raw_provider)
+            model = raw_model or "unknown"
+
+            if sk in prev_by_session and prompt >= COLD_EVENT_MIN_TOKENS:
+                prev_ts, prev_prompt = prev_by_session[sk]
+                if prev_prompt >= COLD_EVENT_MIN_TOKENS:
+                    gap = (ts - prev_ts).total_seconds() / 60.0
+                    if gap >= 0.0 and (cutoff is None or ts >= cutoff):
+                        warm = (cr / prompt) >= TTL_WARM_CACHE_SHARE
+                        family_acc.add(family, gap, warm, ts)
+                        m_acc = model_accs.get((family, model))
+                        if m_acc is None:
+                            m_acc = TTLAccumulator(now=now, window_days=window)
+                            model_accs[(family, model)] = m_acc
+                        m_acc.add(family, gap, warm, ts)
+            prev_by_session[sk] = (ts, prompt)
+    else:
+        for step in store.all_steps():
+            raw_ts = step["ts"]
+            try:
+                ts = _to_utc(datetime.fromisoformat(raw_ts.replace("Z", "+00:00")))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            sk = step["session_key"]
+            inp = int(step["input_tokens"] or 0)
+            cr = int(step["cache_read_tokens"] or 0)
+            cw = int(step["cache_creation_tokens"] or 0)
+            prompt = inp + cr + cw
+            family = family_label(step["provider"])
+            model = step["model"] or "unknown"
+
+            if sk in prev_by_session and prompt >= COLD_EVENT_MIN_TOKENS:
+                prev_ts, prev_prompt = prev_by_session[sk]
+                if prev_prompt >= COLD_EVENT_MIN_TOKENS:
+                    gap = (ts - prev_ts).total_seconds() / 60.0
+                    if gap >= 0.0 and (cutoff is None or ts >= cutoff):
+                        warm = (cr / prompt) >= TTL_WARM_CACHE_SHARE
+                        family_acc.add(family, gap, warm, ts)
+                        m_acc = model_accs.get((family, model))
+                        if m_acc is None:
+                            m_acc = TTLAccumulator(now=now, window_days=window)
+                            model_accs[(family, model)] = m_acc
+                        m_acc.add(family, gap, warm, ts)
+            prev_by_session[sk] = (ts, prompt)
+
+    profiles = family_acc.build()
     by_model: dict[tuple[str, str], ProviderTTLProfile] = {}
-    for (family, model), obs in sorted(model_obs.items()):
-        built = build_ttl_profiles(obs, now=now, window_days=window)
+    for (family, model), m_acc in sorted(model_accs.items()):
+        built = m_acc.build()
         if family in built and built[family].observed_samples > 0:
             by_model[(family, model)] = built[family]
     return profiles, by_model
