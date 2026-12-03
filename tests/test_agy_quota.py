@@ -424,6 +424,9 @@ def test_poller_effective_interval(tmp_path):
     poller = AgyQuotaPoller(tmp_path, interval=10, unfocused_interval=30, idle_interval=40,
                             on_battery=lambda: battery)
     assert poller.effective_interval() == 10
+    poller.set_active(False)
+    assert poller.effective_interval() == 10  # focused: someone is reading the numbers
+    poller.set_active(True)
     poller.set_focused(False)
     assert poller.effective_interval() == 30
     poller.set_active(False)
@@ -453,6 +456,10 @@ def test_poller_wakes_when_state_restored(tmp_path, state):
         (first if len(calls) == 1 else second).set()
     poller.poll_once = poll
     setter = getattr(poller, "set_" + state)
+    if state == "active":
+        # Idle stretches the interval only while unfocused; leave unfocused alone fast.
+        poller.unfocused_interval = 0.05
+        poller.set_focused(False)
     setter(False)
     poller.start()
     try:
@@ -463,3 +470,4 @@ def test_poller_wakes_when_state_restored(tmp_path, state):
         assert second.wait(0.5)
     finally:
         poller.stop()
+

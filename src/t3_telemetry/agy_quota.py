@@ -452,12 +452,17 @@ class AgyQuotaPoller:
             return False
 
     def effective_interval(self) -> float:
+        """The base interval, stretched while unfocused (more when also idle) and on battery.
+
+        Idle alone doesn't stretch it: with the window focused someone is reading the
+        numbers, and usage from other machines or plain CLI runs keeps moving them.
+        """
         with self._lock:
             base = self.interval
             if not self._focused:
                 base = max(base, self.unfocused_interval)
-            if not self._active:
-                base = max(base, self.idle_interval)
+                if not self._active:
+                    base = max(base, self.idle_interval)
             if self._is_on_battery():
                 base *= max(1.0, self.battery_multiplier)
             return max(self.interval, base)
