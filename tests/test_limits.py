@@ -605,6 +605,7 @@ def test_used_percent_color_follows_pace():
     from t3_telemetry.ui import _pace_color
 
     assert _pace_color(10, 40) == "green"
-    assert _pace_color(38, 40) == "orange1"
-    assert _pace_color(45, 40) == "orange1"
-    assert _pace_color(46, 40) == "red"
+    assert _pace_color(36, 40) == "green"
+    assert _pace_color(37, 40) == "orange1"
+    assert _pace_color(43, 40) == "orange1"
+    assert _pace_color(44, 40) == "red"

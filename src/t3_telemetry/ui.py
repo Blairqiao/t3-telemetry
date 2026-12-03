@@ -3015,7 +3015,7 @@ def _window_elapsed(resets_at: datetime, now: datetime, window: timedelta) -> fl
 
 
 # Within this many percentage points of the on-pace share counts as "at pace".
-_PACE_TOLERANCE = 5
+_PACE_TOLERANCE = 3
 
 
 def _pace_color(used_pct: int, pace_pct: int) -> str:
