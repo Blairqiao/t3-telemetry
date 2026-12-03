@@ -4506,7 +4506,7 @@ def test_browser_frame_all_routes_and_help_modal_at_reference_and_narrow(height:
             assert modal_rows and all("..." not in l and "…" not in l for l in modal_rows), modal_rows
         elif name == "overview":
             assert "1" in lines[1] and "Overview" in lines[1] and "Usage" in lines[1] and "Quota" in lines[1]
-            assert "Limits" in text and "45%" in text  # 100 - 55 = 45% left
+            assert "Limits" in text and "55%" in text  # % used
             assert "Today" in text and "This week" in text and "This month" in text and "Lifetime" in text
             assert "Chats" in text
         else:

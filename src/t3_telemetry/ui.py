@@ -3013,17 +3013,16 @@ PACE_MARKER_RED = "bold #ff3030"
 def limit_bar(used: float, width: int = 10, *, elapsed: float | None = None) -> Text:
     if width <= 0:
         return Text("")
-    remaining = max(0.0, min(1.0, 1.0 - used))
-    filled = max(0, min(width, round(remaining * width)))
+    clamped_used = max(0.0, min(1.0, used))
+    filled = max(0, min(width, round(clamped_used * width)))
     fill_style = _limit_color(used)
     if elapsed is None:
         bar = Text("█" * filled, style=fill_style)
         bar.append("░" * (width - filled), style="dim")
         return bar
     clamped_elapsed = max(0.0, min(1.0, elapsed))
-    time_remaining = 1.0 - clamped_elapsed
-    marker_idx = max(0, min(width - 1, round(time_remaining * (width - 1))))
-    over_pace = remaining < time_remaining - 0.005
+    marker_idx = max(0, min(width - 1, round(clamped_elapsed * (width - 1))))
+    over_pace = clamped_used > clamped_elapsed + 0.005
     # A heavy line in pure white or strong red so it stands out from the fill and
     # the track. Red on a red fill would vanish, so the marker turns white there.
     marker_style = PACE_MARKER_RED if over_pace and fill_style != "red" else PACE_MARKER_WHITE
@@ -3070,7 +3069,7 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
 
 
 def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week  80% ████│░  Sat 13:59 · in 4d 10h``."""
+    """The weekly window after the 5h part: ``│ week  20% █┃░░░░  Sat 13:59 · in 4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
@@ -3080,9 +3079,8 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
         tail.append(f"{tag}--%", style="dim")
         return tail
     used = row.weekly_used
-    left_pct = round(max(0.0, min(1.0, 1.0 - used)) * 100)
     tail.append(tag, style="dim")
-    tail.append(f"{left_pct:>3d}%", style=_limit_color(used))
+    tail.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
     left = format_countdown((row.weekly_resets_at - now).total_seconds())
     if variant < 2:
         tail.append(" ")
@@ -3096,7 +3094,7 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
 
 
 def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
-    """One line per provider account: remaining share of the 5-hour window and when it resets,
+    """One line per provider account: used share of the 5-hour window and when it resets,
     then the weekly window when the provider reports one. Every row uses the same layout
     so the weekly column lines up; detail is dropped until the widest row fits."""
     if not rows:
@@ -3108,9 +3106,8 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
         state = row.state(now)
         if state == "current":
             used = row.used if row.used is not None else 0.0
-            left_pct = round(max(0.0, min(1.0, 1.0 - used)) * 100)
             elapsed = _window_elapsed(row.resets_at, now, WINDOW)
-            line.append(f"{left_pct:>3d}% ", style=_limit_color(used))
+            line.append(f"{round(used * 100):>3d}% ", style=_limit_color(used))
             line.append_text(limit_bar(used, 10, elapsed=elapsed))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
@@ -3180,8 +3177,7 @@ def limits_strip(
                 seg = Text()
                 seg.append(f"{row.label} ", style="bold")
                 used = row.used if row.used is not None else 0.0
-                left_pct = round(max(0.0, min(1.0, 1.0 - used)) * 100)
-                seg.append(f"{left_pct}%", style=_limit_color(used))
+                seg.append(f"{round(used * 100)}%", style=_limit_color(used))
                 seg.append_text(_session_pace(row, now))
                 if with_countdown and row.resets_at is not None:
                     left = format_countdown((row.resets_at - now).total_seconds())
@@ -3195,9 +3191,8 @@ def limits_strip(
                 return Text(f"{row.label} ?", style="dim")
             if with_weekly and row.weekly_used is not None:
                 if row.weekly_current(now):
-                    wk_left_pct = round(max(0.0, min(1.0, 1.0 - row.weekly_used)) * 100)
                     seg.append(" (wk ", style="dim")
-                    seg.append(f"{wk_left_pct}%", style=_limit_color(row.weekly_used))
+                    seg.append(f"{round(row.weekly_used * 100)}%", style=_limit_color(row.weekly_used))
                     seg.append_text(_session_pace(row, now, weekly=True))
                     seg.append(")", style="dim")
                 else:

@@ -1641,7 +1641,7 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
 
     top = []
     if limit_rows is not None and inner_height - len(usage_lines) - limit_box_h >= CHATS_MIN_LINES:
-        top.extend(boxed(limit_rows, inner_width, title="Limits", note="3 quota · % left · 5h · week"))
+        top.extend(boxed(limit_rows, inner_width, title="Limits", note="3 quota · 5h · week"))
     top.extend(usage_lines)
 
     snapshots = getattr(usage, "cache_snapshots", None) or {}
