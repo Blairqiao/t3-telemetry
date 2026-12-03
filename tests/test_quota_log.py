@@ -6,7 +6,8 @@ import pytest
 
 from t3_telemetry.limits import Observation
 from t3_telemetry.quota_log import (
-    QuotaReading, ingest_quota_files, readings_from_observation, record_observation,
+    QuotaReading, ingest_quota_files, mark_quota_poll, quota_poll_running, readings_from_observation,
+    record_observation,
 )
 from t3_telemetry.store import TelemetryStore, utc_iso
 
@@ -133,4 +134,14 @@ def test_live_readings_with_jittered_resets_dedupe(tmp_path):
         ("5h", utc_iso(FIVE_HOUR_RESET + timedelta(seconds=1))), ("weekly", utc_iso(WEEKLY_RESET - timedelta(seconds=1))),
     ]
     assert whole_second(FIVE_HOUR_RESET + timedelta(seconds=0.4)) == FIVE_HOUR_RESET
+    store.close()
+
+
+def test_quota_poll_heartbeat_goes_stale(tmp_path):
+    store = TelemetryStore(tmp_path / "store.db")
+    assert not quota_poll_running(store, NOW) and not quota_poll_running(None, NOW)
+    mark_quota_poll(store, NOW)
+    assert quota_poll_running(store, NOW + timedelta(minutes=2))
+    assert not quota_poll_running(store, NOW + timedelta(minutes=4))
+    assert not quota_poll_running(store, NOW - timedelta(minutes=1))  # a clock that went backwards
     store.close()

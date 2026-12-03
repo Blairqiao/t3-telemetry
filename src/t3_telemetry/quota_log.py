@@ -5,11 +5,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from t3_telemetry.limits import Observation, parse_codex_rollout_line, parse_t3_log_line
-from t3_telemetry.store import TelemetryStore
+from t3_telemetry.store import TelemetryStore, utc_iso
 
 POOL_ALL = "all"
 WINDOWS = ("5h", "weekly")
 SOURCES = ("agy_poll", "live", "t3_log", "codex_rollout")
+# --quota-poll stamps this each round; other processes reading the same store skip their
+# own CLI polls while it is fresh instead of running every CLI twice a minute.
+POLL_HEARTBEAT_KEY = "quota_poll_heartbeat"
+POLL_HEARTBEAT_MAX_AGE = timedelta(minutes=3)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,3 +98,25 @@ def ingest_quota_files(store: TelemetryStore, t3_dir: Path, codex_dirs: list[Pat
         inserted += sum(_ingest_quota_file(store, path, "codex_rollout")
                         for path in root.rglob("rollout-*.jsonl"))
     return inserted
+
+
+def mark_quota_poll(store: TelemetryStore, now: datetime | None = None) -> None:
+    store.set_meta(POLL_HEARTBEAT_KEY, utc_iso(now or datetime.now(timezone.utc)))
+
+
+def quota_poll_running(store: TelemetryStore | None, now: datetime | None = None) -> bool:
+    """Whether a --quota-poll process stamped this store within ``POLL_HEARTBEAT_MAX_AGE``."""
+    if store is None:
+        return False
+    try:
+        stamp = store.get_meta(POLL_HEARTBEAT_KEY)
+    except Exception:
+        return False
+    if not stamp:
+        return False
+    try:
+        last = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    age = (now or datetime.now(timezone.utc)) - last
+    return timedelta(0) <= age <= POLL_HEARTBEAT_MAX_AGE

@@ -46,7 +46,7 @@ from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, is_display_asleep, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.live_activity import LiveActivity, build_live_index
-from t3_telemetry.quota_log import ingest_quota_files, record_observation
+from t3_telemetry.quota_log import ingest_quota_files, mark_quota_poll, quota_poll_running, record_observation
 from t3_telemetry.quota_report import QuotaCache, QuotaReport, build_quota_report, render_quota_report
 from t3_telemetry.quota_screen import quota_frame
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL, split_model_reasoning
@@ -512,7 +512,8 @@ def run_live_loop(
         if args.no_store:
             poller = default_poller(t3_dir)
         else:
-            poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
+            poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs),
+                                    defer=lambda: quota_poll_running(store))
     limits_reader = LimitsReader(t3_dir, agy=poller, store=store)
     limits_version = -1
     limits: list[LimitRow] | None = None
@@ -1836,6 +1837,10 @@ def run_quota_poll(
                 historical_inserted = 0
                 out(f"{datetime.now():%H:%M:%S} history ingest failed: {exc}")
             poller.poll_once()
+            try:
+                mark_quota_poll(store)
+            except sqlite3.Error:
+                pass  # Other readers then poll for themselves, which is only wasteful.
             out(f"{datetime.now():%H:%M:%S} recorded {historical_inserted + live_inserted} readings")
             # A failing account keeps its last reading on screen, so say when one starts or stops failing.
             for instance in poller.instances() if hasattr(poller, "instances") else ():
@@ -1923,7 +1928,8 @@ def main(argv: list[str] | None = None) -> int:
                 poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
             elif not offline:
                 poller = default_poller(t3_dir)
-            if poller is not None:
+            # The hub's --quota-poll keeps the store at most a minute behind; don't run every CLI again.
+            if poller is not None and not quota_poll_running(store):
                 poller.poll_once()
             rows = LimitsReader(t3_dir, agy=poller, store=store).read(now)
             if args.json:
@@ -1939,7 +1945,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.quota:
         store, _ = _synced_store(args, t3_dir)
         try:
-            if not offline_mode(args.offline):
+            if not offline_mode(args.offline) and not quota_poll_running(store):
                 poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
                 poller.poll_once()
             report = build_quota_report(store, t3_dir, datetime.now(timezone.utc))

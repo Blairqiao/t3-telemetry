@@ -2916,6 +2916,8 @@ def test_run_quota_poll_reports_accounts_that_start_and_stop_failing(tmp_path, m
                               out=output.append) == 0
     notes = [line.split(" ", 1)[1] for line in output if " recorded " not in line]
     assert notes == ["codex: codex not installed", "codex: ok"]
+    from t3_telemetry.quota_log import quota_poll_running
+    assert quota_poll_running(store)
     store.close()
 
 

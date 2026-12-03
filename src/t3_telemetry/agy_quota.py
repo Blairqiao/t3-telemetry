@@ -373,7 +373,8 @@ class AgyQuotaPoller:
                  display_asleep: Callable[[], bool] | None = None,
                  sleep_check_interval: float | None = None,
                  unfocused_interval: float = 300.0, idle_interval: float = 300.0,
-                 battery_multiplier: float = 2.0, on_battery: Callable[[], bool] | None = None):
+                 battery_multiplier: float = 2.0, on_battery: Callable[[], bool] | None = None,
+                 defer: Callable[[], bool] | None = None):
         self.t3_dir = Path(t3_dir)
         self.client = client if client is not None else AgyQuotaClient(self.t3_dir)
         self.live = dict(live or {})
@@ -388,6 +389,8 @@ class AgyQuotaPoller:
         self.idle_interval = idle_interval
         self.battery_multiplier = battery_multiplier
         self._on_battery = on_battery
+        # True while another process (the hub's --quota-poll) already polls into the shared store.
+        self._defer = defer
         self._focused = True
         self._active = True
         self._last_poll_at: float | None = None
@@ -451,6 +454,13 @@ class AgyQuotaPoller:
         except Exception:
             return False
 
+    def deferred(self) -> bool:
+        """Whether to skip a round because another poller is keeping the store current."""
+        try:
+            return self._defer is not None and bool(self._defer())
+        except Exception:
+            return False
+
     def effective_interval(self) -> float:
         """The base interval, stretched while unfocused (more when also idle) and on battery.
 
@@ -491,7 +501,8 @@ class AgyQuotaPoller:
                     if self._stop.wait(self._sleep_check_interval):
                         break
                     continue
-                self.poll_once()
+                if not self.deferred():
+                    self.poll_once()
                 with self._condition:
                     self._last_poll_at = time.monotonic()
                     while not self._stop.is_set():
@@ -515,9 +526,10 @@ class AgyQuotaPoller:
 
 
 def default_poller(t3_dir: Path, interval: float = 60.0,
-                   on_result: Callable[[str, Observation], None] | None = None) -> AgyQuotaPoller:
+                   on_result: Callable[[str, Observation], None] | None = None,
+                   defer: Callable[[], bool] | None = None) -> AgyQuotaPoller:
     """Antigravity accounts plus live Claude Code and Codex readings for T3's default instances."""
     from t3_telemetry.live_limits import ClaudeUsageClient, CodexRateLimitsClient
 
-    return AgyQuotaPoller(t3_dir, interval=interval, on_result=on_result,
+    return AgyQuotaPoller(t3_dir, interval=interval, on_result=on_result, defer=defer,
                           live={"claudeAgent": ClaudeUsageClient(), "codex": CodexRateLimitsClient()})

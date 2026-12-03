@@ -263,6 +263,18 @@ def test_limits_command_polls_and_offline_skips(tmp_path, monkeypatch, capsys):
     rows = json.loads(capsys.readouterr().out)
     assert next(row for row in rows if row["instance_id"] == "agy")["note"] == "off (--offline)"
 
+    # With the hub's --quota-poll stamping the store, read its readings instead of polling again.
+    from t3_telemetry import paths
+    from t3_telemetry.quota_log import mark_quota_poll
+    from t3_telemetry.store import TelemetryStore
+
+    store = TelemetryStore(paths.store_path(None))
+    mark_quota_poll(store)
+    store.close()
+    assert main(["--limits", "--json", "--t3-dir", str(t3)]) == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert next(row for row in rows if row["instance_id"] == "agy")["state"] == "current"
+
 
 def test_limits_strip_widths():
     resets = NOW + timedelta(hours=2, minutes=10)

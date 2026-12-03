@@ -471,3 +471,28 @@ def test_poller_wakes_when_state_restored(tmp_path, state):
     finally:
         poller.stop()
 
+
+def test_poller_skips_rounds_while_another_poller_keeps_the_store_current(tmp_path):
+    import threading
+    from t3_telemetry.agy_quota import AgyQuotaPoller
+
+    hub_running = True
+    checked = threading.Event()
+    polled = threading.Event()
+
+    def defer():
+        checked.set()
+        return hub_running
+
+    poller = AgyQuotaPoller(tmp_path, interval=0.02, on_battery=lambda: False, defer=defer,
+                            display_asleep=lambda: False)
+    poller.poll_once = polled.set
+    poller.start()
+    try:
+        assert checked.wait(1)
+        assert not polled.wait(0.1)
+        hub_running = False
+        assert polled.wait(1)
+    finally:
+        poller.stop()
+    assert not AgyQuotaPoller(tmp_path, defer=lambda: 1 / 0).deferred()
