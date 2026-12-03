@@ -3048,22 +3048,22 @@ def limit_bar(used: float, width: int = 10) -> Text:
 
 
 def _used_pace(used: float, resets_at: datetime, now: datetime, window: timedelta) -> Text:
-    """``31%/38%``: used share (limit color) / share of the window elapsed (dim), i.e. the
-    usage you'd be at if spending evenly. Fixed 9 cells so bars and countdowns line up."""
+    """``31% / 38%``: used share (limit color) / share of the window elapsed (dim), i.e. the
+    usage you'd be at if spending evenly. Fixed 11 cells so bars and countdowns line up."""
     pace = round(_window_elapsed(resets_at, now, window) * 100)
     pair = Text()
     pair.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
-    pair.append("/", style="dim")
+    pair.append(" / ", style="dim")
     pair.append(f"{pace}%".ljust(4), style="dim")
     return pair
 
 
-_NO_READING = " --%/--  "  # same 9 cells as _used_pace
+_NO_READING = " --% / --  "  # same 11 cells as _used_pace
 
 # (5h tail variant, weekly variant) pairs, richest first; None drops that part.
 # 5h: 0 adds the run-out forecast. Week: 0 has a bar, 1 drops it, 2 drops the countdown.
 _LIMIT_LEVELS = ((0, 0), (1, 0), (1, 1), (1, 2), (1, None))
-# Bars start at these widths and grow into spare room up to the cap; gaps widen to 3.
+# Bars start at these widths and grow into spare room up to the cap.
 _LIMIT_BAR_MIN = (10, 6)
 _LIMIT_BAR_MAX = 24
 
@@ -3108,7 +3108,7 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
     """One line per provider account: used/pace share of the 5-hour window, its bar and
     time to reset, then the same for the weekly window when the provider reports one.
     Every row uses the same layout so the columns line up; detail is dropped until the
-    widest row fits, then spare room widens the gaps and lengthens the bars."""
+    widest row fits, then spare room lengthens the bars."""
     if not rows:
         return [Text("No providers found", style="dim")]
     label_w = min(20, max(len(r.label) for r in rows)) + 2
@@ -3151,7 +3151,7 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
         return all(line.cell_len <= width for line in lines)
 
     level = next((lv for lv in _LIMIT_LEVELS if fits(build(lv))), _LIMIT_LEVELS[-1])
-    gap = "   " if fits(build(level, "   ")) else "  "
+    gap = "  "
     # Grow the bars into the spare room: the week bar catches up to the 5h bar first,
     # then both grow together, up to the cap.
     five, week = _LIMIT_BAR_MIN

@@ -169,12 +169,12 @@ def test_limit_lines_states():
     ]
     text = [line.plain for line in limit_lines(rows, NOW, 100)]
     # used/pace (2h 10m left of 5h -> 57% elapsed), bar, countdown.
-    assert re.search(r"43%/57%\s+█+░+\s+2h 10m", text[0]) and "as of 11:55" in text[0]
+    assert re.search(r"43% / 57%\s+█+░+\s+2h 10m", text[0]) and "as of 11:55" in text[0]
     for line in text[1:3]:  # Reset window and no reading: empty bar, no pace, reset unknown.
-        assert re.search(r"--%/--\s+░+\s+reset unknown", line)
+        assert re.search(r"--% / --\s+░+\s+reset unknown", line)
     assert "not available offline" in text[3]
     narrow = limit_lines(rows[:1], NOW, 40)[0].plain
-    assert re.search(r"43%/57%\s+█+░+\s+2h 10m", narrow) and len(narrow) <= 40
+    assert re.search(r"43% / 57%\s+█+░+\s+2h 10m", narrow) and len(narrow) <= 40
 
 
 def test_format_countdown():
@@ -410,15 +410,15 @@ def test_limit_lines_weekly_column():
         LimitRow("agy", "antigravity", "Gemini", 0.1, NOW + timedelta(hours=1), NOW),
     ]
     wide = [line.plain for line in limit_lines(rows, NOW, 120)]
-    assert re.search(r"│\s+20%/42%\s+█+░+\s+4d 02h", wide[0])
+    assert re.search(r"│\s+20% / 42%\s+█+░+\s+4d 02h", wide[0])
     # Spare room goes to longer bars: both grow past their 10/6-cell minimum.
     assert all(len(bar) > 10 for bar in re.findall(r"[█░]+", wide[0]))
     assert wide[0].index("│") == wide[1].index("│")  # columns line up
-    assert re.search(r"│\s+--%/--", wide[1])  # expired weekly window: no guess
+    assert re.search(r"│\s+--% / --", wide[1])  # expired weekly window: no guess
     assert "│" not in wide[2]  # no weekly reading at all
     for width in range(20, 121):
         assert all(line.cell_len <= width for line in limit_lines(rows, NOW, width))
-    narrow = limit_lines(rows, NOW, 50)[0].plain
+    narrow = limit_lines(rows, NOW, 60)[0].plain
     assert "2h 10m" in narrow and "20%" in narrow
 
 
@@ -433,7 +433,7 @@ def test_limits_strip_weekly():
 def test_limit_lines_divider_before_weekly():
     row = LimitRow("claudeAgent", "claude", "Claude", 0.43, NOW + timedelta(hours=2), NOW,
                    weekly_used=0.2, weekly_resets_at=NOW + timedelta(days=4))
-    assert re.search(r"2h 00m\s+│\s+20%/43%", limit_lines([row], NOW, 120)[0].plain)
+    assert re.search(r"2h 00m\s+│\s+20% / 43%", limit_lines([row], NOW, 120)[0].plain)
     assert "  │" not in limit_lines([LimitRow("c", "codex", "Codex", 0.1, NOW + timedelta(hours=1), NOW)], NOW, 120)[0].plain
 
 
@@ -444,10 +444,10 @@ def test_session_pace_tracks_elapsed_window():
         assert arrow in limits_strip([row], NOW, 80).plain
         # limit_lines shows used / on-pace % (50% of the window elapsed) instead of an arrow.
         line = limit_lines([row], NOW, 80)[0].plain
-        assert re.search(rf"{round(used * 100)}%/50%\s+█", line) and not any(a in line for a in "↑↓→")
+        assert re.search(rf"{round(used * 100)}% / 50%\s+█", line) and not any(a in line for a in "↑↓→")
     expired = LimitRow("c", "codex", "Codex", 0.7, NOW, NOW)
     assert not any(arrow in limits_strip([expired], NOW, 80).plain for arrow in "↑↓→")
-    assert "--%/--" in limit_lines([expired], NOW, 80)[0].plain
+    assert "--% / --" in limit_lines([expired], NOW, 80)[0].plain
 
 
 def test_weekly_pace_tracks_seven_day_window():
@@ -456,11 +456,11 @@ def test_weekly_pace_tracks_seven_day_window():
                        weekly_resets_at=NOW + timedelta(days=3.5))
         assert f"(wk {round(used * 100)}% {arrow})" in limits_strip([row], NOW, 100).plain
         line = limit_lines([row], NOW, 100)[0].plain
-        assert re.search(rf"│\s+{round(used * 100)}%/50%\s+█", line) and not any(a in line for a in "↑↓→")
+        assert re.search(rf"│\s+{round(used * 100)}% / 50%\s+█", line) and not any(a in line for a in "↑↓→")
         assert line.count("│") == 1  # weekly divider
     expired = LimitRow("c", "codex", "Codex", weekly_used=0.7, weekly_resets_at=NOW)
     assert not any(arrow in limits_strip([expired], NOW, 100).plain for arrow in "↑↓→")
-    assert re.search(r"│\s+--%/--", limit_lines([expired], NOW, 100)[0].plain)
+    assert re.search(r"│\s+--% / --", limit_lines([expired], NOW, 100)[0].plain)
 
 
 def test_limits_reader_uses_stored_quota_readings(tmp_path):
