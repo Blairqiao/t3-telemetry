@@ -3014,6 +3014,19 @@ def _window_elapsed(resets_at: datetime, now: datetime, window: timedelta) -> fl
     return max(0.0, min(1.0, 1.0 - (resets_at - now) / window))
 
 
+# Within this many percentage points of the on-pace share counts as "at pace".
+_PACE_TOLERANCE = 5
+
+
+def _pace_color(used_pct: int, pace_pct: int) -> str:
+    """Green under pace, orange at pace (within tolerance), red ahead of pace."""
+    if used_pct < pace_pct - _PACE_TOLERANCE:
+        return "green"
+    if used_pct <= pace_pct + _PACE_TOLERANCE:
+        return "orange1"
+    return "red"
+
+
 def pace_runout_seconds(
     used: float,
     resets_at: datetime,
@@ -3048,11 +3061,13 @@ def limit_bar(used: float, width: int = 10) -> Text:
 
 
 def _used_pace(used: float, resets_at: datetime, now: datetime, window: timedelta) -> Text:
-    """``31% / 38%``: used share (limit color) / share of the window elapsed (dim), i.e. the
-    usage you'd be at if spending evenly. Fixed 11 cells so bars and countdowns line up."""
+    """``31% / 38%``: used share / share of the window elapsed (dim), i.e. the usage you'd be
+    at if spending evenly. The used share is green under pace, orange at pace, red ahead of it.
+    Fixed 11 cells so bars and countdowns line up."""
     pace = round(_window_elapsed(resets_at, now, window) * 100)
+    used_pct = round(used * 100)
     pair = Text()
-    pair.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
+    pair.append(f"{used_pct:>3d}%", style=_pace_color(used_pct, pace))
     pair.append(" / ", style="dim")
     pair.append(f"{pace}%".ljust(4), style="dim")
     return pair

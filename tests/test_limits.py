@@ -599,3 +599,12 @@ def test_rows_prefer_this_machines_readings_over_a_synced_hosts(tmp_path):
     # A pool only the other machine reads still shows its readings.
     assert rows["codex"].used == 0.55
     store.close()
+
+
+def test_used_percent_color_follows_pace():
+    from t3_telemetry.ui import _pace_color
+
+    assert _pace_color(10, 40) == "green"
+    assert _pace_color(38, 40) == "orange1"
+    assert _pace_color(45, 40) == "orange1"
+    assert _pace_color(46, 40) == "red"
