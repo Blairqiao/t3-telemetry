@@ -157,3 +157,18 @@ def test_quota_report_defaults_to_tokens_in_headroom_and_preserves_fit_diagnosti
     assert "$ left / tokens left" not in output
     assert "25.0M tok" in output
     assert "$12.5" not in output
+
+
+def test_local_first_drops_synced_readings_for_pools_read_here():
+    from t3_telemetry.quota_report import local_first
+
+    rows = [
+        {"instance_id": "claudeAgent", "pool": "all", "win": "5h", "host": None},
+        {"instance_id": "claudeAgent", "pool": "all", "win": "5h", "host": "macbook"},
+        {"instance_id": "codex", "pool": "all", "win": "5h", "host": "macbook"},
+        {"instance_id": "codex", "pool": "all", "win": "weekly", "host": "hub"},
+    ]
+    kept = local_first(rows, "hub")
+    assert [(r["instance_id"], r["win"], r["host"]) for r in kept] == [
+        ("claudeAgent", "5h", None), ("codex", "5h", "macbook"), ("codex", "weekly", "hub"),
+    ]

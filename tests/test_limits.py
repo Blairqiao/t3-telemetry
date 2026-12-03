@@ -564,3 +564,30 @@ def test_reader_holds_peak_across_refreshes_without_a_store(tmp_path):
         fh.write(claude_log_line(0.42, ts="2026-11-09T11:55:00.000Z") + "\n")
     row = reader.read(NOW)[0]
     assert row.used == 0.43 and row.observed_at == datetime(2026, 11, 9, 11, 55, tzinfo=timezone.utc)
+
+
+def test_rows_prefer_this_machines_readings_over_a_synced_hosts(tmp_path):
+    """A spoke signed into another account syncs readings under the same instance id."""
+    from t3_telemetry.quota_log import QuotaReading
+    from t3_telemetry.store import TelemetryStore
+
+    t3, _, codex, claude = make_dirs(tmp_path)
+    store = TelemetryStore(tmp_path / "telemetry.sqlite")
+    reset = NOW + timedelta(hours=3)
+    store.insert_quota_readings([
+        QuotaReading("claudeAgent", "all", "5h", 0.20, reset, NOW - timedelta(minutes=4), "live"),
+        QuotaReading("claudeAgent", "all", "5h", 0.80, reset, NOW - timedelta(minutes=1), "live", host="macbook"),
+        QuotaReading("codex", "all", "5h", 0.55, NOW + timedelta(hours=2), NOW - timedelta(minutes=2), "live",
+                     host="macbook"),
+    ], min_gap_seconds=0)
+
+    class _NoPoller:
+        def result(self, _instance):
+            return None
+
+    rows = {r.instance_id: r for r in LimitsReader(
+        t3, codex_home=codex, claude_home=claude, agy=_NoPoller(), store=store, host="hub").read(NOW)}
+    assert rows["claudeAgent"].used == 0.20
+    # A pool only the other machine reads still shows its readings.
+    assert rows["codex"].used == 0.55
+    store.close()

@@ -76,10 +76,26 @@ def _group_intervals(intervals: list[Interval], now: datetime, days: int) -> dic
     return groups
 
 
+def local_first(rows: list, local_host: str) -> list:
+    """Drop synced readings for any pool this machine reads itself.
+
+    Interleaving two hosts' readings of one instance id would difference two accounts
+    whenever the hosts sign in differently; a pool only this machine's peers read
+    keeps their readings.
+    """
+    def is_local(row) -> bool:
+        host = row["host"] if "host" in row.keys() else None
+        return host is None or host == local_host
+
+    local_keys = {(row["instance_id"], row["pool"], row["win"]) for row in rows if is_local(row)}
+    return [row for row in rows if is_local(row) or (row["instance_id"], row["pool"], row["win"]) not in local_keys]
+
+
 def build_quota_report(store: TelemetryStore, t3_dir: Path, now: datetime, *, days: int = 14) -> QuotaReport:
     since = utc_iso(now - timedelta(days=days))
     until = utc_iso(now)
-    window = [row for row in store.quota_readings(since) if row["observed_at"] <= until]
+    window = local_first([row for row in store.quota_readings(since) if row["observed_at"] <= until],
+                         paths.local_host())
     # Argon used its own cap until agy merged it into Gemini; earlier Argon steps stay out of the Gemini fit.
     split = argon_split_until(window)
     readings = [row for row in window if row["pool"] not in RETIRED_POOLS]

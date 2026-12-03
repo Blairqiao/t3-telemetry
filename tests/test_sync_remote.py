@@ -146,7 +146,7 @@ def test_full_push_incremental_delta_idle_skip_and_sql_verification(tmp_path):
     }
     assert thread_rows == {"th-root": (None, "macbook"), "th-child": ("th-root", "macbook")}
     assert hub.bindings() == {"claude:s1": "th-child"}
-    assert hub.conn.execute("SELECT COUNT(*) FROM quota_readings").fetchone()[0] == 1
+    assert [r[0] for r in hub.conn.execute("SELECT host FROM quota_readings")] == ["macbook"]
     assert hub.get_meta(f"{LAST_INGEST_PREFIX}macbook") == "2026-11-20T10:00:00.000000Z"
     assert spoke.get_meta(f"{PUSH_CURSOR_PREFIX}mac-mini") is not None
 

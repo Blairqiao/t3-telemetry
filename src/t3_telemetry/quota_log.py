@@ -26,6 +26,7 @@ class QuotaReading:
     observed_at: datetime
     source: str
     bucket_id: str | None = None
+    host: str | None = None  # None: polled on this machine; else the host a synced reading came from
 
 
 def whole_second(moment: datetime) -> datetime:

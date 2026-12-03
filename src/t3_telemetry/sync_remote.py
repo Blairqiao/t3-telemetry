@@ -456,7 +456,7 @@ def _export_records(
         "turn_items": [_serialize_item(row) for row in item_rows],
         "t3_threads": [_serialize_thread(row, source_host) for row in thread_rows],
         "t3_bindings": [dict(row) for row in binding_rows],
-        "quota_readings": [dict(row) for row in quota_rows],
+        "quota_readings": [{**dict(row), "host": row["host"] or source_host} for row in quota_rows],
     }
 
 
@@ -656,6 +656,7 @@ def ingest_bundle(
             observed_at=_parse_iso_dt(entry["observed_at"]),
             source=entry["source"],
             bucket_id=entry.get("bucket_id"),
+            host=entry.get("host") or source_host,
         )
         for entry in raw_quota
     ]

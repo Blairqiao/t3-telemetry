@@ -297,8 +297,10 @@ class LimitsReader:
     """Keeps per-file read offsets so repeated refreshes stay cheap."""
 
     def __init__(self, t3_dir: Path, *, codex_home: Path | None = None, claude_home: Path | None = None,
-                 agy: "AgyQuotaPoller | None" = None, store: "TelemetryStore | None" = None) -> None:
+                 agy: "AgyQuotaPoller | None" = None, store: "TelemetryStore | None" = None,
+                 host: str | None = None) -> None:
         self.t3_dir = Path(t3_dir)
+        self.host = paths.local_host(host)
         self.agy = agy
         self.store = store
         self.codex_home = codex_home or paths.codex_home()
@@ -382,6 +384,11 @@ class LimitsReader:
         else:
             self._latest[instance] = prev.with_weekly_from(obs)
 
+    def _origin(self, row: Any) -> str | None:
+        """None for a reading taken on this machine, else the host it was synced from."""
+        host = row["host"] if "host" in row.keys() else None
+        return None if host is None or host == self.host else host
+
     def _codex_rollouts(self, now: datetime) -> list[Path]:
         # Rollouts sit in sessions/YYYY/MM/DD by local start date. A session that started
         # a day or two ago can still be appending, so look back a few days.
@@ -400,17 +407,30 @@ class LimitsReader:
             rows = self.store.latest_quota_readings(since)
         except Exception:
             return
-        by_instance: dict[str, dict[str, dict[str, tuple[datetime, float, datetime]]]] = {}
+        # Per (instance, pool, win), this machine's latest reading and each other host's.
+        candidates: dict[tuple[str, str, str], dict[str | None, tuple[datetime, float, datetime]]] = {}
         for row in rows:
             obs_at = _parse_ts(row["observed_at"])
             resets_at = _parse_ts(row["resets_at"])
             if obs_at is None or resets_at is None or resets_at <= obs_at:
                 continue
-            by_instance.setdefault(row["instance_id"], {}).setdefault(row["pool"], {})[row["win"]] = (
-                obs_at,
-                float(row["used"]),
-                resets_at,
-            )
+            origin = self._origin(row)
+            key = (row["instance_id"], row["pool"], row["win"])
+            held = candidates.setdefault(key, {}).get(origin)
+            if held is None or obs_at > held[0]:
+                candidates[key][origin] = (obs_at, float(row["used"]), resets_at)
+        # Another host's account may differ from this one's under the same instance id, so
+        # its readings stand in only while this machine has no current reading of its own.
+        by_instance: dict[str, dict[str, dict[str, tuple[datetime, float, datetime]]]] = {}
+        origins: dict[tuple[str, str, str], str | None] = {}
+        for (instance, pool, win), by_origin in candidates.items():
+            local = by_origin.get(None)
+            if local is not None and local[2] > now:
+                origin = None
+            else:
+                origin = max(by_origin, key=lambda o: by_origin[o][0])
+            origins[instance, pool, win] = origin
+            by_instance.setdefault(instance, {}).setdefault(pool, {})[win] = by_origin[origin]
         chosen: dict[str, dict[str, str | None]] = {}
         for instance, pools in by_instance.items():
             provider = provider_key(instance, instance)
@@ -443,6 +463,8 @@ class LimitsReader:
         for row in recent:
             pools = chosen.get(row["instance_id"])
             if pools is None or pools.get(row["win"]) != row["pool"]:
+                continue
+            if origins.get((row["instance_id"], row["pool"], row["win"])) != self._origin(row):
                 continue
             obs_at = _parse_ts(row["observed_at"])
             resets_at = _parse_ts(row["resets_at"])

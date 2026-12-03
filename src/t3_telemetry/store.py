@@ -17,7 +17,7 @@ from t3_telemetry.reasoning import extract_model_reasoning_level
 if TYPE_CHECKING:
     from t3_telemetry.quota_log import QuotaReading
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 QUOTA_RESET_JITTER_SECONDS = 5.0
@@ -222,7 +222,7 @@ CREATE TABLE IF NOT EXISTS t3_bindings (
 CREATE TABLE IF NOT EXISTS quota_readings (
   instance_id TEXT NOT NULL, pool TEXT NOT NULL, win TEXT NOT NULL,
   observed_at TEXT NOT NULL, used REAL NOT NULL, resets_at TEXT NOT NULL,
-  source TEXT NOT NULL, bucket_id TEXT,
+  source TEXT NOT NULL, bucket_id TEXT, host TEXT,
   PRIMARY KEY (instance_id, pool, win, observed_at, source)
 );
 CREATE INDEX IF NOT EXISTS quota_readings_key ON quota_readings(instance_id, pool, win, observed_at);
@@ -359,6 +359,10 @@ class TelemetryStore:
                     # Recreate sync_changes triggers on t3_threads so updates to the new columns are tracked.
                     self.conn.execute("DROP TRIGGER IF EXISTS sync_changes_t3_threads_ai")
                     self.conn.execute("DROP TRIGGER IF EXISTS sync_changes_t3_threads_au")
+                quota_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(quota_readings)")}
+                if "host" not in quota_columns:
+                    # v11: synced readings remember their host; NULL is this machine.
+                    self.conn.execute("ALTER TABLE quota_readings ADD COLUMN host TEXT")
                 _install_sync_change_tracking(self.conn)
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
@@ -824,11 +828,12 @@ class TelemetryStore:
             observed = utc_iso(reading.observed_at)
             reset = utc_iso(reading.resets_at)
             if min_gap_seconds > 0:
+                # Compare against the same host's series: another machine's account may differ.
                 latest = self.conn.execute("""
                     SELECT observed_at, used, resets_at FROM quota_readings
-                    WHERE instance_id=? AND pool=? AND win=?
+                    WHERE instance_id=? AND pool=? AND win=? AND host IS ?
                     ORDER BY observed_at DESC, rowid DESC LIMIT 1
-                """, key).fetchone()
+                """, (*key, getattr(reading, "host", None))).fetchone()
                 # Live clients report one reset a second or so apart from poll to poll.
                 if (latest and latest["observed_at"] <= observed
                         and abs((datetime.fromisoformat(latest["resets_at"]) - datetime.fromisoformat(reset))
@@ -839,9 +844,10 @@ class TelemetryStore:
                         continue
             cursor = self.conn.execute("""
                 INSERT OR IGNORE INTO quota_readings
-                (instance_id, pool, win, observed_at, used, resets_at, source, bucket_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """, (*key, observed, reading.used, reset, reading.source, reading.bucket_id))
+                (instance_id, pool, win, observed_at, used, resets_at, source, bucket_id, host)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (*key, observed, reading.used, reset, reading.source, reading.bucket_id,
+                  getattr(reading, "host", None)))
             inserted += cursor.rowcount
         return inserted
 
@@ -856,14 +862,14 @@ class TelemetryStore:
             return self.conn.execute(query + " ORDER BY instance_id, pool, win, observed_at", params).fetchall()
 
     def latest_quota_readings(self, since_utc: str) -> list[sqlite3.Row]:
-        """Return the most recent quota reading per (instance_id, pool, win) since ``since_utc``."""
+        """Return the most recent quota reading per (instance_id, pool, win, host) since ``since_utc``."""
         with self.lock:
             return self.conn.execute("""
-                SELECT instance_id, pool, win, observed_at, used, resets_at, source
+                SELECT instance_id, pool, win, observed_at, used, resets_at, source, host
                 FROM (
-                    SELECT instance_id, pool, win, observed_at, used, resets_at, source,
+                    SELECT instance_id, pool, win, observed_at, used, resets_at, source, host,
                            ROW_NUMBER() OVER (
-                               PARTITION BY instance_id, pool, win
+                               PARTITION BY instance_id, pool, win, host
                                ORDER BY observed_at DESC, rowid DESC
                            ) AS rn
                     FROM quota_readings
