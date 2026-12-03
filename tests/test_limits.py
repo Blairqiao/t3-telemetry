@@ -169,11 +169,11 @@ def test_limit_lines_states():
     text = [line.plain for line in limit_lines(rows, NOW, 100)]
     assert "43%" in text[0] and "resets 14:10 · in 2h 10m" in text[0] and "as of 11:55" in text[0]
     for line in text[1:3]:  # Reset window and no reading: empty bar, no pace, reset unknown.
-        assert "--%   ░░░░░░░░░░" in line and "reset time unknown" in line and "pace" not in line
+        assert "--%   ░░░░░░░░░░" in line and "reset time unknown" in line
     assert "not available offline" in text[3]
     narrow = limit_lines(rows[:1], NOW, 40)[0].plain
     # Narrow drops pace and reset clock; without the bar the stale stamp still fits.
-    assert "43% ↓ ████░░░░░░  2h 10m" in narrow and "pace" not in narrow and len(narrow) <= 40
+    assert "43% ↓ ████░░░░░░  2h 10m" in narrow and len(narrow) <= 40
 
 
 def test_format_countdown():
@@ -439,13 +439,12 @@ def test_session_pace_tracks_elapsed_window():
     for used, arrow in ((0.7, "↑"), (0.3, "↓"), (0.5, "→")):
         row = LimitRow("c", "codex", "Codex", used, NOW + timedelta(hours=2.5), NOW)
         assert arrow in limits_strip([row], NOW, 80).plain
-        # limit_lines shows the same arrow, the used bar, and the on-pace percentage (50% elapsed).
+        # limit_lines shows the same arrow next to the used % and bar.
         line = limit_lines([row], NOW, 80)[0].plain
-        assert f"{round(used * 100)}% {arrow} █" in line and "░ pace 50%" in line
+        assert f"{round(used * 100)}% {arrow} █" in line and "pace" not in line
     expired = LimitRow("c", "codex", "Codex", 0.7, NOW, NOW)
     assert not any(arrow in limits_strip([expired], NOW, 80).plain for arrow in "↑↓→")
     assert not any(arrow in limit_lines([expired], NOW, 80)[0].plain for arrow in "↑↓→")
-    assert "pace" not in limit_lines([expired], NOW, 80)[0].plain
 
 
 def test_weekly_pace_tracks_seven_day_window():
@@ -454,7 +453,7 @@ def test_weekly_pace_tracks_seven_day_window():
                        weekly_resets_at=NOW + timedelta(days=3.5))
         assert f"(wk {round(used * 100)}% {arrow})" in limits_strip([row], NOW, 100).plain
         line = limit_lines([row], NOW, 100)[0].plain
-        assert f"week  {round(used * 100)}% {arrow} █" in line and "░ pace 50%" in line
+        assert f"week  {round(used * 100)}% {arrow} █" in line and "pace" not in line
         assert line.count("│") == 1  # weekly divider
     expired = LimitRow("c", "codex", "Codex", weekly_used=0.7, weekly_resets_at=NOW)
     assert not any(arrow in limits_strip([expired], NOW, 100).plain for arrow in "↑↓→")
