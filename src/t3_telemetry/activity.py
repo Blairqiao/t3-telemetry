@@ -35,7 +35,7 @@ SCOPE_NOTES = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ActivityEntry:
     """One selectable row of the activity feed.
 

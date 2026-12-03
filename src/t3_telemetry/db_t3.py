@@ -183,7 +183,7 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                 FROM orchestration_v2_projection_threads
                 WHERE deleted_at IS NULL
             """)
-            for row in cur.fetchall():
+            for row in cur:
                 thread_id = row["thread_id"]
                 try:
                     payload = json.loads(row["payload_json"] or "{}")
@@ -230,7 +230,7 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                 FROM orchestration_v2_projection_runs
                 ORDER BY ordinal ASC
             """)
-            for row in cur.fetchall():
+            for row in cur:
                 try:
                     payload = json.loads(row["payload_json"] or "{}")
                 except (ValueError, TypeError):
@@ -288,7 +288,7 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                        updated_at, payload_json, driver, provider_instance_id
                 FROM orchestration_v2_projection_provider_threads
             """)
-            for row in cur.fetchall():
+            for row in cur:
                 pt_id = row["provider_thread_id"]
                 th_id = row["thread_id"]
                 try:
@@ -330,7 +330,7 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                 FROM orchestration_v2_projection_provider_turns
                 ORDER BY ordinal ASC
             """)
-            for row in cur.fetchall():
+            for row in cur:
                 th_id = row["thread_id"]
                 started_at = row["started_at"]
                 completed_at = row["completed_at"]
@@ -440,7 +440,7 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                        payload_json, driver, provider_instance_id
                 FROM orchestration_v2_projection_subagents
             """)
-            for row in cur.fetchall():
+            for row in cur:
                 parent_th_id = row["thread_id"]
                 try:
                     payload = json.loads(row["payload_json"] or "{}")

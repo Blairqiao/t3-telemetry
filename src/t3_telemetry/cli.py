@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import closing, nullcontext
+import hashlib
 import json
 import math
 import os
@@ -160,6 +162,81 @@ QUOTA_POLL_SECONDS = 60
 HEADLESS_ACTIVE_SECONDS = 120.0
 # The quota poll prunes the sync change log about hourly (a hub never pushes, so nothing else would).
 PRUNE_EVERY_ROUNDS = 60
+MAX_CACHED_ROOT_TREES = 4
+
+
+def _node_digest(node: ThreadTelemetryNode) -> bytes:
+    """Compact 16-byte fingerprint of a ThreadTelemetryNode tree for frame change detection."""
+    h = hashlib.blake2b(digest_size=16)
+
+    def feed(value: object) -> None:
+        h.update(repr(value).encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x00")
+
+    def feed_metrics(m) -> None:
+        feed((
+            m.input_tokens, m.cache_read_tokens, m.cache_creation_tokens,
+            m.thinking_tokens, m.response_tokens, m.output_tokens,
+            m.step_count, m.provider_turn_count, m.model_step_count,
+            m.active_subagents, m.total_subagents, round(m.duration_seconds, 3),
+        ))
+
+    def walk(n: ThreadTelemetryNode) -> None:
+        feed((
+            n.thread_id, n.title, n.driver, n.provider, n.store_state,
+            n.provider_instance_id, n.model, n.thinking_level, n.native_id,
+            n.active_provider_thread_id, n.status, n.updated_at,
+            n.context_used_tokens, n.context_max_tokens, n.context_limit,
+            n.context_provenance, n.context_limit_provenance, n.context_uncertainty,
+            n.turn_metrics_availability, n.latest_step_label,
+        ))
+        feed_metrics(n.self_metrics)
+        feed_metrics(n.rollup_metrics)
+        if n.current_turn_metrics is not None:
+            tm = n.current_turn_metrics
+            feed_metrics(tm)
+            feed((tm.ordinal, tm.turn_id, tm.status, tm.availability, tm.provenance, tm.activity_kind))
+        else:
+            feed(None)
+        feed(len(n.context_samples))
+        for s in n.context_samples:
+            feed((s.source_id, s.used_tokens, s.timestamp, s.limit, s.provenance,
+                  s.provider_thread_id, s.observed_at, s.timestamp_kind))
+        feed(len(n.steps))
+        for step in n.steps:
+            feed((
+                step.step_index, step.source, step.status, step.activity_kind,
+                step.provider_turn_id, step.input_tokens, step.cache_read_tokens,
+                step.cache_creation_tokens, step.thinking_tokens, step.response_tokens,
+                step.output_tokens, step.tool_calls, step.started_at, step.completed_at,
+                step.duration_seconds, step.spawned_subagent_ids, step.usage_status,
+                step.usage_provenance, step.context_used_tokens, step.context_max_tokens,
+                step.model, step.provider, step.turn_key, step.user_turn_index,
+                step.reasoning_level,
+            ))
+            for txt in step.context_texts:
+                feed((txt.role, txt.text, txt.truncated))
+            for item in step.timeline:
+                feed((item.kind, item.text, item.truncated, item.status,
+                      item.started_at, item.completed_at, item.duration_seconds))
+            for detail in step.tool_details:
+                feed((detail.name, detail.fields, detail.truncated))
+            if step.usage_parts:
+                feed(step.usage_parts)
+        feed(len(n.launches))
+        for launch in n.launches:
+            feed((
+                launch.launch_id, launch.title, launch.origin, launch.status,
+                launch.child_thread_id, launch.child_native_id, launch.child_present,
+                launch.launched_at, launch.launch_time_source, launch.parent_step_index,
+                launch.tool_name, launch.sources,
+            ))
+        feed(len(n.subagents))
+        for child in n.subagents:
+            walk(child)
+
+    walk(node)
+    return h.digest()
 
 
 def validate_positive_interval(value: str) -> float:
@@ -570,6 +647,7 @@ def run_live_loop(
     last_store_stamp: tuple[int, int, int, int] | None = None
     last_frame_now: datetime = datetime.now().astimezone()
     tree_node_cache: dict[str, ThreadTelemetryNode] = {}
+    cached_root_trees: OrderedDict[str, tuple[str, ...]] = OrderedDict()
     cached_node: ThreadTelemetryNode | None = None
     syncing = True
     pending_refresh = None
@@ -596,12 +674,30 @@ def run_live_loop(
             return build_thread_node(tid, snapshot, store, now=now)
         return None
 
-    def index_telemetry_tree(n: ThreadTelemetryNode) -> None:
-        tree_node_cache[n.thread_id] = n
-        if n.native_id:
-            tree_node_cache[n.native_id] = n
-        for c in n.subagents:
-            index_telemetry_tree(c)
+    def index_telemetry_tree(n: ThreadTelemetryNode, *, protected_root: str | None = None) -> None:
+        keys: list[str] = []
+
+        def _collect(cur: ThreadTelemetryNode) -> None:
+            tree_node_cache[cur.thread_id] = cur
+            keys.append(cur.thread_id)
+            if cur.native_id:
+                tree_node_cache[cur.native_id] = cur
+                keys.append(cur.native_id)
+            for c in cur.subagents:
+                _collect(c)
+
+        _collect(n)
+        cached_root_trees[n.thread_id] = tuple(keys)
+        cached_root_trees.move_to_end(n.thread_id)
+        while len(cached_root_trees) > MAX_CACHED_ROOT_TREES:
+            evict_id = next((rid for rid in cached_root_trees if rid != protected_root), None)
+            if evict_id is None:
+                break
+            evicted_keys = cached_root_trees.pop(evict_id)
+            remaining = {k for other_keys in cached_root_trees.values() for k in other_keys}
+            for k in evicted_keys:
+                if k not in remaining:
+                    tree_node_cache.pop(k, None)
 
     def read_live_data(refresh_limits: bool, initial_sync: bool = False):
         frame_now = datetime.now().astimezone()
@@ -651,6 +747,9 @@ def run_live_loop(
         if usage is not None:
             nav.sync_period_bounds({key: usage.min_offset(key) for key in period_keys(nav.window_mode)})
         if usage is None or nav.period is None or nav.quota_view or nav.reasoning_view or nav.stack:
+            if nav.period is None or nav.quota_view or nav.reasoning_view:
+                period_usage = None
+                displayed_period_key = None
             return
         key = (nav.period, nav.period_offset, nav.home_provider)
         report = usage
@@ -716,9 +815,9 @@ def run_live_loop(
             )
             for r in roots
         )
-        # Serialized values include mutable usage, tool labels, child status,
-        # and context provenance. Counts alone miss in-flight updates.
-        node_sig = node.to_dict() if node else None
+        # Digest covers mutable usage, tool labels, child status, and context
+        # provenance without retaining a full serialized dict tree in memory.
+        node_sig = _node_digest(node) if node else None
         cur_screen = nav.current_screen
         stack_sig = tuple(s.node_id for s in nav.stack)
         nav_sig = (
@@ -861,6 +960,7 @@ def run_live_loop(
                             last_limits_read = now
                         if rebuild_tree:
                             tree_node_cache.clear()
+                            cached_root_trees.clear()
                             cached_roots = list_root_threads(snapshot, store)
                         roots = cached_roots
 
@@ -877,10 +977,13 @@ def run_live_loop(
                             if not tid:
                                 return None
                             if tid in tree_node_cache:
+                                if tid in cached_root_trees:
+                                    cached_root_trees.move_to_end(tid)
                                 return tree_node_cache[tid]
                             n = build_node(tid, snapshot, now=frame_now)
                             if n is not None:
-                                index_telemetry_tree(n)
+                                active_root = browser.navigation.stack[0].node_id if browser.navigation.stack else None
+                                index_telemetry_tree(n, protected_root=active_root)
                             return n
 
                         # Build root tree for active detail view or selection
@@ -1019,9 +1122,12 @@ def run_live_loop(
                     built = (build_node(active_id, cached_snapshot, now=last_frame_now)
                              if active_id and active_id not in tree_node_cache and cached_snapshot else None)
                     if built is not None:
-                        index_telemetry_tree(built)
+                        active_root = nav.stack[0].node_id if nav.stack else None
+                        index_telemetry_tree(built, protected_root=active_root)
                         cached_node = built
                     else:
+                        if active_id and active_id in cached_root_trees:
+                            cached_root_trees.move_to_end(active_id)
                         cached_node = tree_node_cache.get(active_id) if active_id else None
 
                     cur_screen = nav.current_screen
@@ -1905,9 +2011,20 @@ def run_headless(
     def sync_loop() -> None:
         reported: str | None = None
         last_data: float | None = None
+        t3_db_path = paths.t3_state_db(t3_dir)
+        last_t3_stamp: tuple[int, int, int, int] | None = None
+        cached_t3_snapshot: T3StateSnapshot | None = None
         while not stop.is_set():
             try:
-                stats = collector.sync(_read_t3_or_empty(t3_dir))
+                t3_stamp = sqlite_file_stamp(t3_db_path)
+                if (cached_t3_snapshot is not None and t3_stamp is not None
+                        and t3_stamp == last_t3_stamp and read_t3_state is _DEFAULT_READ_T3_STATE):
+                    snapshot = cached_t3_snapshot
+                else:
+                    snapshot = _read_t3_or_empty(t3_dir)
+                    cached_t3_snapshot = snapshot
+                    last_t3_stamp = t3_stamp
+                stats = collector.sync(snapshot)
                 if getattr(stats, "files_read", 0) or getattr(stats, "steps_written", 0):
                     last_data = _clock()
                 mark_tracker(store)

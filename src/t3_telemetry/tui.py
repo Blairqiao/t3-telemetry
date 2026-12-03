@@ -108,7 +108,7 @@ def home_roots(chats: list[HomeChat], provider: str, scope: str = "all") -> list
     ]
 
 
-@dataclass
+@dataclass(slots=True)
 class ScreenState:
     node_id: str
     title: str = ""
@@ -155,7 +155,7 @@ class ScreenState:
         self.max_action_scroll = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class NavigationState:
     ids: list[str] = field(default_factory=list)
     selected_id: str | None = None

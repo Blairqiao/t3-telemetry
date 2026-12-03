@@ -69,7 +69,7 @@ _MAX_READ = 64 * 1024 * 1024
 _DEFAULT_INSTANCES = (("claudeAgent", "claude"), ("codex", "codex"))
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Observation:
     used: float  # fraction of the 5h window used, 0..1
     resets_at: datetime
@@ -86,7 +86,7 @@ class Observation:
         return replace(self, weekly_used=other.weekly_used, weekly_resets_at=other.weekly_resets_at)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LimitRow:
     instance_id: str
     provider: str

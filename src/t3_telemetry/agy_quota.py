@@ -357,7 +357,7 @@ def offline_mode(flag: bool) -> bool:
     return flag or os.environ.get("T3_TELEMETRY_OFFLINE", "").lower() in {"1", "true", "yes"}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AgyResult:
     observation: Observation | None
     error: str | None

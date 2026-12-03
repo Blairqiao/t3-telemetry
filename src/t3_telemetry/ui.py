@@ -3025,7 +3025,7 @@ def _tool_detail_page(detail: ToolCallDetail | None, text: str, width: int) -> l
     return lines
 
 
-@dataclass
+@dataclass(slots=True)
 class ActionsView:
     """Selection state for the 'What it did' execution timeline.
 
