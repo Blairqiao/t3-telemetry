@@ -3786,31 +3786,88 @@ def _session_pace(row: LimitRow, now: datetime, *, weekly: bool = False) -> Text
     return Text(" ↑" if delta > 0 else " ↓", style="red" if delta > 0 else "green")
 
 
-def limit_bar(used: float, width: int = 10) -> Text:
+def _window_elapsed(resets_at: datetime, now: datetime, window: timedelta) -> float:
+    return max(0.0, min(1.0, 1.0 - (resets_at - now) / window))
+
+
+def pace_runout_seconds(
+    used: float,
+    resets_at: datetime,
+    now: datetime,
+    window: timedelta,
+) -> float | None:
+    """Estimated seconds until 100% exhaustion at the current burn rate, or None if on/under pace."""
+    total_secs = window.total_seconds()
+    if total_secs <= 0:
+        return None
+    remaining_secs = (resets_at - now).total_seconds()
+    if remaining_secs <= 0:
+        return None
+    elapsed_secs = total_secs - remaining_secs
+    elapsed = elapsed_secs / total_secs
+    if not (0.02 < elapsed < 1.0) or not (0.0 < used < 1.0):
+        return None
+    if used <= elapsed + 0.005:
+        return None
+    eta = elapsed_secs * (1.0 - used) / used
+    return eta if 0.0 < eta < remaining_secs else None
+
+
+def limit_bar(used: float, width: int = 10, *, elapsed: float | None = None) -> Text:
+    if width <= 0:
+        return Text("")
     filled = max(0, min(width, round(used * width)))
-    bar = Text("█" * filled, style=_limit_color(used))
-    bar.append("░" * (width - filled), style="dim")
+    fill_style = _limit_color(used)
+    if elapsed is None:
+        bar = Text("█" * filled, style=fill_style)
+        bar.append("░" * (width - filled), style="dim")
+        return bar
+    clamped = max(0.0, min(1.0, elapsed))
+    marker_idx = max(0, min(width - 1, round(clamped * (width - 1))))
+    over_pace = used > clamped + 0.005 and marker_idx < filled
+    marker_style = "bold bright_red" if over_pace else "bold bright_white"
+    bar = Text()
+    for i in range(width):
+        if i == marker_idx:
+            bar.append("│", style=marker_style)
+        elif i < filled:
+            bar.append("█", style=fill_style)
+        else:
+            bar.append("░", style="dim")
     return bar
 
 
 # (5h tail variant, weekly variant) pairs, richest first; None drops that part.
-_LIMIT_LEVELS = ((0, 0), (1, 0), (1, 1), (2, 1), (2, 2), (2, 3), (2, None))
+_LIMIT_LEVELS = ((0, 0), (1, 0), (2, 0), (2, 1), (3, 1), (3, 2), (3, 3), (3, None))
 
 
-def _five_hour_tail(row: Any, now: datetime, variant: int) -> tuple[str, str]:
-    """(text, style) after the 5h bar."""
+def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
+    """Styled text after the 5h bar."""
     state = row.state(now)
     if state == "current":
         reset = row.resets_at.astimezone(now.tzinfo)
         left = format_countdown((row.resets_at - now).total_seconds())
-        return (f"  resets {reset:%H:%M} · in {left}", f"  resets in {left}", f"  {left}")[variant], "dim"
+        base = (
+            f"  resets {reset:%H:%M} · in {left}",
+            f"  resets {reset:%H:%M} · in {left}",
+            f"  resets in {left}",
+            f"  {left}",
+        )[variant]
+        tail = Text(base, style="dim")
+        if variant == 0 and row.used is not None:
+            eta = pace_runout_seconds(row.used, row.resets_at, now, WINDOW)
+            if eta is not None:
+                forecast_style = "yellow" if row.used <= 0.85 else "red"
+                tail.append(f" · out in {format_countdown(eta)}", style=forecast_style)
+        return tail
     if state in ("reset", "no_data"):
-        return ("  reset time unknown", "  unknown", "  unknown")[variant], "dim"
-    return "", ""
+        text = ("  reset time unknown", "  reset time unknown", "  unknown", "  unknown")[variant]
+        return Text(text, style="dim")
+    return Text("")
 
 
 def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week 20% ██░░░░  Sat 13:59 · in 4d 10h``."""
+    """The weekly window after the 5h part: ``│ week  20% ██│░░░  Sat 13:59 · in 4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
@@ -3822,11 +3879,11 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
     used = row.weekly_used
     tail.append(tag, style="dim")
     tail.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
-    tail.append_text(_session_pace(row, now, weekly=True))
     left = format_countdown((row.weekly_resets_at - now).total_seconds())
     if variant < 2:
         tail.append(" ")
-        tail.append_text(limit_bar(used, 6))
+        elapsed = _window_elapsed(row.weekly_resets_at, now, timedelta(days=7))
+        tail.append_text(limit_bar(used, 6, elapsed=elapsed))
         reset = row.weekly_resets_at.astimezone(now.tzinfo)
         tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}", style="dim")
     elif variant == 2:
@@ -3847,15 +3904,14 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
         state = row.state(now)
         if state == "current":
             used = row.used if row.used is not None else 0.0
+            elapsed = _window_elapsed(row.resets_at, now, WINDOW)
             line.append(f"{round(used * 100):>3d}% ", style=_limit_color(used))
-            line.append_text(limit_bar(used))
-            line.append_text(_session_pace(row, now))
+            line.append_text(limit_bar(used, 10, elapsed=elapsed))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
             # Server-side windows run on their own clock, so don't guess a time or a 0%.
             line.append(" --% ", style="dim")
             line.append_text(limit_bar(0.0))
-            line.append("  ")
         else:
             line.append(row.note or "unavailable", style="dim")
         return line
@@ -3864,15 +3920,15 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
         five_variant, week_variant = level
         tails = [_five_hour_tail(row, now, five_variant) for row in rows]
         weeklies = [_weekly_tail(row, now, week_variant) for row in rows]
-        col = max(len(text) for text, _ in tails) if any(w.cell_len for w in weeklies) else 0
+        col = max(tail.cell_len for tail in tails) if any(w.cell_len for w in weeklies) else 0
         out = []
-        for row, (text, style), weekly in zip(rows, tails, weeklies):
+        for row, tail, weekly in zip(rows, tails, weeklies):
             line = head(row)
+            line.append_text(tail)
             if weekly.cell_len:
-                line.append(text.ljust(col), style=style)
+                if tail.cell_len < col:
+                    line.append(" " * (col - tail.cell_len))
                 line.append_text(weekly)
-            else:
-                line.append(text, style=style)
             out.append(line)
         return out
 

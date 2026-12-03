@@ -966,3 +966,86 @@ def test_sparkline_distinguishes_gap_zero_unpriced_and_partial():
     assert sp.plain[3] in SPARK_BLOCKS
     assert sp.plain[4] == "█"
     assert any(s.start == 3 and s.style == CHART_YELLOW for s in sp.spans)
+
+
+def test_pace_runout_seconds():
+    from t3_telemetry.limits import WINDOW
+    from t3_telemetry.ui import pace_runout_seconds
+
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    # 25% elapsed (1.25h elapsed, 3.75h remaining): 50% used -> ~1.25h (4500s) until 100%
+    resets_25 = now + timedelta(hours=3, minutes=45)
+    eta = pace_runout_seconds(0.50, resets_25, now, WINDOW)
+    assert eta == pytest.approx(4500.0)
+
+    # Under pace (20% used at 25% elapsed) -> None
+    assert pace_runout_seconds(0.20, resets_25, now, WINDOW) is None
+    # On pace (25% used at 25% elapsed) -> None
+    assert pace_runout_seconds(0.25, resets_25, now, WINDOW) is None
+    # Exhausted (100% used) -> None
+    assert pace_runout_seconds(1.0, resets_25, now, WINDOW) is None
+    # Zero used -> None
+    assert pace_runout_seconds(0.0, resets_25, now, WINDOW) is None
+    # Very early (1% elapsed = 3m into 5h window) -> None
+    resets_early = now + timedelta(hours=4, minutes=57)
+    assert pace_runout_seconds(0.20, resets_early, now, WINDOW) is None
+    # Expired window -> None
+    assert pace_runout_seconds(0.50, now - timedelta(minutes=1), now, WINDOW) is None
+
+
+def test_limit_bar_pace_marker_and_backward_compat():
+    from t3_telemetry.ui import limit_bar
+
+    # Backward compatible without elapsed
+    plain_bar = limit_bar(0.5, 10)
+    assert plain_bar.cell_len == 10
+    assert plain_bar.plain == "█████░░░░░"
+    assert "│" not in plain_bar.plain
+
+    # elapsed=0.0, 0.5, 1.0 behind pace -> bold bright_white marker
+    for elapsed, expected_idx in ((0.0, 0), (0.5, 4), (1.0, 9)):
+        bar = limit_bar(0.2, 10, elapsed=elapsed)
+        assert bar.cell_len == 10
+        assert bar.plain[expected_idx] == "│"
+        if elapsed >= 0.5:
+            assert any(s.start == expected_idx and s.style == "bold bright_white" for s in bar.spans)
+
+    # Over pace: 80% used at 30% elapsed -> marker inside filled region is bold bright_red
+    over = limit_bar(0.8, 10, elapsed=0.3)
+    assert over.cell_len == 10
+    marker_pos = round(0.3 * 9)  # 3
+    assert over.plain[marker_pos] == "│"
+    assert any(s.start == marker_pos and s.style == "bold bright_red" for s in over.spans)
+
+
+def test_limit_lines_embedded_marker_and_runout_forecast():
+    from t3_telemetry.limits import LimitRow
+    from t3_telemetry.ui import limit_lines
+
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    # 50% used at 25% of 5h window -> over pace, run-out in 1h 15m
+    row = LimitRow(
+        "claudeAgent", "claude", "Claude",
+        used=0.50, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
+        weekly_used=0.20, weekly_resets_at=now + timedelta(days=4),
+    )
+    wide = limit_lines([row], now, 110)[0]
+    assert wide.cell_len <= 110
+    assert "│" in wide.plain
+    assert "out in 1h 15m" in wide.plain
+    assert any(s.style == "yellow" and "out in" in wide.plain[s.start:s.end] for s in wide.spans)
+
+    # Narrower width drops forecast cleanly without clipping
+    narrow = limit_lines([row], now, 60)[0]
+    assert narrow.cell_len <= 60
+    assert "out in" not in narrow.plain
+    assert "│" in narrow.plain
+
+    # High usage (>85%) styles forecast red
+    hot_row = LimitRow(
+        "codex", "codex", "Codex",
+        used=0.90, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
+    )
+    hot_line = limit_lines([hot_row], now, 110)[0]
+    assert "out in" in hot_line.plain
+    assert any(s.style == "red" and "out in" in hot_line.plain[s.start:s.end] for s in hot_line.spans)
