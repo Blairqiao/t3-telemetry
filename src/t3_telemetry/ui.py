@@ -3047,30 +3047,30 @@ def limit_bar(used: float, width: int = 10) -> Text:
     return bar
 
 
-def _pace_pct(resets_at: datetime, now: datetime, window: timedelta) -> Text:
-    """`` 40%`` (dim, right-aligned to 3 digits so columns line up): the share of the
-    window already elapsed, i.e. the usage you'd be at if spending evenly."""
-    return Text(f" {round(_window_elapsed(resets_at, now, window) * 100):>3d}%", style="dim")
+def _used_pace(used: float, resets_at: datetime, now: datetime, window: timedelta) -> Text:
+    """``31%/38%``: used share (limit color) / share of the window elapsed (dim), i.e. the
+    usage you'd be at if spending evenly. Fixed 9 cells so bars and countdowns line up."""
+    pace = round(_window_elapsed(resets_at, now, window) * 100)
+    pair = Text()
+    pair.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
+    pair.append("/", style="dim")
+    pair.append(f"{pace}%".ljust(4), style="dim")
+    return pair
 
+
+_NO_READING = " --%/--  "  # same 9 cells as _used_pace
 
 # (5h tail variant, weekly variant) pairs, richest first; None drops that part.
-_LIMIT_LEVELS = ((0, 0), (1, 0), (2, 0), (2, 1), (3, 1), (3, 2), (3, 3), (3, None))
+# 5h: 0 adds the run-out forecast. Week: 0 has a bar, 1 drops it, 2 drops the countdown.
+_LIMIT_LEVELS = ((0, 0), (1, 0), (1, 1), (1, 2), (1, None))
 
 
 def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
-    """Styled text after the 5h percentage, pace arrow, and bar."""
+    """Countdown after the 5h used/pace pair and bar."""
     state = row.state(now)
     if state == "current":
-        reset = row.resets_at.astimezone(now.tzinfo)
         left = format_countdown((row.resets_at - now).total_seconds())
-        base = (
-            f"  resets {reset:%H:%M} · in {left}",
-            f"  resets {reset:%H:%M} · in {left}",
-            f"  resets in {left}",
-            f"  {left}",
-        )[variant]
-        tail = _pace_pct(row.resets_at, now, WINDOW) if variant < 3 and row.used is not None else Text()
-        tail.append(base, style="dim")
+        tail = Text(f"  {left}", style="dim")
         if variant == 0 and row.used is not None:
             eta = pace_runout_seconds(row.used, row.resets_at, now, WINDOW)
             if eta is not None:
@@ -3078,41 +3078,34 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
                 tail.append(f" · out in {format_countdown(eta)}", style=forecast_style)
         return tail
     if state in ("reset", "no_data"):
-        text = ("  reset time unknown", "  reset time unknown", "  unknown", "  unknown")[variant]
-        return Text(text, style="dim")
+        return Text("  reset unknown", style="dim")
     return Text("")
 
 
 def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week  20% ↓ █░░░░░  43%  Sat 13:59 · in 4d 10h``."""
+    """The weekly window after the 5h part: ``  │   20%/43%  █░░░░░  4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
-    tail.append("  │", style="dim")
-    tag = " week " if variant < 2 else " wk "
+    tail.append("  │  ", style="dim")
     if not row.weekly_current(now):
-        tail.append(f"{tag}--%", style="dim")
+        tail.append(_NO_READING.rstrip(), style="dim")
         return tail
-    used = row.weekly_used
-    tail.append(tag, style="dim")
-    tail.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
-    tail.append_text(_session_pace(row, now, weekly=True))
-    left = format_countdown((row.weekly_resets_at - now).total_seconds())
-    if variant < 2:
+    week = timedelta(days=7)
+    tail.append_text(_used_pace(row.weekly_used, row.weekly_resets_at, now, week))
+    if variant == 0:
         tail.append(" ")
-        tail.append_text(limit_bar(used, 6))
-        tail.append_text(_pace_pct(row.weekly_resets_at, now, timedelta(days=7)))
-        reset = row.weekly_resets_at.astimezone(now.tzinfo)
-        tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}", style="dim")
-    elif variant == 2:
-        tail.append(f" {left}", style="dim")
+        tail.append_text(limit_bar(row.weekly_used, 6))
+    if variant < 2:
+        tail.append(f"  {format_countdown((row.weekly_resets_at - now).total_seconds())}", style="dim")
     return tail
 
 
 def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
-    """One line per provider account: used share of the 5-hour window and when it resets,
-    then the weekly window when the provider reports one. Every row uses the same layout
-    so the weekly column lines up; detail is dropped until the widest row fits."""
+    """One line per provider account: used/pace share of the 5-hour window, its bar and
+    time to reset, then the same for the weekly window when the provider reports one.
+    Every row uses the same layout so the columns line up; detail is dropped until the
+    widest row fits."""
     if not rows:
         return [Text("No providers found", style="dim")]
     label_w = min(20, max(len(r.label) for r in rows)) + 2
@@ -3122,16 +3115,14 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
         state = row.state(now)
         if state == "current":
             used = row.used if row.used is not None else 0.0
-            line.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
-            # ↑ red: using quota faster than time passes; ↓ green: slower; → on pace.
-            line.append_text(_session_pace(row, now))
+            line.append_text(_used_pace(used, row.resets_at, now, WINDOW))
             line.append(" ")
             line.append_text(limit_bar(used, 10))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
             # Server-side windows run on their own clock, so don't guess a time or a 0%.
-            line.append(" --%   ", style="dim")
-            line.append("░" * 10, style="dim")
+            line.append(_NO_READING, style="dim")
+            line.append(" " + "░" * 10, style="dim")
         else:
             line.append(row.note or "unavailable", style="dim")
         return line
@@ -3161,6 +3152,7 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
     if lines is None:
         lines = build(_LIMIT_LEVELS[-1])
     for row, line in zip(rows, lines):
+        line.rstrip()
         if row.state(now) == "current":
             stamp = f"  as of {row.observed_at.astimezone(now.tzinfo):%H:%M}"
             if (now - row.observed_at).total_seconds() >= 120 and line.cell_len + len(stamp) <= width:
