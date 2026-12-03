@@ -17,14 +17,17 @@ from t3_telemetry.providers import provider_family
 from t3_telemetry.quota_fit import Headroom, ModelFit, PoolFit
 from t3_telemetry.quota_report import QuotaReport, format_quota_cost, format_quota_tokens
 from t3_telemetry.reasoning_report import ReasoningReport
-from t3_telemetry.screen_common import _fit, provider_tabs_title
+from t3_telemetry.screen_common import _fit
 from t3_telemetry.tui import NavigationState
 from t3_telemetry.ui import (
+    HEADER_SEP,
     PROVIDER_STYLES,
+    ROW_POINTER,
     _PERIOD_COST_STYLE,
     SELECTED_ROW_STYLE,
     boxed,
     format_tokens,
+    header_right_badge,
     magnitude_text,
     renderable_lines,
     section_rule,
@@ -383,7 +386,7 @@ def _window_section_lines(
                 is_expanded = expanded_model_keys is not None and m_key in expanded_model_keys
                 low = model.confidence == "low"
                 rel = _relative_usd(entry.fit, model) if measure == "usd" else model.relative
-                m_line = Text("▶ " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
+                m_line = Text(f"{ROW_POINTER} " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
                 m_line.append(short_model(model.model), style="dim" if low else "bold")
                 if low:
                     m_line.append(" (low)", style="dim")
@@ -391,7 +394,7 @@ def _window_section_lines(
                 m_line.append_text(_relative_text(rel, dimmed=low))
                 fitted_m_line = _fit(m_line, width)
                 if is_selected:
-                    fitted_m_line.stylize(SELECTED_ROW_STYLE)
+                    fitted_m_line.stylize_before(SELECTED_ROW_STYLE)
                 model_line_indices[m_key] = len(lines)
                 lines.append(fitted_m_line)
 
@@ -416,7 +419,7 @@ def _window_section_lines(
                     stats.append_text(eff_cell)
                 fitted_stats = _fit(stats, width)
                 if is_selected:
-                    fitted_stats.stylize(SELECTED_ROW_STYLE)
+                    fitted_stats.stylize_before(SELECTED_ROW_STYLE)
                 lines.append(fitted_stats)
                 if is_expanded:
                     levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
@@ -477,7 +480,7 @@ def _window_section_lines(
             is_selected = selected_model_key is not None and m_key == selected_model_key
             is_expanded = expanded_model_keys is not None and m_key in expanded_model_keys
             low = model.confidence == "low"
-            m_name = Text("▶ " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
+            m_name = Text(f"{ROW_POINTER} " if is_selected else "  ", style="bold cyan" if is_selected else "", no_wrap=True)
             m_name.append(short_model(model.model) if compact_names else model.model, style="dim" if low else "")
             if low:
                 m_name.append(" (low)", style="dim")
@@ -696,26 +699,23 @@ def quota_frame(
     effort: ReasoningReport | None = None,
 ) -> tuple[Text, Panel]:
     """Render the dedicated Quota overview screen."""
-    inner_height = max(1, height - 4)
+    inner_height = max(1, height - 5)
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
 
-    panel_title = provider_tabs_title(nav)
     win_tag = "Quota" if nav.quota_win == "all" else f"Quota ({_WIN_LABELS[nav.quota_win]})"
-    if panel_title.cell_len + len(win_tag) + 3 <= width - 6:
-        panel_title.append("· ", style="dim")
-        panel_title.append(win_tag, style="bold cyan")
-        panel_title.append(" ")
+    panel_title = Text(f" {win_tag} ", style="bold cyan")
 
     body_panel = Panel(
         Group(*_quota_body(report, nav, inner_height, inner_width, today, refreshing=refreshing, limits=limits, effort=effort)),
         title=panel_title,
         title_align="left",
+        border_style="dim",
         box=box.ROUNDED,
         expand=True,
     )
 
-    suffix = f"{today:%a} {today.day} {today:%b}"
+    right = header_right_badge(today, nav.flash_message)
     parts = [Text("t3-top", style="bold cyan"), Text("Quota", style="bold"), Text(_WIN_LABELS.get(nav.quota_win, nav.quota_win), style="cyan")]
     if refreshing:
         parts.append(Text("refreshing…", style="dim"))
@@ -723,14 +723,14 @@ def quota_frame(
         header = Text(no_wrap=True)
         for i, part in enumerate(parts):
             if i:
-                header.append("  ·  ", style="dim")
+                header.append(HEADER_SEP, style="dim")
             header.append_text(part)
-        if header.cell_len + 2 + len(suffix) <= width or len(parts) <= 1:
+        if header.cell_len + 2 + right.cell_len <= width or len(parts) <= 1:
             break
         parts.pop()
-    if header.cell_len + 2 + len(suffix) <= width:
-        header.append(" " * (width - header.cell_len - len(suffix)))
-        header.append(suffix, style="dim")
+    if header.cell_len + 2 + right.cell_len <= width:
+        header.append(" " * (width - header.cell_len - right.cell_len))
+        header.append_text(right)
     else:
         header.truncate(width, overflow="ellipsis")
         header.pad_right(max(0, width - header.cell_len))

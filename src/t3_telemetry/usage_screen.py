@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
-from typing import Sequence
+from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING, Sequence
 
+from rich import box
+from rich.console import Group
+from rich.panel import Panel
 from rich.text import Text
 
 from t3_telemetry.insights import _usd as format_usd
+from t3_telemetry.providers import family_label
 from t3_telemetry.ui import (
     CHART_AQUA,
     CHART_BLUE,
@@ -15,9 +19,11 @@ from t3_telemetry.ui import (
     CHART_ORANGE,
     CHART_VIOLET,
     CHART_YELLOW,
+    HEADER_SEP,
     PROVIDER_STYLES,
     boxed,
     format_tokens,
+    header_right_badge,
     hstack,
     short_model,
 )
@@ -27,8 +33,12 @@ from t3_telemetry.usage import (
     PaceHighlights,
     SpanUsageRow,
     UsageDashboardData,
+    UsageReport,
     WindowSummary,
 )
+
+if TYPE_CHECKING:
+    from t3_telemetry.tui import NavigationState
 
 PROVIDER_GLYPHS: dict[str, str] = {
     "Antigravity": "◆",
@@ -621,3 +631,62 @@ def render_usage_body(
     while len(result) < height:
         result.append(Text(" " * width, no_wrap=True))
     return result, max_scroll
+
+
+def usage_frame(
+    usage: UsageReport | None,
+    nav: NavigationState,
+    height: int,
+    width: int,
+    *,
+    now: datetime | None = None,
+) -> tuple[Text, Panel]:
+    """Render the top-level Usage screen header and bordered dashboard panel."""
+    inner_height = max(1, height - 5)
+    inner_width = max(10, width - 4)
+    today = now or datetime.now().astimezone()
+
+    data = usage.dashboard(days=nav.usage_days, provider=nav.home_provider, now=today) if usage is not None else None
+    lines, max_scroll = render_usage_body(
+        data,
+        inner_height,
+        inner_width,
+        scroll=nav.usage_scroll,
+        loading=usage is None,
+    )
+    nav.usage_max_scroll = max_scroll
+    nav.usage_scroll = max(0, min(nav.usage_scroll, max_scroll))
+
+    parts = [
+        Text("t3-top", style="bold cyan"),
+        Text("Usage", style="bold"),
+        Text(f"Last {nav.usage_days}d", style="cyan"),
+    ]
+    if nav.home_provider != "all":
+        fam = family_label(nav.home_provider)
+        parts.append(Text(fam, style=PROVIDER_STYLES.get(fam, "cyan")))
+
+    right = header_right_badge(today, nav.flash_message)
+    while True:
+        header = Text(no_wrap=True)
+        for i, part in enumerate(parts):
+            if i:
+                header.append(HEADER_SEP, style="dim")
+            header.append_text(part)
+        if header.cell_len + 2 + right.cell_len <= width or len(parts) <= 1:
+            break
+        parts.pop()
+    if header.cell_len + 2 + right.cell_len <= width:
+        header.append(" " * (width - header.cell_len - right.cell_len))
+        header.append_text(right)
+    else:
+        header.truncate(width, overflow="ellipsis")
+        header.pad_right(max(0, width - header.cell_len))
+
+    body_panel = Panel(
+        Group(*lines),
+        border_style="dim",
+        box=box.ROUNDED,
+        expand=True,
+    )
+    return header, body_panel
