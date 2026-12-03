@@ -17,7 +17,7 @@ from rich.text import Text
 from t3_telemetry.cli import _browser_frame
 from t3_telemetry.models import AppThreadRecord
 from t3_telemetry.terminal import PosixTerminalAdapter
-from t3_telemetry.tui import NavigationState, TelemetryBrowser, TerminalAdapter, Viewport
+from t3_telemetry.tui import NavigationState, ScreenState, TelemetryBrowser, TerminalAdapter, Viewport
 
 
 @pytest.fixture(autouse=True)
@@ -260,8 +260,8 @@ def test_list_viewport_row_budget_60x24_select_30th_chat():
 
     # The layout must not overflow 24 lines
     assert len(lines) == 24
-    # The 30th chat must be visible with selection marker ▶
-    assert any("▶" in line and "029" in line for line in lines)
+    # The 30th chat must be visible with selection marker ▎
+    assert any("▎" in line and "029" in line for line in lines)
     # Long titles must be ellipsized to stay on one row
     assert any("…" in line for line in lines)
 
@@ -280,11 +280,10 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     screen1.title = "Root Thread"
     screen1.child_ids = ["child-1", "child-2"]
     screen1.selected_child_id = "child-1"
-    screen1.focus = "activity"
-    screen1.activity_offset = 3
+    screen1.focus = "overview"
 
-    # 2. Tab to switch focus to subagents
-    nav.tab()
+    # 2. Switch focus to subagents
+    nav.toggle_session_tab()
     assert screen1.focus == "subagents"
     nav.move(1)
     assert screen1.selected_child_id == "child-2"
@@ -297,11 +296,10 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     screen2.title = "Child 2"
     screen2.child_ids = ["gc-1"]
     screen2.selected_child_id = "gc-1"
-    screen2.focus = "activity"
-    screen2.activity_offset = 5
+    screen2.focus = "overview"
 
-    # 4. Tab and enter gc-1 -> depth 3
-    nav.tab()
+    # 4. Switch to subagents and enter gc-1 -> depth 3
+    nav.toggle_session_tab()
     assert screen2.focus == "subagents"
     nav.enter()
     assert nav.detail_id == "gc-1"
@@ -316,7 +314,6 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     restored2 = nav.current_screen
     assert restored2.focus == "subagents"
     assert restored2.selected_child_id == "gc-1"
-    assert restored2.activity_offset == 5
 
     # 6. Escape back to depth 1: exact state restored
     nav.escape()
@@ -325,7 +322,6 @@ def test_breadcrumb_parent_child_grandchild_navigation_and_restoration():
     restored1 = nav.current_screen
     assert restored1.focus == "subagents"
     assert restored1.selected_child_id == "child-2"
-    assert restored1.activity_offset == 3
 
     # 7. Escape back to root list: depth 0
     nav.escape()
@@ -379,24 +375,18 @@ def test_disappearance_reconciliation_to_nearest_available_ancestor():
 
 
 def test_logical_scroll_clamping_prevents_overscroll():
-    nav = NavigationState()
-    nav.reconcile(["root-1"])
-    nav.enter()
-    screen = nav.current_screen
-    screen.detail_activity_id = "a1"
-    screen.max_detail_scroll = 5
-    screen.detail_scroll = 0
+    nav = NavigationState(tab="usage", usage_max_scroll=5, usage_scroll=0)
 
     # Overscroll downwards by 20 moves
     for _ in range(20):
         nav.move(1)
 
     # Must be clamped strictly at 5, NOT 20
-    assert screen.detail_scroll == 5
+    assert nav.usage_scroll == 5
 
     # A single Up move immediately decrements to 4
     nav.move(-1)
-    assert screen.detail_scroll == 4
+    assert nav.usage_scroll == 4
 
 
 def test_detail_viewport_row_budget_60x24_with_subagents():
@@ -445,10 +435,10 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     lines = buf.getvalue().splitlines()
 
     assert len(lines) == 24
-    # Immediate subagent must be visible with selection marker ▶ on dedicated tab
-    assert any("▶" in line and "Immediate Subagent" in line for line in lines)
+    # Immediate subagent must be visible with selection marker ▎ on dedicated tab
+    assert any("▎" in line and "Immediate Subagent" in line for line in lines)
     # Border tab has subagents tab active
-    assert any("3 ● Subagents 1" in line for line in lines)
+    assert any("2 ● Subagents 1" in line for line in lines)
 
     # In overview, subagents table is not in body
     nav.current_screen.focus = "overview"
@@ -891,7 +881,7 @@ def _open_overview(node):
     nav = NavigationState()
     nav.reconcile([node.thread_id])
     nav.enter()
-    nav.current_screen.focus = "activity"
+    nav.current_screen.focus = "overview"
     nav.current_screen.child_ids = [c.thread_id for c in node.subagents]
     nav.current_screen.selected_child_id = node.subagents[0].thread_id if node.subagents else None
     return nav
@@ -918,7 +908,7 @@ def test_child_selection_is_visible_after_every_key_across_all_children(height, 
     visible_rows_seen = set()
     for expected in range(1, 6):
         lines = _render_lines(node, nav, height, width)
-        assert any("▶" in line and f"Child {expected}" in line for line in lines), (expected, lines)
+        assert any("▎" in line and f"Child {expected}" in line for line in lines), (expected, lines)
         visible_rows_seen.add(sum(1 for line in lines if "Child " in line and "0.0s" in line))
         browser.handle_key("DOWN")
     # Tall sizes expand the list to show all five rows.
@@ -927,25 +917,7 @@ def test_child_selection_is_visible_after_every_key_across_all_children(height, 
     for expected in range(5, 0, -1):
         browser.handle_key("UP") if expected < 5 else None
         lines = _render_lines(node, nav, height, width)
-        assert any("▶" in line and f"Child {expected}" in line for line in lines)
-
-
-@pytest.mark.parametrize("height,width", [(30, 100), (24, 60)])
-def test_activity_selection_is_visible_and_range_label_tracks_window(height, width):
-    node = _activity_node(n_steps=12, n_children=0)
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    lines = _render_lines(node, nav, height, width)
-    assert any("▶" in line and "tool_12" in line for line in lines)  # defaults to the latest entry
-    assert any("of 12" in line and "Activity" in line for line in lines)
-    for step in range(11, 0, -1):
-        browser.handle_key("k")
-        lines = _render_lines(node, nav, height, width)
-        assert any("▶" in line and f"tool_{step}" in line and f"#{step}" in line for line in lines), step
-    for step in range(2, 13):
-        browser.handle_key("j")
-        lines = _render_lines(node, nav, height, width)
-        assert any("▶" in line and f"tool_{step}" in line for line in lines), step
+        assert any("▎" in line and f"Child {expected}" in line for line in lines)
 
 
 def test_enter_dispatches_strictly_by_focus():
@@ -953,105 +925,15 @@ def test_enter_dispatches_strictly_by_focus():
     nav = _open_overview(node)
     _render_lines(node, nav, 30, 100)
     screen = nav.current_screen
-    assert screen.focus == "activity" and screen.selected_child_id == "c1"
+    assert screen.focus == "overview" and screen.selected_child_id == "c1"
 
-    nav.enter()  # activity focus must not open the selected child
+    nav.enter()  # overview focus must not open the selected child
     assert nav.detail_id == "th" and len(nav.stack) == 1
-    assert screen.detail_activity_id == screen.selected_activity_id
-    nav.enter()  # ordinary activity detail ignores Enter
-    assert len(nav.stack) == 1 and screen.detail_activity_id is not None
-    nav.tab()  # and Tab
-    assert screen.focus == "activity"
-    nav.escape()
-    assert screen.detail_activity_id is None and len(nav.stack) == 1
 
-    nav.tab()
+    nav.toggle_session_tab()
+    assert screen.focus == "subagents"
     nav.enter()
     assert nav.detail_id == "c1" and len(nav.stack) == 2
-
-
-def test_activity_detail_opens_selected_entry_scrolls_and_escape_restores_overview():
-    steps = [_activity_step(i) for i in range(1, 13)]
-    steps[4].tool_calls = [f"long_tool_name_{k}" for k in range(40)]
-    node = _activity_node(steps=steps, n_children=3)
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    screen = nav.current_screen
-    _render_lines(node, nav, 24, 60)
-    browser.handle_key("TAB")
-    browser.handle_key("DOWN")
-    browser.handle_key("TAB")
-    browser.handle_key("TAB")  # back to activity
-    for _ in range(7):
-        browser.handle_key("UP")  # select step 5
-    before = _render_lines(node, nav, 24, 60)
-    saved = (screen.focus, screen.selected_activity_id, screen.activity_offset,
-             screen.selected_child_id, screen.child_scroll)
-
-    browser.handle_key("ENTER")
-    assert len(nav.stack) == 1 and nav.detail_id == "th"
-    lines = _render_lines(node, nav, 24, 60)
-    text = "\n".join(lines)
-    assert "Activity detail" in text and "Model step #5" in text
-    assert "Child 2" not in text
-    assert screen.max_detail_scroll > 0 and screen.detail_scroll == 0
-
-    browser.handle_key("TAB")  # from the action list to page scrolling
-    for _ in range(100):
-        browser.handle_key("j")
-    assert screen.detail_scroll == screen.max_detail_scroll
-    scrolled = "\n".join(_render_lines(node, nav, 24, 60))
-    assert scrolled != text and "Source " in scrolled
-    browser.handle_key("k")
-    assert screen.detail_scroll == screen.max_detail_scroll - 1
-    assert screen.selected_activity_id == saved[1]  # detail scroll never moved list selection
-
-    browser.handle_key("ESC")
-    assert (screen.focus, screen.selected_activity_id, screen.activity_offset,
-            screen.selected_child_id, screen.child_scroll) == saved
-    assert len(nav.stack) == 1 and screen.detail_activity_id is None
-    assert _render_lines(node, nav, 24, 60) == before
-
-
-def test_activity_identity_is_stable_across_updates_and_removal():
-    from t3_telemetry.activity import build_activity_entries
-
-    node = _activity_node(n_steps=5, n_children=0)
-    nav = _open_overview(node)
-    screen = nav.current_screen
-    _render_lines(node, nav, 30, 100)
-    ids = [e.entry_id for e in build_activity_entries(node, 50)]
-    assert len(set(ids)) == 5
-    screen.selected_activity_id = ids[2]
-
-    # New entries and changed values keep the selected ID and do not redirect it
-    node.steps.append(_activity_step(6))
-    node.steps[2].input_tokens = 999
-    _render_lines(node, nav, 30, 100)
-    assert screen.selected_activity_id == ids[2]
-
-    # Window sliding (--max-steps) keeps identity by ID, not position
-    assert build_activity_entries(node, 3)[0].entry_id == ids[3]
-
-    # Removing the selected entry reconciles to the nearest remaining entry
-    del node.steps[2]
-    lines = _render_lines(node, nav, 30, 100)
-    assert screen.selected_activity_id == ids[3]
-    assert any("▶" in line and "tool_4" in line for line in lines)
-
-    # An open detail whose entry disappears closes with a notice instead of crashing
-    nav.enter()
-    assert screen.detail_activity_id == ids[3]
-    del node.steps[2]
-    _render_lines(node, nav, 30, 100)
-    assert screen.detail_activity_id is None
-    assert nav.notice and "no longer available" in nav.notice
-    assert nav.detail_id == "th" and len(nav.stack) == 1  # node identity untouched
-
-    node.steps.clear()
-    lines = _render_lines(node, nav, 30, 100)
-    assert screen.selected_activity_id is None
-    assert any("No recorded activity" in line for line in lines)
 
 
 def test_activity_identity_uses_provider_turn_id_and_agent_not_position():
@@ -1121,275 +1003,17 @@ def test_live_loop_activity_keys_do_not_read_data(monkeypatch):
 
 
 def test_focus_stays_on_overview_when_subagents_disappear():
-    from t3_telemetry.activity import build_activity_entries
-
     node = _activity_node()
     nav = _open_overview(node)
-    nav.sync_activities([e.entry_id for e in build_activity_entries(node, 50)])
-    nav.tab()
-    nav.tab()
-    assert nav.current_screen.focus == "overview"
+    nav.toggle_session_tab()
+    assert nav.current_screen.focus == "subagents"
 
     node.subagents.clear()
     nav.sync_children([c.thread_id for c in node.subagents])
     screen = nav.current_screen
     assert screen.focus == "overview"
-    last = screen.selected_activity_id
-    nav.move(-1)
-    assert screen.selected_activity_id == last
-    nav.tab()
-    nav.enter()
-    assert screen.detail_activity_id == screen.selected_activity_id
-
-
-# --- Recorded context in activity titles and detail screens ---
-
-
-def _detail_text(step, node=None, **kwargs):
-    from t3_telemetry.activity import build_activity_entries
-    from t3_telemetry.models import ThreadTelemetryNode
-    from t3_telemetry.ui import build_activity_detail_lines
-
-    node = node or ThreadTelemetryNode(thread_id="th", title="T", driver="codex",
-                                       provider_instance_id="codex", model="m", steps=[step])
-    entry = build_activity_entries(node)[0]
-    return entry, "\n".join(line.plain for line in build_activity_detail_lines(entry, node, **kwargs))
-
-
-def _span_is_dim(line, needle):
-    """True when the text `needle` in a (possibly boxed) line renders dim."""
-    start = line.plain.index(needle)
-    end = start + len(needle)
-    if line.style == "dim":
-        return True
-    return any(str(span.style) == "dim" and span.start <= start and span.end >= end for span in line.spans)
-
-
-def _box_flat(text):
-    """Box contents joined into one string, with borders stripped, so wrapped text reads contiguously."""
-    return " ".join(line.strip(" │") for line in text.splitlines())
-
-
-def test_recorded_command_gives_title_and_inspectable_details():
-    from t3_telemetry.models import ModelStep, ToolCallDetail
-
-    step = ModelStep(step_index=3, tool_calls=["run_command", "view_file"], tool_details=[
-        ToolCallDetail(name="run_command", fields={"command": "uv run pytest", "cwd": "/repo"}),
-        ToolCallDetail(name="view_file", fields={"path": "src/app.py"}),
-    ])
-    entry, text = _detail_text(step)
-    assert entry.title == "Run command · uv run pytest (+1 more) · #3"
-    assert "[Run] uv run pytest" in text
-    assert "[Read] src/app.py" in text
-    assert "Source " in text
-
-
-def test_name_only_and_undescribed_turn_fallbacks():
-    from t3_telemetry.models import ModelStep
-
-    entry, text = _detail_text(ModelStep(step_index=2, tool_calls=["run_command"]))
-    assert entry.title == "run_command · details unavailable · #2"
-    turn = ModelStep(step_index=4, activity_kind="provider_turn", provider_turn_id="pt", input_tokens=5, thinking_tokens=10)
-    entry, text = _detail_text(turn)
-    assert entry.title == "Provider turn #4 · action details unavailable"
-    assert "No actions recorded for this turn." in text
-    assert "Source " in text
-
-
-def test_control_characters_neutralized_in_title_and_detail():
-    from t3_telemetry.models import ModelStep, RecordedText, ToolCallDetail
-
-    step = ModelStep(step_index=1, tool_calls=["run_command"], tool_details=[
-        ToolCallDetail(name="run_command", fields={"command": "echo \x1b[31mred\nnext\x07"}),
-    ], context_texts=[RecordedText(role="user", text="ok\x1b]0;title\x07\nline2\x9b")])
-    entry, text = _detail_text(step)
-    assert "\x1b" not in entry.title and "\n" not in entry.title
-    assert "\\x1b[31mred next\\x07" in entry.title
-    assert "\x1b" not in text and "\x07" not in text and "\x9b" not in text
-    assert "\\x1b]0;title" in text and "line2" in text
-
-
-def test_truncated_text_is_marked():
-    from t3_telemetry.models import ModelStep, RecordedText, ToolCallDetail
-
-    step = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt",
-                     tool_details=[ToolCallDetail(name="view_file", fields={"path": "a" * 10}, truncated=["path"])],
-                     tool_calls=["view_file"],
-                     context_texts=[RecordedText(role="user", text="long prompt", truncated=True)])
-    entry, text = _detail_text(step)
-    assert entry.title.endswith("aaaaaaaaaa… · #1")
-    assert "(truncated)" in text and "─ Execution Story" in text
-
-
-def test_prompt_section_collapsed_and_expanded_ten_lines():
-    from t3_telemetry.activity import build_activity_entries
-    from t3_telemetry.models import ModelStep, RecordedText, ThreadTelemetryNode
-    from t3_telemetry.ui import build_activity_detail_lines
-
-    prompt_lines = [f"line {i}" for i in range(1, 11)]
-    step = ModelStep(
-        step_index=1,
-        activity_kind="provider_turn",
-        provider_turn_id="pt-1",
-        context_texts=[RecordedText(role="user", text="\n".join(prompt_lines))],
-    )
-    node = ThreadTelemetryNode(thread_id="th", title="T", driver="codex",
-                               provider_instance_id="codex", model="m", steps=[step])
-    entry = build_activity_entries(node)[0]
-
-    # Collapsed rendering (default prompt_expanded=False)
-    lines_collapsed = build_activity_detail_lines(entry, node, prompt_expanded=False)
-    text_collapsed = "\n".join(line.plain for line in lines_collapsed)
-
-    # Section order: header -> Resource & Reasoning -> Tokens -> Execution Story -> Details
-    rr_idx = text_collapsed.index("─ Resource & Reasoning")
-    tokens_idx = text_collapsed.index("─ Tokens")
-    story_idx = text_collapsed.index("─ Execution Story")
-    details_idx = text_collapsed.index("─ Details")
-    assert 0 < rr_idx < tokens_idx < story_idx < details_idx
-
-    assert "  line 1" in text_collapsed
-    assert "  line 2" in text_collapsed
-    assert "  line 3" in text_collapsed
-    assert "  … 7 more lines · P to expand" in text_collapsed
-    assert "  line 4" not in text_collapsed
-    assert "  line 10" not in text_collapsed
-
-    hint_line = next(l for l in lines_collapsed if "more lines" in l.plain)
-    assert _span_is_dim(hint_line, "… 7 more lines · P to expand")
-
-    # Expanded rendering (prompt_expanded=True)
-    lines_expanded = build_activity_detail_lines(entry, node, prompt_expanded=True)
-    text_expanded = "\n".join(line.plain for line in lines_expanded)
-
-    assert 0 < text_expanded.index("─ Resource & Reasoning") < text_expanded.index("─ Tokens") < text_expanded.index("─ Execution Story") < text_expanded.index("─ Details")
-    for i in range(1, 11):
-        assert f"  line {i}" in text_expanded
-    assert "more lines · P to expand" not in text_expanded
-
-
-def test_prompt_section_no_section_without_prompt():
-    from t3_telemetry.models import ModelStep, RecordedText
-
-    # 1. No context_texts
-    step1 = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-1")
-    _, text1 = _detail_text(step1)
-    assert "─ Prompt" not in text1
-    assert "─ Execution Story" in text1 and "─ Details" in text1
-
-    # 2. Empty context_texts
-    step2 = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-2", context_texts=[])
-    _, text2 = _detail_text(step2)
-    assert "─ Prompt" not in text2
-
-    # 3. Only assistant context_texts (no user role)
-    step3 = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-3",
-                      context_texts=[RecordedText(role="assistant", text="assistant reply")])
-    _, text3 = _detail_text(step3)
-    assert "─ Prompt" not in text3
-
-    # 4. User role with empty text
-    step4 = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-4",
-                      context_texts=[RecordedText(role="user", text="")])
-    _, text4 = _detail_text(step4)
-    assert "─ Prompt" not in text4
-
-
-def test_prompt_section_truncation_collapsed_and_expanded():
-    from t3_telemetry.activity import build_activity_entries
-    from t3_telemetry.models import ModelStep, RecordedText, ThreadTelemetryNode
-    from t3_telemetry.ui import build_activity_detail_lines
-
-    # Collapsed with truncated=True and <= 3 lines
-    short_step = ModelStep(
-        step_index=1,
-        activity_kind="provider_turn",
-        provider_turn_id="pt-1",
-        context_texts=[RecordedText(role="user", text="short prompt 1\nshort prompt 2", truncated=True)],
-    )
-    node_short = ThreadTelemetryNode(thread_id="th", title="T", driver="codex", provider_instance_id="codex", model="m", steps=[short_step])
-    entry_short = build_activity_entries(node_short)[0]
-    lines_short_col = build_activity_detail_lines(entry_short, node_short, prompt_expanded=False)
-    text_short_col = "\n".join(l.plain for l in lines_short_col)
-    assert "  short prompt 1" in text_short_col
-    assert "  short prompt 2" in text_short_col
-    assert "  … (truncated)" in text_short_col
-    assert "more lines · P to expand" not in text_short_col
-    trunc_line = next(l for l in lines_short_col if "(truncated)" in l.plain)
-    assert _span_is_dim(trunc_line, "… (truncated)")
-
-    # Expanded with truncated=True and 10 lines
-    long_lines = [f"line {i}" for i in range(1, 11)]
-    long_step = ModelStep(
-        step_index=1,
-        activity_kind="provider_turn",
-        provider_turn_id="pt-2",
-        context_texts=[RecordedText(role="user", text="\n".join(long_lines), truncated=True)],
-    )
-    node_long = ThreadTelemetryNode(thread_id="th", title="T", driver="codex", provider_instance_id="codex", model="m", steps=[long_step])
-    entry_long = build_activity_entries(node_long)[0]
-    lines_long_exp = build_activity_detail_lines(entry_long, node_long, prompt_expanded=True)
-    text_long_exp = "\n".join(l.plain for l in lines_long_exp)
-    for i in range(1, 11):
-        assert f"  line {i}" in text_long_exp
-    assert "  … (truncated)" in text_long_exp
-    assert "more lines · P to expand" not in text_long_exp
-    trunc_line_exp = next(l for l in lines_long_exp if "(truncated)" in l.plain)
-    assert _span_is_dim(trunc_line_exp, "… (truncated)")
-
-
-def test_prompt_section_picks_first_user_role():
-    from t3_telemetry.models import ModelStep, RecordedText
-
-    step = ModelStep(
-        step_index=1,
-        activity_kind="provider_turn",
-        provider_turn_id="pt-1",
-        context_texts=[
-            RecordedText(role="system", text="system prompt"),
-            RecordedText(role="user", text="first user prompt"),
-            RecordedText(role="assistant", text="assistant reply"),
-            RecordedText(role="user", text="second user prompt"),
-        ],
-    )
-    _, text = _detail_text(step)
-    assert "  first user prompt" in text
-    assert "system prompt" not in text
-    assert "second user prompt" not in text
-
-
-def test_provider_turn_prompt_title_and_usage_labels():
-    from t3_telemetry.models import ModelStep, RecordedText
-
-    turn = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt", status="running",
-                     usage_status="unavailable", usage_provenance="unavailable",
-                     context_texts=[RecordedText(role="user", text="Fix the\nbug")])
-    entry, text = _detail_text(turn)
-    assert entry.title == "Prompt · Fix the bug · #1"
-    assert entry.total_tokens is None and "usage unavailable" in text
-    zero = ModelStep(step_index=2, activity_kind="provider_turn", provider_turn_id="pz")
-    entry, text = _detail_text(zero)
-    assert entry.total_tokens == 0
-    assert next(line for line in text.splitlines() if line.strip(" │").startswith("Total")).strip(" │").split() == ["Total", "0"]
-    fb = ModelStep(step_index=3, activity_kind="provider_turn", provider_turn_id="pf", input_tokens=9,
-                   usage_provenance="cumulative_fallback")
-    entry, text = _detail_text(fb)
-    assert entry.usage_provenance == "cumulative_fallback" and "cumulative thread usage fallback" in text
-
-
-def test_activity_tokens_cell_marks_approximate_totals():
-    from t3_telemetry.models import ModelStep
-    from t3_telemetry.ui import activity_tokens_cell
-
-    def cell(**kw):
-        step = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt", status="completed",
-                         input_tokens=1000, **kw)
-        return activity_tokens_cell(_detail_text(step)[0])
-
-    assert not cell(usage_status="complete", usage_provenance="exact").endswith("~")
-    assert cell(usage_status="complete", usage_provenance="cumulative_fallback").endswith("~")
-    assert cell(usage_status="partial", usage_provenance="exact").endswith("~")
-    assert cell(usage_status="unavailable", usage_provenance="unavailable") == "—"
+    nav.toggle_session_tab()
+    assert screen.focus == "overview"
 
 
 def _launch_node():
@@ -1408,60 +1032,6 @@ def _launch_node():
     return node
 
 
-def _select(nav, browser, entry_id):
-    screen = nav.current_screen
-    while screen.selected_activity_id != entry_id:
-        before = screen.selected_activity_id
-        browser.handle_key("UP")
-        assert screen.selected_activity_id != before, entry_id
-
-
-def test_launch_detail_opens_child_and_escape_restores_detail_then_parent():
-    node = _launch_node()
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    lines = _render_lines(node, nav, 30, 100)
-    text = "\n".join(lines)
-    assert "Subagent launched · review the diff" in text and "Undated · Subagent launched · lost child" in text
-    parent = nav.current_screen
-    launch_id = "th|launch:subagent:s1"
-    assert parent.activity_ids.index(launch_id) == 2  # after step 1 (10:00), before step 2 (10:01)
-    _select(nav, browser, launch_id)
-    saved = (parent.selected_activity_id, parent.activity_offset, parent.focus)
-
-    browser.handle_key("ENTER")
-    detail = "\n".join(_render_lines(node, nav, 30, 100))
-    for expected in ("Subagent launch", "review the diff", "Child thread: c2", "2026-11-03T10:00:30Z",
-                     "running", "not applicable", "Open subagent", "Source A, Source B"):
-        assert expected in detail, expected
-
-    browser.handle_key("ENTER")  # Open subagent
-    assert [s.node_id for s in nav.stack] == ["th", "c2"]
-    child = node.subagents[1]
-    child_text = "\n".join(_render_lines(child, nav, 30, 100))
-    assert "Child 2" in child_text and "tool_1" not in child_text  # parent steps never leak into the child
-
-    browser.handle_key("ESC")
-    assert [s.node_id for s in nav.stack] == ["th"] and parent.detail_activity_id == launch_id
-    assert "review the diff" in "\n".join(_render_lines(node, nav, 30, 100))
-    browser.handle_key("ESC")
-    assert parent.detail_activity_id is None
-    assert (parent.selected_activity_id, parent.activity_offset, parent.focus) == saved
-
-
-def test_launch_without_child_telemetry_is_inspectable_but_not_openable():
-    node = _launch_node()
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    _render_lines(node, nav, 30, 100)
-    _select(nav, browser, "th|launch:subagent:s9")
-    browser.handle_key("ENTER")
-    text = "\n".join(_render_lines(node, nav, 30, 100))
-    assert "launch time not recorded" in text and "Child telemetry not found" in text
-    browser.handle_key("ENTER")
-    assert len(nav.stack) == 1 and nav.current_screen.detail_activity_id == "th|launch:subagent:s9"
-
-
 def test_launch_status_change_repaints_and_launch_rows_show_no_tokens():
     from t3_telemetry.activity import build_activity_entries
     from t3_telemetry.ui import activity_tokens_cell
@@ -1474,7 +1044,7 @@ def test_launch_status_change_repaints_and_launch_rows_show_no_tokens():
     assert node.to_dict() != before  # the repaint signature serializes the node
 
 
-def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
+def test_shift_tab_decodes_and_toggles_session_focus_without_leaving_session():
     master, slave = pty.openpty()
     class Stream:
         def fileno(self):
@@ -1492,14 +1062,10 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
         browser.handle_key(key)
         assert nav.current_screen.focus == "subagents"
         browser.handle_key(key)
-        assert nav.current_screen.focus == "activity"
-        browser.handle_key(key)
         assert nav.current_screen.focus == "overview"
         assert nav.detail_id == node.thread_id
-        # Tab goes forward: overview -> activity
         browser.handle_key("TAB")
-        assert nav.current_screen.focus == "activity"
-        # Shift-Tab goes reverse: activity -> overview
+        assert nav.current_screen.focus == "subagents"
         browser.handle_key(key)
         assert nav.current_screen.focus == "overview"
     finally:
@@ -1508,20 +1074,15 @@ def test_shift_tab_decodes_and_reverses_focus_without_leaving_overview():
         os.close(slave)
 
 
-def test_list_ranges_and_focus_are_in_section_rules():
+def test_subagents_range_and_box_rules():
     node = _activity_node(n_children=12)
     nav = _open_overview(node)
-    for focus in ("activity", "subagents"):
-        nav.current_screen.focus = focus
-        lines = _render_lines(node, nav, 24, 60)
-        labels = ("Activity",) if focus == "activity" else ("Subagents",)
-        for label in labels:
-            rules = [i for i, line in enumerate(lines) if label in line and "of 12" in line]
-            assert len(rules) == 1
-            rule = lines[rules[0]]
-            assert "─" in rule
-            # Column names sit on the line directly under the box border.
-            assert "Total" in lines[rules[0] + 1] and "Time" in lines[rules[0] + 1]
+    nav.current_screen.focus = "subagents"
+    lines = _render_lines(node, nav, 24, 60)
+    rules = [i for i, line in enumerate(lines) if "Subagents" in line and "of 12" in line]
+    assert len(rules) == 1
+    assert "─" in lines[rules[0]]
+    assert "Total" in lines[rules[0] + 1] and "Time" in lines[rules[0] + 1]
 
 
 def test_every_overview_section_uses_a_box():
@@ -1543,611 +1104,13 @@ def test_subagent_table_shows_total_tokens_not_in_out():
     nav.inspector = False
     lines = _render_lines(node, nav, 30, 120)
     header = next(line for line in lines if "Total" in line and "Steps" in line)
-    # The shared usage order: Mix, Total, then each kind; never a combined In column.
     assert header.index("Mix") < header.index("Total") < header.index("Uncached")
     assert " In " not in header
-
-
-def test_focus_switch_preserves_table_capacity_and_section_rules():
-    node = _activity_node(n_steps=40, n_children=40)
-    nav = _open_overview(node)
-    for height, width in ((24, 60), (30, 80), (40, 120), (55, 140)):
-        ranges = []
-        for focus in ("activity", "subagents", "activity"):
-            nav.current_screen.focus = focus
-            lines = _render_lines(node, nav, height, width)
-            headers = [i for i, line in enumerate(lines) if "of 40" in line]
-            assert len(headers) == 1
-            ranges.append([" ".join(lines[i].replace("▌", "─").split()) for i in headers])
-            for i in headers:
-                assert "───" in lines[i] and "Time" in lines[i + 1]
-        # Ignore the focus marker, which replaces the rule's first dash.
-        assert ranges[0] == ranges[2]
-
-
-def test_activity_tab_full_height_and_tab_strip():
-    node = _activity_node(n_steps=20, n_children=5)
-    nav = _open_overview(node)
-    nav.inspector = False
-    # 1. On Activity tab at height 30, activity list fills body and shows 1–20 of 20
-    nav.current_screen.focus = "activity"
-    lines_act = _render_lines(node, nav, 30, 100)
-    text_act = "\n".join(lines_act)
-    assert "1–20 of 20" in text_act
-    tab_strip_act = next(line for line in lines_act if "Overview" in line and "Activity 20" in line)
-    assert "2 ● Activity 20" in tab_strip_act
-
-    # 2. On Overview tab, tab strip text appears with Overview active
-    nav.current_screen.focus = "overview"
-    lines_ov = _render_lines(node, nav, 30, 100)
-    tab_strip_ov = next(line for line in lines_ov if "Overview" in line and "Activity 20" in line)
-    assert "1 ● Overview" in tab_strip_ov
-    text_ov = "\n".join(lines_ov)
-    assert "Usage" in text_ov
-    assert "Context" in text_ov
-    assert "Subagents" in text_ov
-    assert "Activity" in text_ov
-
-
-def test_w_s_move_selection_and_scroll_activity_details():
-    node = _activity_node()
-    for step in node.steps:
-        step.tool_calls = [f"tool_{step.step_index}_{k}" for k in range(3)]
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    _render_lines(node, nav, 15, 60)
-    original = nav.current_screen.selected_activity_id
-    browser.handle_key("w")
-    assert nav.current_screen.selected_activity_id != original
-    browser.handle_key("s")
-    assert nav.current_screen.selected_activity_id == original
-    browser.handle_key("ENTER")
-    _render_lines(node, nav, 15, 60)
-    screen = nav.current_screen
-    assert screen.max_detail_scroll > 0
-    # Unified scrolling: W/S vertically scrolls the detail page directly
-    assert screen.detail_item_count > 1
-    page_scroll = screen.detail_scroll
-    browser.handle_key("s")
-    assert screen.detail_scroll == page_scroll + 1
-    browser.handle_key("w")
-    assert screen.detail_scroll == page_scroll
-    # Tab toggles prompt expansion
-    assert screen.detail_prompt_expanded is False
-    browser.handle_key("TAB")
-    assert screen.detail_prompt_expanded is True
-    browser.handle_key("TAB")
-    assert screen.detail_prompt_expanded is False
-
-
-def test_e_opens_selection_and_ordinary_detail_ignores_e():
-    node = _activity_node()
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    _render_lines(node, nav, 24, 60)
-    selected = nav.current_screen.selected_activity_id
-    browser.handle_key("e")
-    assert nav.current_screen.detail_activity_id == selected
-    browser.handle_key("E")
-    assert len(nav.stack) == 1
-    assert nav.current_screen.detail_activity_id == selected
-
-
-def test_p_toggles_prompt_on_and_off_in_activity_detail():
-    node = _activity_node()
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    _render_lines(node, nav, 24, 60)
-    browser.handle_key("ENTER")
-    screen = nav.current_screen
-    assert screen.detail_activity_id is not None
-    assert screen.detail_prompt_expanded is False
-
-    browser.handle_key("p")
-    assert screen.detail_prompt_expanded is True
-    browser.handle_key("p")
-    assert screen.detail_prompt_expanded is False
-    browser.handle_key("P")
-    assert screen.detail_prompt_expanded is True
-
-
-def test_p_noop_on_activity_list_and_launch_details():
-    # 1. Activity list: p does nothing
-    node = _activity_node()
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    _render_lines(node, nav, 24, 60)
-    screen = nav.current_screen
-    assert screen.detail_activity_id is None
-    assert screen.detail_prompt_expanded is False
-    browser.handle_key("p")
-    assert screen.detail_prompt_expanded is False
-    browser.handle_key("P")
-    assert screen.detail_prompt_expanded is False
-
-    # 2. Launch details: p does nothing
-    node_launch = _launch_node()
-    nav_launch = _open_overview(node_launch)
-    browser_launch = TelemetryBrowser(TerminalAdapter(), navigation=nav_launch)
-    _render_lines(node_launch, nav_launch, 30, 100)
-    launch_id = "th|launch:subagent:s1"
-    _select(nav_launch, browser_launch, launch_id)
-    browser_launch.handle_key("ENTER")
-    launch_screen = nav_launch.current_screen
-    assert launch_screen.detail_activity_id == launch_id
-    assert launch_id in launch_screen.activity_targets
-    assert launch_screen.detail_prompt_expanded is False
-    browser_launch.handle_key("p")
-    assert launch_screen.detail_prompt_expanded is False
-    browser_launch.handle_key("P")
-    assert launch_screen.detail_prompt_expanded is False
-
-
-def test_p_resets_after_escape_and_reentering():
-    node = _activity_node()
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    _render_lines(node, nav, 24, 60)
-    browser.handle_key("ENTER")
-    screen = nav.current_screen
-    assert screen.detail_prompt_expanded is False
-
-    browser.handle_key("p")
-    assert screen.detail_prompt_expanded is True
-
-    browser.handle_key("ESC")
-    assert screen.detail_activity_id is None
-    assert screen.detail_prompt_expanded is False
-
-    browser.handle_key("ENTER")
-    assert screen.detail_activity_id is not None
-    assert screen.detail_prompt_expanded is False
-
-
-def test_footer_line_shows_p_prompt_in_activity_detail_only():
-    node = _activity_node()
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    lines = _render_lines(node, nav, 24, 80)
-    assert "Tab prompt" not in lines[-1]
-
-    browser.handle_key("ENTER")
-    lines = _render_lines(node, nav, 24, 80)
-    assert "W/S scroll  E/Enter payload  Tab prompt" in lines[-1]
-    browser.handle_key("TAB")
-    lines = _render_lines(node, nav, 24, 80)
-    assert "W/S scroll  E/Enter payload  Tab prompt" in lines[-1]
-
-
-def test_detail_token_split_context_and_reply_filter():
-    from t3_telemetry.models import ModelStep, RecordedText
-
-    step = ModelStep(step_index=1, activity_kind="provider_turn", input_tokens=6,
-                     cache_read_tokens=241250, cache_creation_tokens=943,
-                     output_tokens=907, thinking_tokens=249,
-                     context_texts=[RecordedText(role="assistant", text="secret reply")])
-    _, text = _detail_text(step)
-    for value in ("Cache hit", "241,250", "99.2%", "Uncached", "943", "Total", "243,106"):
-        assert value in text
-    assert "Context at end" not in text
-    assert "secret reply" not in text and "Recorded reply" not in text
-    step.context_used_tokens = 100
-    step.context_max_tokens = 1000
-    _, text = _detail_text(step)
-    assert "Context at end" not in text
-
-
-def test_detail_view_claude_turn_with_mixed_timeline():
-    from t3_telemetry.models import ModelStep, TurnItem
-
-    items = [
-        TurnItem(kind="run", text="uv run pytest", started_at="2026-11-04T10:00:00Z", duration_seconds=1.5),
-        TurnItem(kind="edit", text="src/ui.py", started_at="2026-11-04T10:00:02Z", duration_seconds=0.8),
-        TurnItem(kind="search", text="find pattern", started_at="2026-11-04T10:00:03Z", duration_seconds=0.2),
-        TurnItem(kind="tool", text="inspect", started_at="2026-11-04T10:00:04Z", duration_seconds=0.5),
-        TurnItem(kind="subagent", text="reviewer", started_at="2026-11-04T10:00:05Z", duration_seconds=3.0),
-        TurnItem(kind="think", started_at="2026-11-04T10:00:08Z", duration_seconds=2.0),
-        TurnItem(kind="error", text="timeout", started_at="2026-11-04T10:00:10Z", duration_seconds=0.1),
-        TurnItem(kind="compact", text="context", started_at="2026-11-04T10:00:11Z", duration_seconds=0.0),
-        TurnItem(kind="run", text="git status", started_at="2026-11-04T10:00:12Z", status="running", duration_seconds=0.0),
-    ]
-    step = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-1", timeline=items)
-    entry, text = _detail_text(step)
-
-    assert "─ Execution Story" in text
-    assert "2 commands · 1 edit · 1 tool · 1 search · 1 subagent · 1 thinking · 1 error · 1 compaction" in _box_flat(text)
-    assert "[Run] uv run pytest" in text
-    assert "1.5s" in text
-    assert "[Edit] src/ui.py" in text
-    assert "0.8s" in text
-    assert "[Search] find pattern" in text
-    assert "0.2s" in text
-    assert "[Tool] inspect" in text
-    assert "0.5s" in text
-    assert "[Task] reviewer" in text
-    assert "3.0s" in text
-    assert "[Think]" in text
-    assert "2.0s" in text
-    assert "[Error] timeout" in text
-    assert "0.1s" in text
-    assert "[Compact] context" in text
-    assert "[Run] git status (running)" in text
-
-
-def test_detail_view_lists_every_item_without_a_view():
-    from t3_telemetry.models import ModelStep, TurnItem
-    from t3_telemetry.ui import _actions_lines
-
-    items = [
-        TurnItem(kind="run", text=f"command_{i}", started_at=f"2026-11-04T10:{i:02d}:00Z", duration_seconds=1.0)
-        for i in range(35)
-    ]
-    step = ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-1", timeline=items)
-    lines = _actions_lines(step, width=80)
-    assert len(lines) == 36
-    assert "35 commands" in lines[0].plain
-    assert "command_34" in lines[-1].plain
-
-
-def _long_timeline_step():
-    from t3_telemetry.models import ModelStep, TurnItem
-
-    long_text = "pytest " + " ".join(f"tests/test_module_{i}.py" for i in range(30))
-    items = [
-        TurnItem(kind="run", text=(long_text if i == 20 else f"command_{i}"),
-                 started_at=f"2026-11-04T10:{i:02d}:00Z", duration_seconds=1.0)
-        for i in range(35)
-    ]
-    return ModelStep(step_index=1, activity_kind="provider_turn", provider_turn_id="pt-1", timeline=items), long_text
-
-
-def test_action_window_scrolls_and_truncates_selected_rows_like_the_rest():
-    from t3_telemetry.ui import ActionsView, SELECTED_ROW_STYLE, _actions_lines
-
-    step, _ = _long_timeline_step()
-    view = ActionsView(selected=0, rows=8)
-    lines = _actions_lines(step, width=60, view=view)
-    assert view.count == 35 and view.scroll == 0
-    assert view.range_label == "1–8 of 35"
-    assert len(lines) == 9  # summary + 8 rows
-    assert all(line.cell_len <= 60 for line in lines)
-
-    view = ActionsView(selected=25, scroll=0, rows=8)
-    lines = _actions_lines(step, width=60, view=view)
-    assert view.scroll == 18 and view.range_label == "19–26 of 35"
-    row20 = next(line for line in lines if "pytest tests/test_module" in line.plain)
-    assert row20.plain.rstrip().endswith("1.0s") and "…" in row20.plain
-    # A clear gutter separates the cut-off text from the duration column.
-    assert row20.plain.index("…") <= 60 - len("1.0s") - 4 - 1
-
-    # Selecting the long row keeps it on one identically truncated line, highlighted.
-    view = ActionsView(selected=20, scroll=18, rows=8)
-    selected = _actions_lines(step, width=60, view=view)
-    assert len(selected) == 9 and view.selected_height == 1
-    sel = selected[view.selected_line]
-    assert sel.plain.startswith("▶ ") and sel.plain[2:] == row20.plain[2:]
-    assert any(span.style == SELECTED_ROW_STYLE for span in sel.spans)
-
-    view = ActionsView(selected=20, scroll=18, rows=8, focused=False)
-    lines = _actions_lines(step, width=60, view=view)
-    assert not any(span.style == SELECTED_ROW_STYLE for line in lines for span in line.spans)
-
-
-def test_action_detail_page_shows_full_command_and_tool_fields():
-    from t3_telemetry.models import ModelStep, ToolCallDetail
-    from t3_telemetry.ui import build_action_detail_lines
-
-    step, long_text = _long_timeline_step()
-    lines = build_action_detail_lines(step, 20, width=60)
-    plain = "\n".join(line.plain for line in lines)
-    assert lines[0].plain.startswith("run · completed · 1.0s")
-    assert "─ Command ─" in plain and long_text in plain
-    assert build_action_detail_lines(step, 35, width=60) is None
-
-    tool_step = ModelStep(step_index=1, activity_kind="model_step", tool_calls=["run_command"], tool_details=[
-        ToolCallDetail(name="run_command", fields={"command": "cargo test --all", "cwd": "/repo"}, truncated=["command"]),
-    ])
-    plain = "\n".join(line.plain for line in build_action_detail_lines(tool_step, 0, width=60))
-    assert "─ Command ─" in plain and "cargo test --all" in plain
-    assert "─ Working dir ─" in plain and "/repo" in plain
-    assert "cut at the retention limit" in plain
-
-
-def test_enter_opens_action_page_and_escape_returns_to_the_same_row():
-    from t3_telemetry.models import ThreadTelemetryNode
-
-    step, long_text = _long_timeline_step()
-    node = ThreadTelemetryNode(thread_id="th", title="Parent", driver="claude", provider_instance_id="x",
-                               model="m", status="idle", steps=[step])
-    nav = _open_overview(node)
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-    _render_lines(node, nav, 24, 60)
-    browser.handle_key("ENTER")  # open the activity detail
-    _render_lines(node, nav, 24, 60)
-    screen = nav.current_screen
-    while screen.detail_item < 20:
-        browser.handle_key("s")
-    assert screen.detail_item == 20
-
-    browser.handle_key("ENTER")
-    assert screen.action_open
-    page = "\n".join(_render_lines(node, nav, 24, 60))
-    assert "Action detail · 21 of 35" in page and "tests/test_module_1.py" in page
-    assert "W/S scroll  Esc back" in page
-    for _ in range(50):
-        browser.handle_key("s")
-    assert screen.action_scroll == screen.max_action_scroll
-    assert screen.detail_item == 20  # scrolling the page never moves the selection
-
-    browser.handle_key("ESC")
-    assert not screen.action_open and screen.detail_activity_id is not None
-    assert screen.detail_item == 20
-    browser.handle_key("ESC")
-    assert screen.detail_activity_id is None
-
-
-def test_detail_view_antigravity_step_with_thinking_and_two_tools():
-    from t3_telemetry.models import ModelStep, ToolCallDetail
-    from t3_telemetry.ui import _actions_lines
-
-    step = ModelStep(
-        step_index=1,
-        activity_kind="model_step",
-        thinking_tokens=1500,
-        tool_calls=["run_command", "view_file"],
-        tool_details=[
-            ToolCallDetail(name="run_command", fields={"command": "cargo test"}),
-            ToolCallDetail(name="view_file", fields={"path": "src/main.rs"}),
-        ],
-    )
-    entry, text = _detail_text(step)
-    lines = _actions_lines(step, width=80)
-
-    assert len(lines) == 3
-    assert lines[0].plain == "1 Run command · 1 Read file"
-    assert lines[1].plain == "[Run] cargo test"
-    assert lines[2].plain == "[Read] src/main.rs"
-
-    assert "1 Run command · 1 Read file" in text
-    assert "[Think]" not in text
-    assert "[Run] cargo test" in text
-    assert "[Read] src/main.rs" in text
-
-
-def test_detail_view_timeline_row_formatting_and_gotchas():
-    from t3_telemetry.models import ModelStep, TurnItem
-    from t3_telemetry.ui import _actions_lines, _timeline_item_line
-
-    # 1. Neutralize control chars and newlines in item text
-    item_escape = TurnItem(
-        kind="run",
-        text="echo \x1b[31mred\nnewline\x07",
-        started_at="2026-11-04T10:00:00Z",
-        duration_seconds=1.2,
-    )
-    line_esc = _timeline_item_line(item_escape, width=80)
-    assert "\x1b" not in line_esc.plain and "\n" not in line_esc.plain
-    assert "\\x1b[31mred newline\\x07" in line_esc.plain
-
-    # 2. Truncated item text gets marked with …
-    item_trunc = TurnItem(
-        kind="edit",
-        text="src/very/long/path/to/some/nested/file.py",
-        truncated=True,
-        started_at="2026-11-04T10:00:00Z",
-        duration_seconds=0.5,
-    )
-    line_trunc = _timeline_item_line(item_trunc, width=80)
-    assert "file.py…" in line_trunc.plain
-
-    # 3. Text elided to fit narrow width before right-aligned duration
-    item_long = TurnItem(
-        kind="run",
-        text="a" * 100,
-        started_at="2026-11-04T10:00:00Z",
-        duration_seconds=2.5,
-    )
-    line_narrow = _timeline_item_line(item_long, width=50)
-    assert len(line_narrow.plain) == 50
-    assert line_narrow.plain.endswith("2.5s")
-    assert "…" in line_narrow.plain
-    item_long.text = "界" * 100
-    line_wide_chars = _timeline_item_line(item_long, width=50)
-    assert line_wide_chars.cell_len == 50
-    assert line_wide_chars.plain.endswith("2.5s")
-    assert "…" in line_wide_chars.plain
-
-    # 4. Running tag in yellow for both text items and think items
-    item_running_run = TurnItem(kind="run", text="cargo build", status="running", duration_seconds=0.0)
-    line_rr = _timeline_item_line(item_running_run, width=60)
-    assert "(running)" in line_rr.plain
-    assert any(span.style == "yellow" for span in line_rr.spans)
-
-    item_running_think = TurnItem(kind="think", status="running", duration_seconds=0.0)
-    line_rt = _timeline_item_line(item_running_think, width=60)
-    assert "(running)" in line_rt.plain
-    assert any(span.style == "yellow" for span in line_rt.spans)
-
-    # 5. Nothing recorded for empty step
-    empty_step = ModelStep(step_index=1, activity_kind="model_step")
-    empty_lines = _actions_lines(empty_step, width=80)
-    assert len(empty_lines) == 1
-    assert empty_lines[0].plain == "No actions recorded for this turn."
-    assert empty_lines[0].style == "dim"
-
-
-def test_usage_navigation_round_trip():
-    nav = NavigationState(home_focus="usage")
-    nav.move(1)
-    nav.enter()
-    assert nav.period == "week"
-    nav.sync_top(["first", "second"])
-    nav.move(1)
-    nav.enter()
-    assert nav.detail_id == "second"
-    nav.escape()
-    assert nav.period == "week"
-    assert nav.selected_top_id == "second"
-    nav.escape()
-    assert nav.period is None
-    assert nav.home_focus == "usage"
-    assert nav.selected_period == "week"
-
-
-def test_usage_navigation_clamps_and_tabs():
-    nav = NavigationState(home_focus="usage")
-    nav.move(-10)
-    assert nav.selected_period == "today"
-    nav.move(10)
-    assert nav.selected_period == "lifetime"
-    nav.tab()
-    assert nav.home_focus == "threads"
-    nav.tab()
-    nav.enter()
-    nav.tab()
-    nav.tab()
-    assert nav.home_focus == "usage"
-    nav.enter()
-    assert not nav.stack
-    nav.sync_top(["a", "b"])
-    nav.move(-10)
-    assert nav.selected_top_id == "a"
-    nav.move(10)
-    assert nav.selected_top_id == "b"
-
-
-def test_sync_top_preserves_selection_and_nearest_index():
-    nav = NavigationState()
-    nav.sync_top(["a", "b", "c"])
-    nav.selected_top_id = "b"
-    nav.sync_top(["c", "a", "b"])
-    assert nav.selected_top_id == "b"
-    nav.sync_top(["c", "a"])
-    assert nav.selected_top_id == "a"
-    nav.sync_top([])
-    assert nav.selected_top_id is None
-    nav.sync_top(["x"])
-    assert nav.selected_top_id == "x"
-
-
-def test_reconcile_missing_period_thread_preserves_period():
-    nav = NavigationState(period="week")
-    nav.sync_top(["a"])
-    nav.enter()
-    nav.reconcile([])
-    assert not nav.stack
-    assert nav.period == "week"
-    assert nav.selected_top_id == "a"
 
 
 class _EmptyUsageCache:
     def get(self, *args, **kwargs):
         return None
-
-
-def test_period_live_flow_and_frame_size(monkeypatch):
-    from datetime import datetime, timezone
-    from types import SimpleNamespace
-    from t3_telemetry import cli
-    from t3_telemetry.usage import ThreadUsage, TokenBreakdown, build_store_usage_report
-    from t3_telemetry.store import TelemetryStore
-
-    now = datetime(2026, 11, 4, tzinfo=timezone.utc)
-    report = build_store_usage_report(TelemetryStore(":memory:"), now)
-    report.periods["month"].stats.add("claude-sonnet-4-5", now, 1000, 2000, 300, 400, True)
-    for period in report.periods.values():
-        period.threads.append(ThreadUsage("th", "Parent", "idle", ["Codex"], TokenBreakdown(input_tokens=100)))
-    class FakeCache:
-        def get(self, *args, **kwargs):
-            return report
-    root = SimpleNamespace(active_provider_thread_id=None, thread_id="th", title="Parent", model="m", parent_thread_id=None, deleted_at=None, updated_at="", created_at=None)
-    snapshot = SimpleNamespace(provider_turns_by_thread={}, subagents_by_parent={}, provider_threads={}, threads={"th": root}, get_provider_thread=lambda _: None)
-    monkeypatch.setattr(cli, "read_t3_state", lambda _: snapshot)
-    monkeypatch.setattr(cli, "build_thread_node", lambda *a, **kw: _activity_node())
-    capture = CaptureLive()
-    tick = iter(range(1000))
-    args = build_parser().parse_args(["--no-store", "--interval", "1000"])
-    assert run_live_loop(args, _adapter=ScriptedAdapter(["TAB", "DOWN", "ENTER", "ENTER", "ESC", "ESC"]), _clock=lambda: next(tick) / 1000, _max_iterations=5, _live_cls=lambda **kw: capture, _usage_cache=FakeCache()) == 0
-    def render(frame, width=80, height=24):
-        output = io.StringIO()
-        Console(file=output, width=width, height=height, force_terminal=True, color_system=None).print(frame)
-        return output.getvalue()
-    frames = [render(frame) for frame in capture.updates]
-    assert any("This week" in f and "Providers & models" in f and "Top threads" in f for f in frames)
-    assert any("This week ›" in f for f in frames)
-    assert "Top threads" in frames[-2] and "1 ● All" in frames[-1]
-    for width, height in [(60, 24), (120, 40)]:
-        nav = NavigationState(period="month")
-        frame = cli._browser_frame([], None, nav, height, width, usage=report, now=now)
-        output = render(frame, width, height)
-        assert len(output.splitlines()) == height
-        assert "Breakdown" in output and "Top threads" in output
-        assert "█" in output
-        if width == 120:
-            assert "Cache hit 2.0k" in output and "Hit % 61%" in output
-        nav.measure = "usd"
-        output = render(cli._browser_frame([], None, nav, height, width, usage=report, now=now), width, height)
-        assert "est. $" in output and "Top threads" in output
-
-    # At the 60-column minimum, the widest provider row keeps every token value intact.
-    big = TokenBreakdown(input_tokens=8_980_000, cache_read_tokens=217_530_000, cache_creation_tokens=2_670_000, output_tokens=1_910_000)
-    report.periods["month"].stats.add("gemini-2-5-pro", now, 8_980_000, 217_530_000, 2_670_000, 1_910_000, False, family="Antigravity")
-    report.periods["month"].by_provider = {"Antigravity": big}
-    frame = cli._browser_frame([], None, NavigationState(period="month"), 24, 60, usage=report, now=now)
-    row = next(line for line in render(frame, 60, 24).splitlines() if "Antigravity" in line and "231.1M" in line)
-    assert "…" not in row and "231.1M" in row
-
-
-def test_period_provider_model_table_expansion_and_top_threads_budget():
-    from datetime import datetime, timezone
-    from t3_telemetry import cli
-    from t3_telemetry.usage import ThreadUsage, TokenBreakdown, build_store_usage_report
-    from t3_telemetry.store import TelemetryStore
-
-    now = datetime(2026, 11, 4, tzinfo=timezone.utc)
-    report = build_store_usage_report(TelemetryStore(":memory:"), now)
-    p = report.periods["month"]
-    p.stats.add("claude-sonnet-4-5", now, 1000, 2000, 300, 400, False, family="Claude", thinking=25)
-    p.stats.add("claude-haiku-3-5", now, 500, 1000, 100, 200, False, family="Claude")
-    p.stats.add("o3", now, 2000, 3000, 400, 500, False, family="Codex", thinking=15)
-    p.by_provider = {
-        "Claude": TokenBreakdown(1500, 3000, 400, 600),
-        "Codex": TokenBreakdown(2000, 3000, 400, 500),
-    }
-    for i in range(10):
-        p.threads.append(ThreadUsage(f"t{i}", f"Thread {i}", "idle", ["Claude"], TokenBreakdown(input_tokens=100 * (10 - i))))
-
-    def render(frame, width, height):
-        output = io.StringIO()
-        Console(file=output, width=width, height=height, force_terminal=True, color_system=None).print(frame)
-        return output.getvalue()
-
-    nav = NavigationState(period="month")
-    collapsed = render(cli._browser_frame([], None, nav, 40, 120, usage=report, now=now), 120, 40)
-    assert "▸ Claude · 2 models" in collapsed and "claude-sonnet-4-5" not in collapsed
-    assert "M/F models" in collapsed
-    nav.models_expanded = True
-    frame40 = cli._browser_frame([], None, nav, 40, 120, usage=report, now=now)
-    out40 = render(frame40, 120, 40)
-    assert len(out40.splitlines()) == 40
-    assert "Providers & models" in out40
-    assert "├ claude-sonnet-4-5" in out40
-    assert "└ claude-haiku-3-5" in out40
-    assert "Codex · o3" in out40
-    for col in ("Cache hit", "Cache write", "Uncached", "Output", "Total", "Hit %"):
-        assert col in out40
-    assert "Thinking" not in out40
-
-    frame24 = cli._browser_frame([], None, nav, 24, 80, usage=report, now=now)
-    out24 = render(frame24, 80, 24)
-    assert len(out24.splitlines()) == 24
-    assert "Providers & models" in out24
-    assert "▸ Claude · 2 models" in out24  # no room to expand at this height
-    assert "Codex · o3" in out24
-    assert "Thinking" not in out24
-    thread_rows = [l for l in out24.splitlines() if "Thread " in l]
-    assert len(thread_rows) >= 3
-
 
 
 def test_idle_home_does_not_repaint_on_unchanged_polls(monkeypatch):
@@ -2163,7 +1126,7 @@ def test_idle_home_does_not_repaint_on_unchanged_polls(monkeypatch):
     assert len(capture.updates) == 1
 
 
-def test_home_polish_empty_list_naive_clock_and_single_today_date():
+def test_home_polish_empty_list_and_header_date():
     from datetime import datetime, timezone
     from t3_telemetry.usage import build_store_usage_report
     from t3_telemetry.store import TelemetryStore
@@ -2175,8 +1138,7 @@ def test_home_polish_empty_list_naive_clock_and_single_today_date():
     Console(file=buf, width=80, height=24, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
     assert "No chats found" in output
-    today = next(line for line in output.splitlines() if "Today " in line and "Nov" in line)
-    assert "Nov 04" in today and "–" not in today
+    assert "Wed 4 Nov" in output.splitlines()[0]
 
 
 @pytest.mark.parametrize("width,height", [(60, 24), (120, 40)])
@@ -2194,40 +1156,11 @@ def test_home_sections(width, height):
     Console(file=buf, width=width, height=height, force_terminal=True, color_system=None).print(frame)
     output = buf.getvalue()
     assert len(output.splitlines()) == height
-    for text in ("Today", "This week", "This month", "Lifetime", "Chats", "● T3 0", "All 0"):
+    for text in ("1 ● Overview", "2 Usage", "3 Quota", "Chats", "● T3 0", "All 0"):
         assert text in output
-    if height >= 40:
+    if height >= 24:
         assert "Limits" in output
     assert "Live" not in output
-
-
-def test_period_top_threads_align_columns():
-    from datetime import datetime, timezone
-    from t3_telemetry.usage import ThreadUsage, TokenBreakdown, build_store_usage_report
-    from t3_telemetry.store import TelemetryStore
-
-    now = datetime(2026, 11, 4, 12, tzinfo=timezone.utc)
-    report = build_store_usage_report(TelemetryStore(":memory:"), now)
-    report.periods["week"].threads = [
-        ThreadUsage("a", "Alpha", "idle", ["Codex", "Antigravity"], TokenBreakdown(input_tokens=139_210_000)),
-        ThreadUsage("b", "A much longer thread title that must be cut", "idle", ["Claude"], TokenBreakdown(input_tokens=45_370_000)),
-    ]
-    nav = NavigationState(period="week")
-    nav.sync_top(["a", "b"])
-    for width in (60, 120):
-        frame = _browser_frame([], None, nav, 30, width, usage=report, now=now)
-        buf = io.StringIO()
-        Console(file=buf, width=width, height=30, force_terminal=True, color_system=None).print(frame)
-        rows = [line for line in buf.getvalue().splitlines() if "139.2M" in line or "45.4M" in line]
-        assert len(rows) == 2
-        assert rows[0].index("Codex") == rows[1].index("Claude")
-        assert rows[0].index("139.2M") + len("139.2M") == rows[1].index("45.4M") + len("45.4M")
-
-
-def test_period_session_row_opens_detail():
-    nav = NavigationState(period="today", selected_top_id="session:codex:abc")
-    nav.enter()
-    assert [s.node_id for s in nav.stack] == ["session:codex:abc"]
 
 
 def test_store_workers_are_nonblocking_and_join_before_close(tmp_path, monkeypatch):
@@ -2285,37 +1218,13 @@ def test_store_workers_are_nonblocking_and_join_before_close(tmp_path, monkeypat
 
 
 def test_models_toggle_key_handling():
-    browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"))
+    nav = NavigationState(stack=[ScreenState(node_id="p1", focus="overview")])
+    browser = TelemetryBrowser(TerminalAdapter(), nav)
     assert browser.navigation.models_expanded is False
     browser.handle_key("m")
     assert browser.navigation.models_expanded is True
     browser.handle_key("M")
     assert browser.navigation.models_expanded is False
-
-
-def test_f_is_an_alias_for_m():
-    from datetime import datetime, timezone
-    from t3_telemetry.tui import ScreenState
-    from t3_telemetry.usage import period_window
-
-    session = TelemetryBrowser(TerminalAdapter(), NavigationState())
-    session.navigation.stack = [ScreenState(node_id="p1", focus="overview")]
-    session.handle_key("f")
-    assert session.navigation.models_expanded is True
-    session.handle_key("F")
-    assert session.navigation.models_expanded is False
-
-    nav = NavigationState(period="week")
-    nav.sync_period_models([("claude", "opus"), ("codex", "gpt")], period_window("week", datetime.now(timezone.utc)))
-    period = TelemetryBrowser(TerminalAdapter(), nav)
-    period.handle_key("F")
-    assert nav.period_focus == "models" and nav.models_expanded
-    period.handle_key("M")
-    assert nav.period_focus == "threads" and not nav.models_expanded
-
-    quota = TelemetryBrowser(TerminalAdapter(), NavigationState(quota_view=True))
-    quota.handle_key("f")
-    assert quota.navigation.quota_expanded is True
 
 
 def test_m_on_home_leaves_models_collapsed():
@@ -2330,7 +1239,7 @@ def test_measure_toggle_key_handling():
     browser = TelemetryBrowser(TerminalAdapter())
     assert browser.navigation.measure == "tokens"
 
-    # $ toggles on home screen
+    # $ toggles on overview screen
     browser.handle_key("$")
     assert browser.navigation.measure == "usd"
     browser.handle_key("$")
@@ -2342,50 +1251,20 @@ def test_measure_toggle_key_handling():
     browser.handle_key("C")
     assert browser.navigation.measure == "tokens"
 
-    # $ toggles on period screen
-    browser.navigation.period = "week"
+    # $ toggles on quota screen
+    browser.navigation.select_tab("quota")
     browser.handle_key("$")
     assert browser.navigation.measure == "usd"
     browser.handle_key("$")
     assert browser.navigation.measure == "tokens"
 
-    # $ toggles in detail view (with stack)
+    # $ toggles in session detail view (with stack)
     from t3_telemetry.tui import ScreenState
     browser.navigation.stack = [ScreenState(node_id="th-1")]
     browser.handle_key("$")
     assert browser.navigation.measure == "usd"
     browser.handle_key("c")
     assert browser.navigation.measure == "tokens"
-
-
-def test_graph_split_key_handling():
-    browser = TelemetryBrowser(TerminalAdapter())
-    assert browser.navigation.graph_split == "provider"
-
-    # On home screen (period is None), g and G are no-ops
-    browser.handle_key("g")
-    assert browser.navigation.graph_split == "provider"
-    browser.handle_key("G")
-    assert browser.navigation.graph_split == "provider"
-
-    # On period screen with empty stack, g and G toggle graph_split
-    browser.navigation.period = "week"
-    browser.handle_key("g")
-    assert browser.navigation.graph_split == "scope"
-    browser.handle_key("g")
-    assert browser.navigation.graph_split == "provider"
-    browser.handle_key("G")
-    assert browser.navigation.graph_split == "scope"
-    browser.handle_key("G")
-    assert browser.navigation.graph_split == "provider"
-
-    # In thread detail opened from period screen (stack not empty), g is a no-op
-    from t3_telemetry.tui import ScreenState
-    browser.navigation.stack = [ScreenState(node_id="th-top")]
-    browser.handle_key("g")
-    assert browser.navigation.graph_split == "provider"
-    browser.handle_key("G")
-    assert browser.navigation.graph_split == "provider"
 
 
 def test_measure_toggle_repaints_in_live_loop(monkeypatch):
@@ -2402,41 +1281,24 @@ def test_measure_toggle_repaints_in_live_loop(monkeypatch):
     assert len(capture.updates) == 2
 
 
-def test_footer_line_cost_and_split():
+def test_footer_line_session_and_routes():
     from t3_telemetry.cli import _footer_line
     from t3_telemetry.models import ThreadTelemetryNode
     from t3_telemetry.tui import ScreenState
 
-    # Period screen with empty stack
-    nav = NavigationState(period="week")
-    assert _footer_line(nav, None, 140).plain == "Tab models  W/S move  A/D period  V rolling  $ cost  [/] dates  E/Enter open  T now  M/F models  G split  1-4 provider  Esc home  q quit"
-    nav.measure = "usd"
-    assert _footer_line(nav, None, 140).plain == "Tab models  W/S move  A/D period  V rolling  $ tokens  [/] dates  E/Enter open  T now  M/F models  G split  1-4 provider  Esc home  q quit"
-    # Home offers the toggle too.
-    assert _footer_line(NavigationState(), None, 100).plain == "Tab usage  W/S move  A/D tab  E/Enter open  I inspector  $ cost  5 quota  1-4 provider  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "↑↓ move  Enter open  t T3/All  I inspector  $ cost  ? keys  q quit"
 
-    # Overview screens: with subagents, focus == "overview"
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
     parent = ThreadTelemetryNode(thread_id="p1", title="Parent", driver="codex", provider_instance_id="codex", model="m", subagents=[child])
-    nav_detail = NavigationState()
-    nav_detail.stack = [ScreenState(node_id="p1", focus="overview")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab activity  $ cost  M/F models  Esc back  q quit"
+    nav_detail = NavigationState(stack=[ScreenState(node_id="p1", focus="overview")])
+    assert _footer_line(nav_detail, parent, 100).plain == "Tab subagents  M models  $ cost  Esc back  ? keys  q quit"
 
-    # Overview screens: with subagents, focus == "activity"
-    nav_detail.stack = [ScreenState(node_id="p1", focus="activity")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I inspector  $ cost  Esc back  q quit"
-    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab subagents  W/S move  E/Enter details  I inspector  $ cost  Esc back  q quit"
-
-    # Overview screens: with subagents, focus == "subagents"
     nav_detail.stack = [ScreenState(node_id="p1", focus="subagents")]
-    assert _footer_line(nav_detail, parent, 100).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I inspector  $ cost  Esc back  q quit"
-    assert _footer_line(nav_detail, parent, 120).plain == "1-3 tab  Tab overview  W/S move  E/Enter open subagent  I inspector  $ cost  Esc back  q quit"
+    assert _footer_line(nav_detail, parent, 100).plain == "Tab overview  ↑↓ move  Enter open  I inspector  $ cost  Esc back  ? keys  q quit"
 
-    # Overview screens: without subagents
     lone = ThreadTelemetryNode(thread_id="l1", title="Lone", driver="codex", provider_instance_id="codex", model="m")
-    nav_lone = NavigationState()
-    nav_lone.stack = [ScreenState(node_id="l1")]
-    assert _footer_line(nav_lone, lone, 100).plain == "1-2 tab  Tab activity  $ cost  M/F models  Esc back  q quit"
+    nav_lone = NavigationState(stack=[ScreenState(node_id="l1")])
+    assert _footer_line(nav_lone, lone, 100).plain == "M models  $ cost  Esc back  ? keys  q quit"
 
 
 def _priced_tree():
@@ -2457,7 +1319,7 @@ def _priced_tree():
     return agent("root1", "Root chat", 1_000_000, [child])
 
 
-def test_dollar_toggle_reaches_overview_subagents_and_activity():
+def test_dollar_toggle_reaches_overview_and_subagents():
     from t3_telemetry.tui import ScreenState
 
     root = _priced_tree()
@@ -2472,11 +1334,6 @@ def test_dollar_toggle_reaches_overview_subagents_and_activity():
     nav.current_screen.focus = "subagents"
     text_sub = "\n".join(_render_lines(root, nav, 40, 120))
     assert "$2.00" in text_sub and "of 1 · est. $" in text_sub
-
-    # On activity tab, activity row shows root spend
-    nav.current_screen.focus = "activity"
-    text_act = "\n".join(_render_lines(root, nav, 40, 120))
-    assert "$4.00" in text_act  # the root's own activity row
 
     nav.measure = "tokens"
     text_tokens = "\n".join(_render_lines(root, nav, 40, 120))
@@ -2510,7 +1367,7 @@ def test_chat_list_shows_lifetime_totals_in_active_measure():
         buf = io.StringIO()
         frame = _browser_frame([record], None, nav, 30, 100, usage=usage, now=usage.generated_at)
         Console(file=buf, width=100, height=30, color_system=None).print(frame)
-        return [line for line in buf.getvalue().splitlines() if "▶ Root chat" in line]
+        return [line for line in buf.getvalue().splitlines() if "▎ Root chat" in line]
 
     assert render("tokens")[0].rstrip(" │").endswith("1.50M")
     assert render("usd")[0].rstrip(" │").endswith("$6.00")
@@ -2530,10 +1387,9 @@ def test_chats_pointer_stays_but_highlight_only_when_focused():
     nav.selected_id = "th-1"
     focused = _root_list_rows(home_chats([root]), nav, 5, 60, None, True)
     unfocused = _root_list_rows(home_chats([root]), nav, 5, 60, None, False)
-    assert "▶ Only chat" in focused[0].plain
-    # The pointer stays (dim) so the selection is visible from the Usage section.
-    assert "▶ Only chat" in unfocused[0].plain
-    assert not any("bright_yellow" in str(span.style) for span in unfocused[0].spans)
+    assert "▎ Only chat" in focused[0].plain
+    assert "▎ Only chat" in unfocused[0].plain
+    assert not any("on #262626" in str(span.style) for span in unfocused[0].spans)
 
 
 def test_root_list_shows_syncing_for_missing_usage():
@@ -2548,61 +1404,14 @@ def test_root_list_shows_syncing_for_missing_usage():
     assert "syncing…" in _root_list_rows(home_chats([root]), NavigationState(), 5, 60, None, True)[0].plain
 
 
-def test_session_tabs_without_children_and_activity_escape():
-    nav = NavigationState()
-    nav.reconcile(["root"])
-    nav.enter()
-    screen = nav.current_screen
-    assert screen.focus == "overview"
-    nav.tab()
-    assert screen.focus == "activity"
-    nav.sync_activities(["entry"])
-    nav.enter()
-    assert screen.detail_activity_id == "entry"
-    nav.escape()
-    assert screen.focus == "activity"
-    nav.tab()
-    assert screen.focus == "overview"
-    nav.sync_children(["child"])
-    nav.tab()
-    assert screen.focus == "activity"
-    nav.tab()
-    assert screen.focus == "subagents"
-    nav.enter()
-    assert nav.detail_id == "child"
-
-
-def test_detail_token_rows_and_step_pricing():
-    from t3_telemetry.models import ModelStep
-    from t3_telemetry.usage import step_usd
-
-    step = ModelStep(step_index=1, activity_kind="provider_turn", model="claude-opus-5-5", provider="claude", input_tokens=49, cache_read_tokens=241250, cache_creation_tokens=900, output_tokens=907, thinking_tokens=207, response_tokens=700)
-    _, text = _detail_text(step)
-    for value in ("Claude", "Cache hit", "241,250", "99.2%", "Cache write", "900", "0.4%", "Uncached", "49", "Output", "907"):
-        assert value in text
-    assert "Thinking" not in text and "Response" not in text
-    cost = step_usd(step.model, step)
-    assert abs(sum(round(getattr(cost, kind), 2) for kind in ("cache_read", "cache_write", "input", "output")) - cost.total) <= 0.02
-    for kind in ("cache_read", "cache_write", "input", "output"):
-        assert f"${getattr(cost, kind):.2f}" in text
-    step.cache_creation_tokens = 0
-    step.thinking_tokens = 0
-    _, text = _detail_text(step)
-    assert "Cache write" in text and "Output" in text
-    assert "Thinking" not in text and "Response" not in text
-
-
 def test_home_chat_navigation():
     nav = NavigationState()
     nav.reconcile(["t3-a", "t3-b"])
     nav.move(1)
     nav.enter()
     assert nav.detail_id == "t3-b"
-    # T3 reconciliation leaves an outside chat opened from a period screen alone.
-    nav.stack.clear()
-    nav.period = "today"
-    nav.selected_top_id = "session:codex:abc"
-    nav.enter()
+    # T3 reconciliation leaves an opened outside session alone.
+    nav.stack = [ScreenState(node_id="session:codex:abc")]
     nav.reconcile(["t3-a"])
     assert nav.detail_id == "session:codex:abc"
 
@@ -2644,14 +1453,10 @@ def test_home_lists_outside_chats_with_origin_and_lifetime(tmp_path):
     nav.home_chat_scope = "all"
     out = render(nav)
     assert "Terminal refactor" in out
-    assert "10.8M" in next(line for line in out.splitlines() if "Lifetime" in line)
     nav.home_provider = "claude"
     out = render(nav)
-    assert "10.5M" in next(line for line in out.splitlines() if "Lifetime" in line)
+    assert "Terminal refactor" in out
     assert "cx-1" not in out
-    assert "…" in next(line for line in render(nav, usage=None).splitlines() if "Lifetime" in line)
-    wide = render(nav, width=120)
-    assert all(label in wide for label in ("Today", "This week", "This month", "Lifetime"))
 
 
 def test_live_loop_opens_outside_chat_from_home(tmp_path: Path):
@@ -2676,7 +1481,8 @@ def test_live_loop_opens_outside_chat_from_home(tmp_path: Path):
 
     args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--no-store", "--t3-dir", str(tmp_path), "--interval", "0.01"])
     capture = CaptureLive()
-    adapter = ScriptedAdapter([None, "d", "ENTER", "TAB", "TAB", "ENTER", "q"])
+    # 't' switches Overview Chats to All origins, ENTER opens the outside chat, TAB switches to Subagents, ENTER opens subagent
+    adapter = ScriptedAdapter([None, "t", "ENTER", "TAB", "ENTER", "q"])
     run_live_loop(args, _adapter=adapter, _max_iterations=20, _live_cls=lambda **kw: capture,
                   _usage_cache=UsageCache(reader=lambda *_: report))
 
@@ -2692,7 +1498,7 @@ def test_live_loop_opens_outside_chat_from_home(tmp_path: Path):
     assert any("Explore code" in f for f in frames)
 
 
-def test_session_three_tab_cycling_and_subagent_navigation():
+def test_session_two_tab_cycling_and_subagent_navigation():
     nav = NavigationState()
     nav.reconcile(["root"])
     nav.enter()
@@ -2701,40 +1507,22 @@ def test_session_three_tab_cycling_and_subagent_navigation():
     assert screen.focus == "overview"
     assert screen.child_ids == []
 
-    # 1. Two-tab cycling without subagents: overview <-> activity
-    nav.tab()
-    assert screen.focus == "activity"
-    nav.tab()
-    assert screen.focus == "overview"
-    nav.tab()
-    assert screen.focus == "activity"
-    nav.tab()
+    # 1. Without subagents: tab is a no-op (stays on overview)
+    nav.toggle_session_tab()
     assert screen.focus == "overview"
 
-    # 2. Three-tab cycling with subagents: overview -> activity -> subagents -> overview
+    # 2. With subagents: overview <-> subagents
     nav.sync_children(["c1", "c2", "c3"])
     assert screen.child_ids == ["c1", "c2", "c3"]
     assert screen.selected_child_id == "c1"
     assert screen.focus == "overview"
 
-    nav.tab()
-    assert screen.focus == "activity"
-    nav.tab()
+    nav.toggle_session_tab()
     assert screen.focus == "subagents"
     assert screen.selected_child_id == "c1"
-    nav.tab()
+    nav.toggle_session_tab()
     assert screen.focus == "overview"
-    nav.tab()
-    assert screen.focus == "activity"
-    nav.tab()
-    assert screen.focus == "subagents"
-
-    # Reverse cycling: subagents -> activity -> overview -> subagents
-    nav.tab(reverse=True)
-    assert screen.focus == "activity"
-    nav.tab(reverse=True)
-    assert screen.focus == "overview"
-    nav.tab(reverse=True)
+    nav.toggle_session_tab("subagents")
     assert screen.focus == "subagents"
 
     # 3. Move cursor on subagents tab
@@ -2768,21 +1556,7 @@ def test_session_three_tab_cycling_and_subagent_navigation():
     assert restored_parent.selected_child_id == "c2"
     assert restored_parent.child_scroll == 5
 
-    # 6. Escape from child activity also restores parent subagents focus without corrupting child_scroll
-    nav.enter()
-    assert len(nav.stack) == 2
-    child_screen = nav.current_screen
-    nav.tab()
-    assert child_screen.focus == "activity"
-    nav.escape()
-    assert len(nav.stack) == 1
-    assert nav.detail_id == "root"
-    restored_parent = nav.current_screen
-    assert restored_parent.focus == "subagents"
-    assert restored_parent.selected_child_id == "c2"
-    assert restored_parent.child_scroll == 5
-
-    # 7. Multi-level subagent drill-down and restoration
+    # 6. Multi-level subagent drill-down and restoration
     nav.enter()
     child_screen = nav.current_screen
     child_screen.child_ids = ["gc1"]
@@ -2793,7 +1567,6 @@ def test_session_three_tab_cycling_and_subagent_navigation():
     assert len(nav.stack) == 3
     assert nav.detail_id == "gc1"
 
-    # Escape back to child
     nav.escape()
     assert len(nav.stack) == 2
     assert nav.detail_id == "c2"
@@ -2801,7 +1574,6 @@ def test_session_three_tab_cycling_and_subagent_navigation():
     assert nav.current_screen.selected_child_id == "gc1"
     assert nav.current_screen.child_scroll == 2
 
-    # Escape back to root
     nav.escape()
     assert len(nav.stack) == 1
     assert nav.detail_id == "root"
@@ -2815,8 +1587,7 @@ def test_subagents_tab_returns_to_overview_when_last_child_disappears():
     nav.reconcile(["root"])
     nav.enter()
     nav.sync_children(["child"])
-    nav.tab()
-    nav.tab()
+    nav.toggle_session_tab()
     screen = nav.current_screen
     assert screen.focus == "subagents"
     screen.child_scroll = 4
@@ -2826,33 +1597,39 @@ def test_subagents_tab_returns_to_overview_when_last_child_disappears():
     assert screen.child_scroll == 0
     nav.enter()
     assert nav.detail_id == "root"
-    nav.tab()
-    assert screen.focus == "activity"
-    nav.tab()
+    nav.toggle_session_tab()
     assert screen.focus == "overview"
 
 
-def test_home_provider_keys_switch_tab():
+def test_home_provider_cycling_with_f_and_F():
     from types import SimpleNamespace
     nav = NavigationState()
     roots = [SimpleNamespace(thread_id=p, default_provider=p) for p in ("claude", "codex", "antigravity")]
     nav.reconcile_roots(roots)
     browser = TelemetryBrowser(TerminalAdapter(), nav)
-    for key, provider in (("2", "claude"), ("3", "codex"), ("4", "antigravity"), ("1", "all")):
+    for provider in ("claude", "codex", "antigravity", "all"):
         nav.list_scroll = 10
-        browser.handle_key(key)
+        browser.handle_key("f")
         assert nav.home_provider == provider
+        assert nav.flash_message == f"Provider: {provider.capitalize()}"
         assert nav.selected_id == ("claude" if provider == "all" else provider)
         assert nav.list_scroll == 0
-        nav.move(1)
-        assert nav.selected_id in nav.ids
-    nav.enter()
-    browser.handle_key("4")
-    assert nav.home_provider == "all"
-    nav.escape()
-    nav.period = "today"
-    browser.handle_key("4")
+    browser.handle_key("F")
     assert nav.home_provider == "antigravity"
+    # f inside session does not change top-level provider
+    nav.enter()
+    browser.handle_key("f")
+    assert nav.home_provider == "antigravity"
+    nav.escape()
+    # f works on Usage and Quota tabs too
+    browser.handle_key("2")
+    assert nav.route == "usage"
+    browser.handle_key("f")
+    assert nav.home_provider == "all"
+    browser.handle_key("3")
+    assert nav.route == "quota"
+    browser.handle_key("f")
+    assert nav.home_provider == "claude"
 
 
 def test_session_overview_context_graph_fills_spare_height():
@@ -2871,44 +1648,6 @@ def test_session_overview_context_graph_fills_spare_height():
     # Graph height absorbs spare height
     assert graph_lines > 50
     assert pm_idx >= 70
-
-
-def test_tab_reverse_direction_on_overview_activity_subagents():
-    node = _activity_node()
-    nav = _open_overview(node)
-    nav.current_screen.focus = "overview"
-    browser = TelemetryBrowser(TerminalAdapter(), navigation=nav)
-
-    # 3 tabs with children: overview <-> activity <-> subagents
-    # Forward: overview -> activity -> subagents -> overview
-    browser.handle_key("TAB")
-    assert nav.current_screen.focus == "activity"
-    browser.handle_key("TAB")
-    assert nav.current_screen.focus == "subagents"
-    browser.handle_key("TAB")
-    assert nav.current_screen.focus == "overview"
-
-    # Reverse: overview -> subagents -> activity -> overview
-    browser.handle_key("SHIFT_TAB")
-    assert nav.current_screen.focus == "subagents"
-    browser.handle_key("SHIFT_TAB")
-    assert nav.current_screen.focus == "activity"
-    browser.handle_key("SHIFT_TAB")
-    assert nav.current_screen.focus == "overview"
-
-    # Tab and Shift-Tab are exact opposites
-    browser.handle_key("TAB")
-    assert nav.current_screen.focus == "activity"
-    browser.handle_key("SHIFT_TAB")
-    assert nav.current_screen.focus == "overview"
-
-    # Without children (2 tabs: overview <-> activity)
-    nav.current_screen.child_ids = []
-    nav.current_screen.focus = "overview"
-    browser.handle_key("SHIFT_TAB")
-    assert nav.current_screen.focus == "activity"
-    browser.handle_key("SHIFT_TAB")
-    assert nav.current_screen.focus == "overview"
 
 
 def test_home_chats_merge_sources_and_map_real_providers():
@@ -3037,8 +1776,8 @@ def test_home_provider_tab_selects_outside_chat():
     nav.reconcile_roots([], external=external)
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
-    # Pressing '2' switches to the "claude" provider tab
-    browser.handle_key("2")
+    # Pressing 'f' cycles to the "claude" provider filter
+    browser.handle_key("f")
     assert nav.home_provider == "claude"
     assert nav.selected_id == "session:claude:cli-123"
 
@@ -3058,228 +1797,109 @@ def test_navigation_state_inspector_toggle():
     assert nav.inspector is True
 
 
-def test_home_usage_period_navigation_and_clamping():
-    nav = NavigationState(home_focus="usage")
+def test_flat_router_tabs_providers_usage_windows_help_and_escape():
+    nav = NavigationState()
+    nav.ids = ["chat1", "chat2"]
+    nav.selected_id = "chat1"
     browser = TelemetryBrowser(TerminalAdapter(), nav)
 
-    assert nav.selected_period == "today"
-
-    # Clamping at left end: today
-    for key in ("LEFT", "a", "A", "h"):
-        browser.handle_key(key)
-        assert nav.selected_period == "today"
-
-    # Moving right: today -> week -> month -> lifetime
-    browser.handle_key("RIGHT")
-    assert nav.selected_period == "week"
-    browser.handle_key("d")
-    assert nav.selected_period == "month"
-    browser.handle_key("d")
-    assert nav.selected_period == "lifetime"
-
-    # Clamping at right end: lifetime
-    for key in ("RIGHT", "d", "D"):
-        browser.handle_key(key)
-        assert nav.selected_period == "lifetime"
-
-    # Moving left: lifetime -> month -> week -> today
-    browser.handle_key("LEFT")
-    assert nav.selected_period == "month"
-    browser.handle_key("LEFT")
-    assert nav.selected_period == "week"
-    browser.handle_key("a")
-    assert nav.selected_period == "today"
-    browser.handle_key("A")
-    assert nav.selected_period == "today"
-    browser.handle_key("h")
-    assert nav.selected_period == "today"
-
-
-def test_home_inspector_toggle_keys():
-    nav = NavigationState(home_focus="usage")
-    browser = TelemetryBrowser(TerminalAdapter(), nav)
-
-    assert nav.inspector is True
-    browser.handle_key("i")
-    assert nav.inspector is False
-    browser.handle_key("I")
-    assert nav.inspector is True
-
-    # Also toggles when chats are focused on Home
-    nav.home_focus = "threads"
-    browser.handle_key("i")
-    assert nav.inspector is False
-    browser.handle_key("I")
-    assert nav.inspector is True
-
-
-def test_home_chats_focus_period_keys_switch_chat_scope_tab():
-    nav = NavigationState(home_focus="threads")
-    nav.ids = ["chat1", "chat2", "chat3"]
-    nav.selected_id = "chat2"
-    browser = TelemetryBrowser(TerminalAdapter(), nav)
-
-    assert nav.home_chat_scope == "t3"
-    for i, key in enumerate(("LEFT", "a", "A", "h", "RIGHT", "d", "D", "l"), 1):
-        browser.handle_key(key)
-        assert nav.selected_period == "today"
-        assert nav.home_chat_scope == ("all" if i % 2 == 1 else "t3")
-        assert nav.selected_id == "chat2"
-
-
-def test_period_keys_are_noop_outside_home_and_period_inspector_is_noop():
-    from t3_telemetry.tui import ScreenState
-
-    # 1. In a session (stack not empty)
-    nav_session = NavigationState()
-    nav_session.stack = [ScreenState(node_id="session:s1")]
-    browser_session = TelemetryBrowser(TerminalAdapter(), nav_session)
-
-    assert nav_session.inspector is True
-    for key in ("a", "A", "d", "D", "h", "l", "LEFT", "RIGHT"):
-        handled = browser_session.handle_key(key)
-        assert handled is True
-        assert nav_session.inspector is True
-        assert nav_session.selected_period == "today"
-
-    # 2. In a period screen (period is not None), inspector keys are no-ops
-    nav_period = NavigationState(period="week")
-    browser_period = TelemetryBrowser(TerminalAdapter(), nav_period)
-
-    assert nav_period.inspector is True
-    for key in ("i", "I"):
-        handled = browser_period.handle_key(key)
-        assert handled is True
-        assert nav_period.inspector is True
-        assert nav_period.period == "week"
-
-
-def test_period_offset_navigation_and_clamping():
-    from datetime import datetime, timezone
-    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)
-    browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"), clock=lambda: NOW)
-    nav = browser.navigation
-
-    # [ twice gives offset -2
-    browser.handle_key("[")
-    assert nav.period_offset == -1
-    browser.handle_key("[")
-    assert nav.period_offset == -2
-
-    # ] three times clamps to 0
-    browser.handle_key("]")
-    assert nav.period_offset == -1
-    browser.handle_key("]")
-    assert nav.period_offset == 0
-    browser.handle_key("]")
-    assert nav.period_offset == 0
-
-    # With sync_period_bounds({"week": -1}), [ twice stops at -1
-    nav.sync_period_bounds({"week": -1})
-    browser.handle_key("[")
-    assert nav.period_offset == -1
-    browser.handle_key("[")
-    assert nav.period_offset == -1
-
-    # sync_period_bounds re-clamps an offset that is already lower
-    nav.period_offset = -3
-    nav.sync_period_bounds({"week": -1})
-    assert nav.period_offset == -1
-
-
-def test_period_granularity_cycling_and_anchors():
-    from datetime import datetime, timezone
-    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)  # Wednesday Apr 15, 2026
-    browser = TelemetryBrowser(TerminalAdapter(), NavigationState(period="week"), clock=lambda: NOW)
-    nav = browser.navigation
-
-    # A / LEFT from week at offset -1 gives today at the offset of that week's Monday
-    nav.period_offset = -1
-    browser.handle_key("LEFT")
-    assert nav.period == "today"
-    # Week at offset -1 for Apr 15 2026 has Monday on Apr 6 2026. Apr 6 - Apr 15 = -9 days.
-    assert nav.period_offset == -9
-
-    # D / RIGHT from today at offset 0 gives week at offset 0
-    nav.period = "today"
-    nav.period_offset = 0
-    browser.handle_key("d")
-    assert nav.period == "week"
-    assert nav.period_offset == 0
-
-    # D / RIGHT from month at offset -1 gives lifetime at offset 0
-    nav.period = "month"
-    nav.period_offset = -1
-    browser.handle_key("RIGHT")
-    assert nav.period == "lifetime"
-    assert nav.period_offset == 0
-
-    # D / RIGHT from lifetime gives today at offset 0
-    browser.handle_key("D")
-    assert nav.period == "today"
-    assert nav.period_offset == 0
-
-
-def test_period_provider_keys_and_escape():
-    from datetime import datetime, timezone
-    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)
-    nav = NavigationState(period="week", selected_top_id="th-1", top_scroll=5)
-    browser = TelemetryBrowser(TerminalAdapter(), nav, clock=lambda: NOW)
-
-    # Pressing 2 on the period screen sets home_provider == "claude" and clears selected_top_id
+    # 1 / 2 / 3 top-level tab switching
+    assert nav.route == "overview" and nav.active_tab == "overview"
     browser.handle_key("2")
-    assert nav.home_provider == "claude"
-    assert nav.selected_top_id is None
-    assert nav.top_scroll == 0
+    assert nav.route == "usage" and nav.active_tab == "usage"
+    browser.handle_key("3")
+    assert nav.route == "quota" and nav.active_tab == "quota"
+    browser.handle_key("1")
+    assert nav.route == "overview" and nav.active_tab == "overview"
 
-    # Esc returns Home with selected_period equal to the period that was shown and period_offset == 0
-    nav.period_offset = -3
-    browser.handle_key("ESC")
-    assert nav.period is None
-    assert nav.selected_period == "week"
-    assert nav.period_offset == 0
+    # Tab / Shift-Tab / Left / Right / h / l cycle top-level tabs
+    browser.handle_key("TAB")
+    assert nav.route == "usage"
+    browser.handle_key("RIGHT")
+    assert nav.route == "quota"
+    browser.handle_key("l")
+    assert nav.route == "overview"
+    browser.handle_key("SHIFT_TAB")
+    assert nav.route == "quota"
+    browser.handle_key("LEFT")
+    assert nav.route == "usage"
+    browser.handle_key("h")
+    assert nav.route == "overview"
 
-
-def test_period_reset_offset_keys():
-    from datetime import datetime, timezone
-    NOW = datetime(2026, 4, 15, 12, 0, tzinfo=timezone.utc)
-    nav = NavigationState(period="week", period_offset=-3, selected_top_id="th-1", top_scroll=4)
-    browser = TelemetryBrowser(TerminalAdapter(), nav, clock=lambda: NOW)
-
+    # t toggles T3 / All chat scope with flash toast
+    assert nav.home_chat_scope == "t3"
     browser.handle_key("t")
-    assert nav.period_offset == 0
-    assert nav.selected_top_id is None
-    assert nav.top_scroll == 0
-
-    nav.period_offset = -2
-    nav.selected_top_id = "th-2"
-    nav.top_scroll = 2
+    assert nav.home_chat_scope == "all"
+    assert nav.flash_message == "Chats: All origins"
     browser.handle_key("T")
-    assert nav.period_offset == 0
-    assert nav.selected_top_id is None
-    assert nav.top_scroll == 0
+    assert nav.home_chat_scope == "t3"
+    assert nav.flash_message == "Chats: T3 only"
 
+    # i toggles inspector on Overview
+    assert nav.inspector is True
+    browser.handle_key("i")
+    assert nav.inspector is False
+    browser.handle_key("I")
+    assert nav.inspector is True
 
-def test_home_keys_unaffected_by_period_navigation():
-    # Home behaviour must not change: A/D still move selected card, Tab switches usage/chats
-    nav = NavigationState(home_focus="usage", selected_period="today")
-    browser = TelemetryBrowser(TerminalAdapter(), nav)
-
+    # Usage tab: Enter / d / Space cycle usage_days (7, 14, 30, 90) with flash toast & scroll reset
+    browser.handle_key("2")
+    assert nav.usage_days == 14
+    nav.usage_max_scroll = 10
+    browser.handle_key("j")
+    assert nav.usage_scroll == 1
     browser.handle_key("d")
-    assert nav.selected_period == "week"
-    browser.handle_key("a")
-    assert nav.selected_period == "today"
-
-    browser.handle_key("TAB")
-    assert nav.home_focus == "threads"
-    browser.handle_key("TAB")
-    assert nav.home_focus == "usage"
-
-    # Enter from home usage sets period_offset = 0
-    nav.period_offset = -5
+    assert nav.usage_days == 30 and nav.usage_scroll == 0
+    assert nav.flash_message == "Usage window: last 30 days"
     browser.handle_key("ENTER")
-    assert nav.period == "today"
-    assert nav.period_offset == 0
+    assert nav.usage_days == 90
+    browser.handle_key(" ")
+    assert nav.usage_days == 7
+    browser.handle_key("D")
+    assert nav.usage_days == 14
+    browser.handle_key("r")
+    assert nav.usage_refresh_requested is True
+    assert nav.flash_message == "Refreshed usage"
+
+    # Esc on Usage returns to Overview
+    browser.handle_key("ESC")
+    assert nav.route == "overview"
+
+    # Esc on Overview is a no-op (never quits)
+    assert browser.handle_key("ESC") is True
+    assert nav.route == "overview"
+
+    # ? opens help overlay; any key (Esc / ? / x) closes it without leaking through
+    assert nav.show_help is False
+    browser.handle_key("?")
+    assert nav.show_help is True
+    browser.handle_key("ESC")
+    assert nav.show_help is False and nav.route == "overview"
+    browser.handle_key("?")
+    assert nav.show_help is True
+    browser.handle_key("2")  # closes help, does not switch tab
+    assert nav.show_help is False and nav.route == "overview"
+
+    # Unwinding stack: help -> subagent -> parent subagents -> overview
+    browser.handle_key("ENTER")
+    assert nav.route == "session" and nav.active_tab == "overview"
+    nav.sync_children(["sub-1"])
+    browser.handle_key("2")
+    assert nav.current_screen.focus == "subagents"
+    browser.handle_key("ENTER")
+    assert len(nav.stack) == 2 and nav.detail_id == "sub-1"
+    browser.handle_key("?")
+    assert nav.show_help is True
+    browser.handle_key("ESC")
+    assert nav.show_help is False and len(nav.stack) == 2
+    browser.handle_key("ESC")
+    assert len(nav.stack) == 1 and nav.current_screen.focus == "subagents"
+    browser.handle_key("ESC")
+    assert len(nav.stack) == 0 and nav.route == "overview"
+
+    # Quit keys: q and Ctrl+C return False
+    assert browser.handle_key("q") is False
+    assert browser.handle_key(chr(3)) is False
 
 
 def test_home_mixed_chat_survives_filter_refresh():
@@ -3298,7 +1918,6 @@ def test_home_mixed_chat_survives_filter_refresh():
     assert _home_model_label(home_chats([root])[0]).plain.endswith("neon")
     child_only = {"mixed": ChatModelHistory(None, None, ("codex",), {"codex": ("gpt-5",)})}
     assert _home_model_label(home_chats([root], history=child_only)[0]).plain == "neon+Codex"
-    # Narrow rows shorten the starter, then drop providers, but never erase the starter.
     assert _home_model_label(chat, 14).plain == "argon-4+Codex"
     assert _home_model_label(chat, 10).plain == "arg…+Codex"
     unknown = {"mixed": ChatModelHistory("antigravity", None, ("antigravity", "codex"), {"codex": ("gpt-5",)})}
@@ -3306,102 +1925,17 @@ def test_home_mixed_chat_survives_filter_refresh():
     nav = NavigationState()
     browser = TelemetryBrowser(None, nav)
     nav.reconcile_roots([root], history=history)
-    for key in "234":
-        browser.handle_key(key)
+    for _ in range(3):
+        browser.handle_key("f")
         nav.reconcile_roots([root], history=history)
         assert nav.ids == ["mixed"]
         browser.handle_key("ENTER")
         assert nav.detail_id == "mixed"
         browser.handle_key("ESC")
-    usage = SimpleNamespace(external=[], chat_history=history)
-    lines = _home_body([root], usage, nav, None, 4, 56, now := datetime.now(timezone.utc))
-    browser.handle_key("V")  # no history page: V is inert
-    assert nav.selected_id == "mixed" and not nav.stack
-
-
-def test_rolling_calendar_window_mode_and_period_focus_flow():
-    from datetime import datetime, timezone
-    from t3_telemetry.usage import period_window
-
-    NOW = datetime(2026, 11, 19, 12, 0, tzinfo=timezone.utc)
-    nav = NavigationState(home_focus="usage")
-    assert nav.window_mode == "calendar"
-    browser = TelemetryBrowser(TerminalAdapter(), nav, clock=lambda: NOW)
-
-    # V on Overview usage switches calendar <-> rolling using corresponding slots
-    browser.handle_key("d")
-    assert nav.selected_period == "week"
-    browser.handle_key("v")
-    assert nav.window_mode == "rolling"
-    assert nav.selected_period == "7d"
-
-    # A/D on Overview usage moves across rolling keys and clamps
-    browser.handle_key("d")
-    assert nav.selected_period == "30d"
-    browser.handle_key("d")
-    assert nav.selected_period == "90d"
-    browser.handle_key("d")
-    assert nav.selected_period == "90d"
-    browser.handle_key("a")
-    browser.handle_key("a")
-    assert nav.selected_period == "7d"
-
-    # V on Overview chats is a no-op
-    browser.handle_key("TAB")
-    assert nav.home_focus == "threads"
-    browser.handle_key("v")
-    assert nav.window_mode == "rolling"
-    browser.handle_key("TAB")
-    assert nav.home_focus == "usage"
-
-    # Enter opens rolling 7d, [ shifts to -1, T resets, provider filter works
-    browser.handle_key("ENTER")
-    assert nav.period == "7d"
-    assert nav.period_offset == 0
-    browser.handle_key("[")
-    assert nav.period_offset == -1
-    browser.handle_key("2")
-    assert nav.home_provider == "claude"
-    browser.handle_key("t")
-    assert nav.period_offset == 0
-
-    # Tab/Shift-Tab in Usage toggles focus between threads and models; empty models stays threads
-    browser.handle_key("TAB")
-    assert nav.period_focus == "threads"
-    nav.sync_period_models([("claude", "claude-opus-4-5")], period_window("7d", NOW))
-    browser.handle_key("TAB")
-    assert nav.period_focus == "models" and nav.models_expanded
-    browser.handle_key("SHIFT_TAB")
-    assert nav.period_focus == "threads"
-
-    # V in Usage resets comparison offset and maps slot
-    browser.handle_key("[")
-    assert nav.period_offset == -1
+    usage = SimpleNamespace(external=[], chat_history=history, all_time={})
+    _home_body([root], usage, nav, None, 4, 56, datetime.now(timezone.utc))
     browser.handle_key("V")
-    assert nav.window_mode == "calendar"
-    assert nav.period == "week"
-    assert nav.period_offset == 0
-
-    # Esc preserves selected key and resets offset
-    browser.handle_key("[")
-    browser.handle_key("ESC")
-    assert nav.period is None
-    assert nav.selected_period == "week"
-    assert nav.period_offset == 0
-
-    # Switching back to rolling works with monkeypatched shorter key tuple (no global PERIODS length assumption)
-    import t3_telemetry.tui as tui_mod
-    orig = tui_mod.period_keys
-    try:
-        tui_mod.period_keys = lambda mode: ("today", "week") if mode == "calendar" else ("24h", "7d")
-        nav2 = NavigationState(home_focus="usage", selected_period="week")
-        b2 = TelemetryBrowser(TerminalAdapter(), nav2, clock=lambda: NOW)
-        b2.handle_key("d")
-        assert nav2.selected_period == "week"
-        b2.handle_key("v")
-        assert nav2.selected_period == "7d"
-    finally:
-        tui_mod.period_keys = orig
+    assert nav.selected_id == "mixed" and not nav.stack
 
 
 def test_browser_frame_threads_live_index_through_every_screen_and_alias():
@@ -3425,13 +1959,13 @@ def test_browser_frame_threads_live_index_through_every_screen_and_alias():
     home.reconcile([node.thread_id])
     for kwargs in ({}, {"quota_effort": None}, {"period_effort": None}, {"effort": None}, {"unknown_metric": 1}):
         text = frame_text(home, **kwargs)
-        assert " 40 " in next(line for line in text.splitlines() if "▶ Parent" in line)  # the list row
+        assert " 40 " in next(line for line in text.splitlines() if "▎ Parent" in line)  # the list row
         assert "Bash" in text and "40 output tok/s" in text and "2 running" in text and "7s ago" in text  # Inspector
     # Session precedence: the detail view renders its own screen; Overview live detail stays off it.
     detail = _open_overview(node)
     assert "tok/s" not in frame_text(detail)
 
-    # Multiple providers: the running count follows the provider tab, external sessions included.
+    # Multiple providers: the running count follows the provider filter, external sessions included.
     external = SimpleNamespace(thread_id="session:codex:ext", title="Ext", model="gpt-5-codex", provider="codex",
                                origin="CLI", last_active="2026-11-20T13:59:00Z")
     usage = SimpleNamespace(external=[external], chat_history=None, all_time={})

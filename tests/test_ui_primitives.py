@@ -10,15 +10,18 @@ from t3_telemetry.usage import TokenBreakdown, UsageStats
 from t3_telemetry.ui import (
     BOX_DIM_STYLE,
     BOX_FOCUSED_STYLE,
+    CHART_AQUA,
     CHART_BLUE,
     CHART_NEUTRAL,
     MODEL_DOT,
     PROVIDER_STYLES,
+    ROW_POINTER,
     SELECTED_ROW_STYLE,
     SPARK_BLOCKS,
     UNIT_MILLIONS_STYLE,
     boxed,
     format_ago,
+    header_right_badge,
     hstack,
     inspector_lines,
     magnitude_text,
@@ -27,8 +30,6 @@ from t3_telemetry.ui import (
     short_model,
     sparkline,
     tab_title,
-    usage_card_lines,
-    usage_row_line,
 )
 
 
@@ -442,96 +443,22 @@ def test_model_pill():
     assert pill_unknown_family.style == CHART_NEUTRAL
 
 
-def test_usage_card_lines():
-    spark = [1.0, 2.0, 3.0, 4.0]
+def test_row_selection_constants_and_header_right_badge():
+    assert SELECTED_ROW_STYLE == "on #262626"
+    assert ROW_POINTER == "▎"
 
-    # 1. returns 5 lines of width
-    stats = SimpleNamespace(
-        cost=CostBreakdown(input=1.0, output=2.0),
-        tokens=TokenBreakdown(input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=500, output_tokens=1500),
-        thinking_tokens=300,
-    )
-    for w in [20, 40, 60]:
-        lines = usage_card_lines(stats, "tokens", w, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-        assert len(lines) == 6
-        for l in lines:
-            assert l.cell_len == w
-            assert l.no_wrap is True
+    now = datetime(2026, 11, 14, 12, 0, 0, tzinfo=timezone.utc)
+    date_badge = header_right_badge(now, None)
+    assert date_badge.plain == "Sat 14 Nov"
+    assert date_badge.style == "dim"
 
-    # 2. shows ▶ Today when selected
-    card_sel = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=True)
-    assert "▶ Today" in card_sel[0].plain
-    card_unsel = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert "▶ Today" not in card_unsel[0].plain
-    assert "Today" in card_unsel[0].plain
+    ok_badge = header_right_badge(now, "Provider: Claude")
+    assert ok_badge.plain == "✓ Provider: Claude"
+    assert CHART_AQUA in str(ok_badge.style)
 
-    # 3. uses a bold cyan border only when selected and focused
-    card_sel_foc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=True, selected=True)
-    assert any(s.style == BOX_FOCUSED_STYLE for s in card_sel_foc[0].spans)
-
-    card_sel_unfoc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=True)
-    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_sel_unfoc[0].spans)
-    assert any(s.style == BOX_DIM_STYLE for s in card_sel_unfoc[0].spans)
-
-    card_unsel_foc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=True, selected=False)
-    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_unsel_foc[0].spans)
-
-    card_unsel_unfoc = usage_card_lines(stats, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert not any(s.style == BOX_FOCUSED_STYLE for s in card_unsel_unfoc[0].spans)
-
-    # 4. Mix comes before total, and no numeric thinking count is shown
-    card_think = usage_card_lines(stats, "tokens", 40, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert set(card_think[1].plain.strip("│ ")) == {"█"}
-    assert "5.0k" in card_think[2].plain
-    assert "think" not in "\n".join(l.plain for l in card_think)
-
-    # 5. stats=None shows …
-    card_none = usage_card_lines(None, "tokens", 30, title="Today", date_label="Nov 14", spark=spark, focused=False, selected=False)
-    assert len(card_none) == 6
-    assert "░" in card_none[1].plain
-    assert "…" in card_none[2].plain
-
-
-def test_usage_row_line():
-    stats = SimpleNamespace(
-        cost=CostBreakdown(input=1.0, output=2.0),
-        tokens=TokenBreakdown(input_tokens=1000, cache_read_tokens=2000, cache_creation_tokens=500, output_tokens=1500),
-    )
-
-    # 1. exactly width cells at 60 and 100 columns
-    row_60 = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=False)
-    assert row_60.cell_len == 60
-    assert row_60.no_wrap is True
-
-    row_100 = usage_row_line("Today", "Nov 14", stats, "tokens", 100, pointed=False, focused=False)
-    assert row_100.cell_len == 100
-    assert row_100.no_wrap is True
-
-    # 2. includes bar glyphs at 100
-    assert any(g in row_100.plain for g in ["█", "▓", "▒", "░"])
-
-    # 3. omits the bar when narrow
-    row_narrow = usage_row_line("Today", "Nov 14", stats, "tokens", 20, pointed=False, focused=False)
-    assert row_narrow.cell_len == 20
-    assert not any(g in row_narrow.plain for g in ["█", "▓", "▒"])
-
-    # 4. pointed and focused styling
-    row_pf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=True)
-    assert row_pf.plain.startswith("▶ ")
-    assert any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_pf.plain) for s in row_pf.spans)
-
-    row_p_unf = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=True, focused=False)
-    assert row_p_unf.plain.startswith("▶ ")
-    assert not any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_p_unf.plain) for s in row_p_unf.spans)
-
-    row_unp_f = usage_row_line("Today", "Nov 14", stats, "tokens", 60, pointed=False, focused=True)
-    assert row_unp_f.plain.startswith("  ")
-    assert not any(s.style == SELECTED_ROW_STYLE and s.start == 0 and s.end == len(row_unp_f.plain) for s in row_unp_f.spans)
-
-    # 5. stats=None
-    row_none = usage_row_line("Today", "Nov 14", None, "tokens", 60, pointed=False, focused=False)
-    assert row_none.cell_len == 60
-    assert "…" in row_none.plain
+    warn_badge = header_right_badge(now, "! Offline mode")
+    assert warn_badge.plain == "⚠ Offline mode"
+    assert "yellow" in str(warn_badge.style)
 
 
 def test_inspector_lines():
@@ -875,20 +802,6 @@ def test_renderable_lines():
 
 
 
-def test_usage_row_line_bars_start_in_the_same_column():
-    from t3_telemetry.usage import UsageStats
-    from t3_telemetry.ui import usage_row_line
-    from datetime import datetime, timezone
-
-    stats = UsageStats()
-    stats.add("claude-sonnet-4", datetime(2026, 11, 4, tzinfo=timezone.utc), 100, 900, 0, 20, False, family="Claude")
-    today = usage_row_line("Today", "Nov 15", stats, "tokens", 70, pointed=True, focused=True)
-    week = usage_row_line("This week", "Nov 09–Nov 15", stats, "tokens", 70, pointed=False, focused=True)
-    first_bar = lambda line: min(i for i, ch in enumerate(line.plain) if ch in "█▓▒░")
-    assert first_bar(today) == first_bar(week)
-    assert today.cell_len == week.cell_len == 70
-
-
 def _session_node():
     from t3_telemetry.models import ModelStep, ThreadTelemetryNode, TokenMetricsSummary
     descendant = ThreadTelemetryNode("nested", "Nested", "claude", None, "claude-sonnet-4",
@@ -923,27 +836,6 @@ def test_session_header_segments_and_unicode_truncation():
         steps=[ModelStep(1, input_tokens=500_000, output_tokens=50_000, started_at="2026-11-01T00:00:00+00:00")])
     usd = session_header(priced, ["Priced"], "usd", 120, now).plain
     assert "Total $" in usd and "$0.00" not in usd
-
-
-def test_activity_preview_content_and_truncated_tools():
-    from t3_telemetry.activity import ActivityEntry
-    from t3_telemetry.models import ModelStep
-    from t3_telemetry.ui import activity_preview_lines
-    empty = activity_preview_lines(None, "tokens", 36, 8)
-    assert len(empty) == 8 and all(line.cell_len == 36 for line in empty)
-    assert "Nothing selected" in empty[1].plain
-    entry = ActivityEntry("id", "Action", "model", "completed", 0, 1, "inference step")
-    assert any("No token usage" in line.plain for line in activity_preview_lines(entry, "tokens", 36, 12))
-    step = ModelStep(1, input_tokens=100, output_tokens=40, thinking_tokens=12,
-                     tool_calls=[f"tool{i}" for i in range(12)])
-    entry = ActivityEntry("id", "Action", "model", "completed", 140, 1, "inference step", detail=step)
-    preview = activity_preview_lines(entry, "tokens", 36, 15)
-    assert len(preview) == 15 and all(line.cell_len == 36 for line in preview)
-    assert not any("thinking" in line.plain for line in preview)
-    assert any("Total" in line.plain and "140" in line.plain for line in preview)
-    assert sum(line.plain.count("■") for line in preview) == 2  # the shared legend, one key per kind
-    assert sum(1 for line in preview if "█" in line.plain) == 1
-    assert "+7 more" in preview[-2].plain
 
 
 def test_subagent_inspector_uses_descendant_rollup():

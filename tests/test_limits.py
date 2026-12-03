@@ -187,13 +187,13 @@ def test_home_frame_shows_limits_section():
     console.print(_browser_frame([], None, NavigationState(), 30, 100, now=NOW, limits=rows))
     out = console.file.getvalue()
     assert "Limits" in out and "43%" in out
-    assert out.index("Limits") < out.index("Today")
+    assert out.index("Limits") < out.index("Chats")
 
 
 def test_home_frame_drops_limits_when_short():
     rows = [LimitRow("claudeAgent", "claude", "Claude", 0.43, NOW + timedelta(hours=1), NOW)]
-    console = Console(file=io.StringIO(), width=80, height=16, color_system=None)
-    console.print(_browser_frame([], None, NavigationState(), 16, 80, now=NOW, limits=rows))
+    console = Console(file=io.StringIO(), width=80, height=14, color_system=None)
+    console.print(_browser_frame([], None, NavigationState(), 14, 80, now=NOW, limits=rows))
     assert "Limits" not in console.file.getvalue()
 
 

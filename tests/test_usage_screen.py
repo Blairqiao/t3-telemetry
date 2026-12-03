@@ -214,3 +214,49 @@ def test_usage_dashboard_empty_and_loading_states():
     assert "Activity heatmap" not in empty_text
     assert all(l.cell_len == 106 and l.no_wrap is True for l in empty_lines)
     store.close()
+
+
+def test_usage_frame_header_flash_toast_and_scroll_clamping():
+    from t3_telemetry.tui import NavigationState
+    from t3_telemetry.usage_screen import usage_frame
+
+    store = TelemetryStore(":memory:")
+    store.upsert_sessions([SessionRecord(session_key="claude:s1", provider="claude", native_id="s1", title="S1", model="claude-opus-5-5")])
+    steps = [
+        StepRecord(
+            session_key="claude:s1",
+            event_id=f"ev-{i}",
+            ts=utc_iso(NOW - timedelta(days=i)),
+            model="claude-opus-5-5",
+            input_tokens=100_000,
+            cache_read_tokens=400_000,
+            output_tokens=20_000,
+        )
+        for i in range(14)
+    ]
+    store.upsert_steps(steps)
+    report = build_store_usage_report(store, NOW)
+
+    nav = NavigationState(tab="usage", usage_days=30, home_provider="claude", flash_message="Usage window: last 30 days")
+    header, panel = usage_frame(report, nav, height=61, width=110, now=NOW)
+    assert header.cell_len == 110
+    assert "Usage" in header.plain
+    assert "Last 30d" in header.plain
+    assert "Claude" in header.plain
+    assert "✓ Usage window: last 30 days" in header.plain
+    assert nav.usage_max_scroll == 0
+    assert nav.usage_scroll == 0
+
+    # Narrow 80x24 clamps scroll to usage_max_scroll
+    nav_narrow = NavigationState(tab="usage", usage_days=14, usage_scroll=999)
+    header_n, _ = usage_frame(report, nav_narrow, height=24, width=80, now=NOW)
+    assert header_n.cell_len == 80
+    assert nav_narrow.usage_max_scroll > 0
+    assert nav_narrow.usage_scroll == nav_narrow.usage_max_scroll
+
+    # Loading state when usage is None
+    nav_load = NavigationState(tab="usage")
+    header_l, _ = usage_frame(None, nav_load, height=40, width=100, now=NOW)
+    assert header_l.cell_len == 100
+    assert nav_load.usage_max_scroll == 0
+    store.close()
