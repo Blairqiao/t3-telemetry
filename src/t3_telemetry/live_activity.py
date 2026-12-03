@@ -577,8 +577,51 @@ def build_live_index(
             seen_needed.add(key)
             needed_keys.append(key)
 
-    turns_by_session = store.live_turns_for(needed_keys)
-    steps_by_session = store.live_steps_for(needed_keys)
+    stale_cutoff = ref_now - timedelta(seconds=STALE_RUNNING_SECONDS)
+
+    def _is_potentially_active(key: str, snap_status: str | None, preferred_turn_id: str | None) -> bool:
+        if snap_status == "running" or preferred_turn_id is not None:
+            return True
+        if snap_status is not None:
+            return False
+        session = sessions.get(key)
+        if session is None:
+            return False
+        last_ts = _parse_utc(session.last_ts)
+        return last_ts is None or last_ts >= stale_cutoff
+
+    active_key_set: set[str] = set()
+    for tid in thread_ids:
+        current_key, snap_status, preferred_turn_id = thread_meta[tid]
+        if current_key is not None and _is_potentially_active(current_key, snap_status, preferred_turn_id):
+            active_key_set.add(current_key)
+    for key in unbound_session_keys:
+        if _is_potentially_active(key, None, None):
+            active_key_set.add(key)
+
+    idle_key_set = set(needed_keys) - active_key_set
+    summaries: dict[str, tuple[str | None, str | None, str | None, str | None, str | None]] = {}
+    if idle_key_set and hasattr(store, "live_session_summaries"):
+        summaries = store.live_session_summaries()
+        # Promote any idle key whose stored turn/step timestamps are actually recent or in the future.
+        for key in list(idle_key_set):
+            summary = summaries.get(key)
+            if summary is None:
+                continue
+            _t_status, t_start, t_comp, s_ts, ms_comp = summary
+            for raw in (t_start, t_comp, s_ts, ms_comp):
+                ts = _parse_utc(raw)
+                if ts is not None and ts >= stale_cutoff:
+                    idle_key_set.discard(key)
+                    active_key_set.add(key)
+                    break
+    else:
+        active_key_set.update(idle_key_set)
+        idle_key_set.clear()
+
+    active_keys = [key for key in needed_keys if key in active_key_set]
+    turns_by_session = store.live_turns_for(active_keys) if active_keys else {}
+    steps_by_session = store.live_steps_for(active_keys) if active_keys else {}
 
     # T3 can record its own run-attempt ID as the "native" turn (`turn:run-attempt:...`),
     # which never matches the harness's turn IDs. Treat that as "no preferred turn" so the
@@ -610,7 +653,7 @@ def build_live_index(
 
     for tid in thread_ids:
         current_key, snap_status, preferred_turn_id = thread_meta[tid]
-        if current_key is None or current_key not in sessions or tid in terminal_provider_turns:
+        if current_key is None or current_key in idle_key_set or current_key not in sessions or tid in terminal_provider_turns:
             continue
         turns = turns_by_session.get(current_key, ())
         need_items = (
@@ -627,6 +670,8 @@ def build_live_index(
             turn_ids_by_session[current_key] = target_turn
 
     for key in unbound_session_keys:
+        if key in idle_key_set:
+            continue
         turns = turns_by_session.get(key, ())
         if not _needs_item_lookup(sessions[key], turns, ref_now, expires_at):
             continue
@@ -636,13 +681,33 @@ def build_live_index(
         if turns and turns[-1]["turn_id"]:
             turn_ids_by_session[key] = turns[-1]["turn_id"]
 
-    items_by_session = store.live_items_for(item_keys, turn_ids_by_session=turn_ids_by_session)
+    items_by_session = store.live_items_for(item_keys, turn_ids_by_session=turn_ids_by_session) if item_keys else {}
+
+    def _idle_summary_status_and_last(key: str) -> tuple[str, datetime | None]:
+        summary = summaries.get(key)
+        if summary is None:
+            return "unknown", None
+        t_status, _t_start, _t_comp, s_ts, ms_comp = summary
+        status = t_status if t_status in _EXPLICIT_TERMINAL_TURNS else "unknown"
+        ts1 = _parse_utc(s_ts)
+        ts2 = _parse_utc(ms_comp)
+        if ts1 is not None and ts2 is not None:
+            last_at: datetime | None = ts1 if ts1 >= ts2 else ts2
+        else:
+            last_at = ts1 or ts2
+        return status, last_at
 
     own_status: dict[OwnerKey, str] = {}
     own_details: dict[OwnerKey, tuple[str | None, datetime | None, float | None, Literal["step", "interval"] | None]] = {}
 
     for tid in thread_ids:
         current_key, snap_status, preferred_turn_id = thread_meta[tid]
+        if current_key is not None and current_key in idle_key_set:
+            idle_status, last_step_at = _idle_summary_status_and_last(current_key)
+            status = snap_status if snap_status is not None else idle_status
+            own_status[("thread", tid)] = status
+            own_details[("thread", tid)] = (None, last_step_at, None, None)
+            continue
         current_session = sessions.get(current_key) if current_key is not None else None
         turns = turns_by_session.get(current_key, ()) if current_key is not None else ()
         steps = steps_by_session.get(current_key, ()) if current_key is not None else ()
@@ -673,6 +738,11 @@ def build_live_index(
         own_details[("thread", tid)] = (current_tool, last_step_at, output_tps, rate_basis)
 
     for key in unbound_session_keys:
+        if key in idle_key_set:
+            status, last_step_at = _idle_summary_status_and_last(key)
+            own_status[("session", key)] = status
+            own_details[("session", key)] = (None, last_step_at, None, None)
+            continue
         session = sessions[key]
         turns = turns_by_session.get(key, ())
         steps = steps_by_session.get(key, ())

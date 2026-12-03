@@ -630,6 +630,54 @@ class TelemetryStore:
                                   row["item_id"],
                               )))
 
+    def live_session_summaries(self) -> dict[str, tuple[str | None, str | None, str | None, str | None, str | None]]:
+        """Return compact per-session summary tuples without reading payload columns.
+
+        Maps ``session_key`` to ``(last_turn_status, last_turn_started_at, last_turn_completed_at,
+        last_step_ts, last_model_step_completed_at)``.
+        """
+        # Mutable lists accumulated in one SQLite round-trip, then returned as tuples.
+        acc: dict[str, list[str | None]] = {}
+        sql = """
+            SELECT 0, session_key, MAX(ts), NULL, NULL
+            FROM steps GROUP BY session_key
+            UNION ALL
+            SELECT 1, session_key, status, started_at, completed_at
+            FROM (
+                SELECT session_key, status, started_at, completed_at,
+                       ROW_NUMBER() OVER (PARTITION BY session_key ORDER BY started_at DESC, turn_id DESC) AS rn
+                FROM turns
+            ) WHERE rn = 1
+            UNION ALL
+            SELECT 2, session_key, MAX(completed_at), NULL, NULL
+            FROM turns WHERE kind = 'model_step' AND completed_at IS NOT NULL GROUP BY session_key
+        """
+        with self.lock:
+            cur = self.conn.cursor()
+            cur.row_factory = None
+            try:
+                cur.execute(sql)
+                while True:
+                    batch = cur.fetchmany(2048)
+                    if not batch:
+                        break
+                    for src, sk, v1, v2, v3 in batch:
+                        slot = acc.get(sk)
+                        if slot is None:
+                            slot = [None, None, None, None, None]
+                            acc[sk] = slot
+                        if src == 0:
+                            slot[3] = v1
+                        elif src == 1:
+                            slot[0] = v1
+                            slot[1] = v2
+                            slot[2] = v3
+                        else:
+                            slot[4] = v1
+            finally:
+                cur.close()
+        return {sk: (s[0], s[1], s[2], s[3], s[4]) for sk, s in acc.items()}
+
     def live_turns_for(
         self, session_keys: list[str], *, limit_per_session: int = 4,
     ) -> dict[str, list[sqlite3.Row]]:
