@@ -2445,11 +2445,11 @@ def test_home_header_parts_and_dropping():
     )
     nav = NavigationState(home_provider="claude")
 
-    # At width 120: contains today, this hour, and 2 running
+    # At width 120: this hour and status; today's total lives in the Usage strip.
     hdr_120 = _home_header(roots, usage, nav, None, now, 120, syncing=False)
     assert hdr_120.cell_len == 120
     assert "t3-top" in hdr_120.plain
-    assert "today" in hdr_120.plain
+    assert "today" not in hdr_120.plain
     assert "this hour" in hdr_120.plain
     assert "idle" in hdr_120.plain
     assert f"{now:%a} {now.day} {now:%b}" in hdr_120.plain
@@ -2457,9 +2457,8 @@ def test_home_header_parts_and_dropping():
     # At width 40: drops parts without exceeding the width
     hdr_40 = _home_header(roots, usage, nav, None, now, 40, syncing=False)
     assert hdr_40.cell_len == 40
-    assert "today" in hdr_40.plain
+    assert "idle" in hdr_40.plain
     assert "this hour" not in hdr_40.plain
-    assert "running" not in hdr_40.plain
     assert f"{now:%a} {now.day} {now:%b}" in hdr_40.plain
 
     # Idle when no running roots
@@ -2472,9 +2471,9 @@ def test_home_header_parts_and_dropping():
     hdr_sync = _home_header(roots, usage, nav, None, now, 120, syncing=True)
     assert "syncing…" in hdr_sync.plain
 
-    # When usage is None, today shows …
+    # When usage is None, the header still renders without a today segment.
     hdr_no_usage = _home_header(roots, None, nav, None, now, 120, syncing=False)
-    assert "today …" in hdr_no_usage.plain
+    assert hdr_no_usage.cell_len == 120 and "today" not in hdr_no_usage.plain
 
 
 def test_tab_bar_line_and_footer():
@@ -2484,6 +2483,7 @@ def test_tab_bar_line_and_footer():
 
     nav_all = NavigationState(home_provider="all")
     bar_all = tab_bar_line(nav_all, 110)
+    assert "───" in bar_all.plain and bar_all.cell_len == 110
     assert bar_all.cell_len == 110
     assert "1 ● Overview" in bar_all.plain and "2 Usage" in bar_all.plain and "3 Quota" in bar_all.plain
     assert "Provider: All (f)" in bar_all.plain and "? Help" in bar_all.plain
@@ -2551,7 +2551,7 @@ def test_browser_frame_home_header_pinned_tab_bar_and_routes():
         _browser_frame(roots, None, nav_usage, height=30, width=120, usage=usage, now=now, limits=limits)
     )
     u_lines = buf_u.getvalue().splitlines()
-    assert "Calendar" in u_lines[0] and "Today" in u_lines[0] and "Total" in u_lines[0]
+    assert "Calendar" in u_lines[0] and "Today" in u_lines[0] and "Total" not in u_lines[0]
     assert "2 ● Usage" in u_lines[1]
 
     # Session frames have session_header, pinned tab bar, and Overview-only border (no Activity)

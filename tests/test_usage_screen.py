@@ -96,7 +96,7 @@ def test_usage_frame_renders_all_calendar_and_rolling_periods_without_scroll_at_
     assert header.cell_len == 110
     mode_label = "Rolling" if window_mode == "rolling" else "Calendar"
     assert mode_label in header.plain
-    assert "Total " in header.plain
+    assert "Total " not in header.plain
 
     # All four sections present, Top threads absent, fits 110x61 with zero scroll.
     assert max_scroll == 0 and nav.usage_max_scroll == 0
@@ -156,7 +156,9 @@ def test_usage_frame_header_flash_toast_provider_shape_and_loading_empty():
     assert header.cell_len == 110
     assert "Rolling" in header.plain
     assert "Last 30d" in header.plain
-    assert "◆ Antigravity" in header.plain
+    # Provider filter and period total live in the tab bar chip and Breakdown, not the header.
+    assert "Antigravity" not in header.plain
+    assert "Total" not in header.plain
     assert "✓ Mode: Rolling" in header.plain
     assert nav.usage_max_scroll == 0
 

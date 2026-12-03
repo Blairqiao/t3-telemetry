@@ -423,21 +423,13 @@ def usage_frame(
         Text(mode_label, style="dim"),
         Text(window_label, style="bold"),
     ]
-    if p is not None:
-        parts.append(Text(_period_range_label(period_key, p), style="bold"))
-        total = Text("Total ", style="bold")
-        amount = (
-            _period_cost_text(p.stats.cost, p.stats.tokens)
-            if nav.measure == "usd"
-            else magnitude_text(format_measure(p.total_value(nav.measure), nav.measure))
-        )
-        total.append_text(amount)
-        parts.append(total)
-    if nav.home_provider != "all":
-        fam = family_label(nav.home_provider)
-        parts.append(Text(f"{provider_shape(fam)} {fam}", style=PROVIDER_STYLES.get(fam, "cyan")))
-
     right = header_right_badge(today, nav.flash_message)
+    # The total lives in Breakdown and the provider filter in the tab bar chip.
+    # Skip a range that only repeats the date badge or says "all time".
+    if p is not None:
+        range_label = _period_range_label(period_key, p)
+        if range_label not in (right.plain, "all time"):
+            parts.append(Text(range_label, style="bold"))
     while True:
         header = Text(no_wrap=True)
         for i, part in enumerate(parts):

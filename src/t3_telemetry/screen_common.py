@@ -11,6 +11,7 @@ from t3_telemetry.ui import PROVIDER_STYLES, boxed, format_measure, hstack, prov
 from t3_telemetry.usage import node_cost, pricing_state
 
 _TAB_INACTIVE_STYLE = "#8a8a8a"
+TAB_RULE_STYLE = "#444444"
 _SCRIM_STYLE = "#585858"
 
 
@@ -141,11 +142,19 @@ def tab_bar_line(
             right = cand
             break
 
+    # A dim rule fills the gap so the tab bar reads as the divider between
+    # the status header above and the page body below.
     out = Text(no_wrap=True)
     out.append_text(left)
+    trailing = right.cell_len + 1 if right.cell_len > 0 else 0
+    gap = width - left.cell_len - trailing
+    if gap >= 3:
+        out.append(" ")
+        out.append("─" * (gap - 2), style=TAB_RULE_STYLE)
+        out.append(" ")
+    elif right.cell_len > 0:
+        out.append(" " * max(1, gap))
     if right.cell_len > 0:
-        pad = width - left.cell_len - right.cell_len - 1
-        out.append(" " * max(1, pad))
         out.append_text(right)
         out.append(" ")
     if out.cell_len > width:

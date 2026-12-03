@@ -717,7 +717,8 @@ def quota_frame(
     )
 
     right = header_right_badge(today, nav.flash_message)
-    parts = [Text("t3-top", style="bold cyan"), Text("Quota", style="bold"), Text(_WIN_LABELS.get(nav.quota_win, nav.quota_win), style="cyan")]
+    # The active tab already names the page, so the header shows only the window.
+    parts = [Text("t3-top", style="bold cyan"), Text(_WIN_LABELS.get(nav.quota_win, nav.quota_win), style="cyan")]
     if refreshing:
         parts.append(Text("refreshing…", style="dim"))
     while True:

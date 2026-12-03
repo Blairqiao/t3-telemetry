@@ -1483,20 +1483,6 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
 
     t3_top = Text("t3-top", style="bold cyan")
 
-    today_seg = Text()
-    today_seg.append("today ", style="dim")
-    if usage is not None and hasattr(usage, "periods") and "today" in usage.periods:
-        today_period = usage.periods["today"]
-        if today_period is not None and hasattr(today_period, "stats") and today_period.stats is not None:
-            stats = filter_period_stats(today_period.stats, nav.home_provider)
-            val = stats.cost.total if nav.measure == "usd" else stats.tokens.total
-            total_str = format_measure(val, nav.measure)
-        else:
-            total_str = "…"
-    else:
-        total_str = "…"
-    today_seg.append_text(magnitude_text(total_str, is_total=True))
-
     this_hour_seg = Text()
     this_hour_seg.append("this hour ", style="dim")
     if usage is not None and hasattr(usage, "hour_value"):
@@ -1521,13 +1507,13 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     right = header_right_badge(now, getattr(nav, "flash_message", None))
     suffix_len = right.cell_len
 
+    # Today/week totals live in the Usage strip below, so the header carries
+    # only live status: what's running, this hour's burn, and sync state.
     candidates = []
     if syncing:
-        candidates.append([t3_top, today_seg, this_hour_seg, running_seg, syncing_seg])
-    candidates.append([t3_top, today_seg, this_hour_seg, running_seg])
-    candidates.append([t3_top, today_seg, running_seg])
-    # The running count outranks today's total once only one segment fits.
-    candidates.append([t3_top, running_seg] if running_count else [t3_top, today_seg])
+        candidates.append([t3_top, running_seg, this_hour_seg, syncing_seg])
+    candidates.append([t3_top, running_seg, this_hour_seg])
+    candidates.append([t3_top, running_seg])
 
     def _assemble(parts: list[Text]) -> Text:
         t = Text()
