@@ -3047,6 +3047,12 @@ def limit_bar(used: float, width: int = 10) -> Text:
     return bar
 
 
+def _pace_pct(resets_at: datetime, now: datetime, window: timedelta) -> Text:
+    """`` 40%`` (dim, right-aligned to 3 digits so columns line up): the share of the
+    window already elapsed, i.e. the usage you'd be at if spending evenly."""
+    return Text(f" {round(_window_elapsed(resets_at, now, window) * 100):>3d}%", style="dim")
+
+
 # (5h tail variant, weekly variant) pairs, richest first; None drops that part.
 _LIMIT_LEVELS = ((0, 0), (1, 0), (2, 0), (2, 1), (3, 1), (3, 2), (3, 3), (3, None))
 
@@ -3063,7 +3069,8 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
             f"  resets in {left}",
             f"  {left}",
         )[variant]
-        tail = Text(base, style="dim")
+        tail = _pace_pct(row.resets_at, now, WINDOW) if variant < 3 and row.used is not None else Text()
+        tail.append(base, style="dim")
         if variant == 0 and row.used is not None:
             eta = pace_runout_seconds(row.used, row.resets_at, now, WINDOW)
             if eta is not None:
@@ -3077,7 +3084,7 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
 
 
 def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week  20% ↓ █░░░░░  Sat 13:59 · in 4d 10h``."""
+    """The weekly window after the 5h part: ``│ week  20% ↓ █░░░░░  43%  Sat 13:59 · in 4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
@@ -3094,6 +3101,7 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
     if variant < 2:
         tail.append(" ")
         tail.append_text(limit_bar(used, 6))
+        tail.append_text(_pace_pct(row.weekly_resets_at, now, timedelta(days=7)))
         reset = row.weekly_resets_at.astimezone(now.tzinfo)
         tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}", style="dim")
     elif variant == 2:

@@ -441,7 +441,7 @@ def test_session_pace_tracks_elapsed_window():
         assert arrow in limits_strip([row], NOW, 80).plain
         # limit_lines shows the same arrow next to the used % and bar.
         line = limit_lines([row], NOW, 80)[0].plain
-        assert f"{round(used * 100)}% {arrow} █" in line and "pace" not in line
+        assert f"{round(used * 100)}% {arrow} █" in line and "░  50%" in line and "pace" not in line
     expired = LimitRow("c", "codex", "Codex", 0.7, NOW, NOW)
     assert not any(arrow in limits_strip([expired], NOW, 80).plain for arrow in "↑↓→")
     assert not any(arrow in limit_lines([expired], NOW, 80)[0].plain for arrow in "↑↓→")
@@ -453,7 +453,7 @@ def test_weekly_pace_tracks_seven_day_window():
                        weekly_resets_at=NOW + timedelta(days=3.5))
         assert f"(wk {round(used * 100)}% {arrow})" in limits_strip([row], NOW, 100).plain
         line = limit_lines([row], NOW, 100)[0].plain
-        assert f"week  {round(used * 100)}% {arrow} █" in line and "pace" not in line
+        assert f"week  {round(used * 100)}% {arrow} █" in line and "░  50%" in line and "pace" not in line
         assert line.count("│") == 1  # weekly divider
     expired = LimitRow("c", "codex", "Codex", weekly_used=0.7, weekly_resets_at=NOW)
     assert not any(arrow in limits_strip([expired], NOW, 100).plain for arrow in "↑↓→")
