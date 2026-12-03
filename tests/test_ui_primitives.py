@@ -910,7 +910,7 @@ def test_limit_bar_pace_marker_and_backward_compat():
         assert bar.cell_len == 10
         assert bar.plain[expected_idx] == "│"
         if elapsed >= 0.5:
-            assert any(s.start == expected_idx and s.style == "bold bright_white" for s in bar.spans)
+            assert any(s.start == expected_idx and s.style.startswith("bold bright_white") for s in bar.spans)
 
     # Over pace: 40% used (60% left) at 30% elapsed (70% time left) -> marker at col 6, bold bright_red
     over = limit_bar(0.4, 10, elapsed=0.3)
@@ -918,6 +918,15 @@ def test_limit_bar_pace_marker_and_backward_compat():
     marker_pos = round(0.7 * 9)  # 6
     assert over.plain[marker_pos] == "│"
     assert any(s.start == marker_pos and s.style == "bold bright_red" for s in over.spans)
+
+    # A marker inside the fill sits on the fill color, so the bar has no gap.
+    inside = limit_bar(0.2, 10, elapsed=0.5)  # 8 filled, marker at col 4
+    assert any(s.start == 4 and s.style == "bold bright_white on green" for s in inside.spans)
+    # Over pace on a red fill: the marker stays visible in white.
+    red = limit_bar(0.9, 10, elapsed=0.0)  # 1 filled, marker at col 9 in the track
+    assert any(s.start == 9 and s.style == "bold bright_white" for s in red.spans)
+    red_inside = limit_bar(0.9, 10, elapsed=0.95)  # marker at col 0 inside the red fill
+    assert any(s.start == 0 and s.style == "bold bright_white on red" for s in red_inside.spans)
 
 
 def test_usage_card_lines_and_usage_row_line():

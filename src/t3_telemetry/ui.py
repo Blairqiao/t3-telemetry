@@ -3019,11 +3019,14 @@ def limit_bar(used: float, width: int = 10, *, elapsed: float | None = None) -> 
     time_remaining = 1.0 - clamped_elapsed
     marker_idx = max(0, min(width - 1, round(time_remaining * (width - 1))))
     over_pace = remaining < time_remaining - 0.005
-    marker_style = "bold bright_red" if over_pace else "bold bright_white"
+    # Red on a red fill would vanish, so the marker turns white there.
+    marker_style = "bold bright_red" if over_pace and fill_style != "red" else "bold bright_white"
     bar = Text()
     for i in range(width):
         if i == marker_idx:
-            bar.append("│", style=marker_style)
+            # Inside the fill, paint the cell's background so the marker reads as
+            # a line drawn on the bar rather than a gap cut out of it.
+            bar.append("│", style=f"{marker_style} on {fill_style}" if i < filled else marker_style)
         elif i < filled:
             bar.append("█", style=fill_style)
         else:
