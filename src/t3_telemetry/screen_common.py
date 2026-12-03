@@ -7,7 +7,7 @@ from rich.text import Text
 from t3_telemetry.models import ThreadTelemetryNode
 from t3_telemetry.providers import family_label
 from t3_telemetry.tui import TOP_TABS, NavigationState
-from t3_telemetry.ui import PROVIDER_STYLES, boxed, format_measure, hstack
+from t3_telemetry.ui import PROVIDER_STYLES, boxed, format_measure, hstack, provider_shape
 from t3_telemetry.usage import node_cost, pricing_state
 
 _TAB_INACTIVE_STYLE = "#8a8a8a"
@@ -21,8 +21,8 @@ def inspector_layout(width: int, height: int, enabled: bool) -> tuple[int, int, 
     if width >= 110:
         list_width = round(width * 0.6)
         return list_width, height, width - list_width - 1, height
-    if height >= 12:
-        inspector_height = min(20, height - 4, max(11, height * 2 // 5))
+    if height >= 14:
+        inspector_height = min(11, height - 5)
         return width, height - inspector_height, width, inspector_height
     return width, height, 0, 0
 
@@ -75,7 +75,7 @@ def _provider_chip(provider: str, *, short: bool = False) -> Text:
         chip.append("All", style="dim")
     else:
         fam = family_label(provider)
-        chip.append(fam, style=f"bold {PROVIDER_STYLES.get(fam, 'cyan')}")
+        chip.append(f"{provider_shape(fam)} {fam}", style=f"bold {PROVIDER_STYLES.get(fam, 'cyan')}")
     chip.append(" (f)", style="dim")
     return chip
 
@@ -173,6 +173,7 @@ _HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
             ("↑↓ / j k", "Move row selection"),
             ("Enter / e", "Open chat / subagent"),
             ("t", "Toggle T3 / All"),
+            ("v", "Calendar / Rolling"),
             ("i", "Toggle Inspector"),
             ("Tab / 1 2", "Overview / Subagents"),
             ("m", "Expand model rows"),
@@ -182,8 +183,14 @@ _HELP_GROUPS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
     (
         "Usage",
         (
-            ("Enter / d", "Window (7/14/30/90d)"),
-            ("↑↓ / j k", "Scroll dashboard"),
+            ("a / d", "Cycle period"),
+            ("v", "Calendar / Rolling"),
+            ("[ / ]", "Shift dates"),
+            ("t", "Reset to now"),
+            ("g", "Graph split (prov/scope)"),
+            ("m", "Expand model rows"),
+            ("$ / c", "Toggle tokens / cost"),
+            ("↑↓ / j k", "Scroll page"),
             ("r", "Refresh usage data"),
         ),
     ),

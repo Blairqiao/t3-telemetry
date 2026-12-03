@@ -29,6 +29,7 @@ from t3_telemetry.ui import (
     format_tokens,
     header_right_badge,
     magnitude_text,
+    provider_shape,
     renderable_lines,
     section_rule,
     short_model,
@@ -375,7 +376,7 @@ def _window_section_lines(
                 entry.instance_id, entry.pool, compact=True, omit_all=True, account_labels=account_labels
             )
             header = Text(no_wrap=True)
-            header.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
+            header.append(f"{provider_shape(fam)} ", style=PROVIDER_STYLES.get(fam, "dim"))
             header.append(label, style="bold")
             if status_note:
                 header.append(f"  ({status_note})", style="dim")
@@ -394,7 +395,7 @@ def _window_section_lines(
                 m_line.append_text(_relative_text(rel, dimmed=low))
                 fitted_m_line = _fit(m_line, width)
                 if is_selected:
-                    fitted_m_line.stylize_before(SELECTED_ROW_STYLE)
+                    fitted_m_line.stylize(SELECTED_ROW_STYLE)
                 model_line_indices[m_key] = len(lines)
                 lines.append(fitted_m_line)
 
@@ -419,7 +420,7 @@ def _window_section_lines(
                     stats.append_text(eff_cell)
                 fitted_stats = _fit(stats, width)
                 if is_selected:
-                    fitted_stats.stylize_before(SELECTED_ROW_STYLE)
+                    fitted_stats.stylize(SELECTED_ROW_STYLE)
                 lines.append(fitted_stats)
                 if is_expanded:
                     levels_line = _model_effort_levels_text(effort, fam, model.model, measure=measure, unit=unit)
@@ -467,7 +468,7 @@ def _window_section_lines(
             entry.instance_id, entry.pool, compact=compact_names, omit_all=True, account_labels=account_labels
         )
         pool_cell = Text(no_wrap=True)
-        pool_cell.append("● ", style=PROVIDER_STYLES.get(fam, "dim"))
+        pool_cell.append(f"{provider_shape(fam)} ", style=PROVIDER_STYLES.get(fam, "dim"))
         pool_cell.append(label, style="bold")
         if status_note:
             pool_cell.append(f"  ({status_note})", style="dim")
@@ -603,7 +604,7 @@ def _quota_body(
         if provider_lines:
             note = "all models" if nav.quota_expanded else "confident fits"
             title = Text.assemble(
-                ("● ", PROVIDER_STYLES.get(family, "dim")),
+                (f"{provider_shape(family)} ", PROVIDER_STYLES.get(family, "dim")),
                 (family, f"bold {PROVIDER_STYLES.get(family, 'cyan')}"),
             )
             current_body_len = len(body)

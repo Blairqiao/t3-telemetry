@@ -9,7 +9,13 @@ from typing import Any, Callable, Mapping
 from t3_telemetry.context_history import ContextHistoryStore
 from t3_telemetry.providers import provider_family, provider_key
 from t3_telemetry.reasoning import DEFAULT_BASELINE_LEVEL
-from t3_telemetry.usage import USAGE_WINDOWS, ChatModelHistory
+from t3_telemetry.usage import (
+    PERIOD_LABELS,
+    ChatModelHistory,
+    offset_for,
+    period_keys,
+    period_window,
+)
 
 
 HOME_PROVIDERS = ("all", "claude", "codex", "antigravity")
@@ -150,7 +156,11 @@ class NavigationState:
     measure: str = "tokens"
     models_expanded: bool = False       # provider/model tables show per-model rows
     inspector: bool = True
-    usage_days: int = 14
+    selected_period: str = "today"      # "today"|"week"|"month"|"lifetime" or "24h"|"7d"|"30d"|"90d"
+    window_mode: str = "calendar"       # "calendar" | "rolling"
+    period_offset: int = 0              # shifted by [ / ] on Usage, reset by t on Usage
+    period_min_offsets: dict[str, int] = field(default_factory=dict)
+    graph_split: str = "provider"       # "provider" | "scope" (toggled by g on Usage)
     usage_scroll: int = 0
     usage_max_scroll: int = 0
     usage_refresh_requested: bool = False
@@ -228,11 +238,66 @@ class NavigationState:
             self.reconcile(self.ids)
         self.flash_message = f"Provider: {self.home_provider.capitalize()}"
 
-    def cycle_usage_days(self, delta: int = 1) -> None:
-        idx = USAGE_WINDOWS.index(self.usage_days) if self.usage_days in USAGE_WINDOWS else 1
-        self.usage_days = USAGE_WINDOWS[(idx + delta) % len(USAGE_WINDOWS)]
+    def _clamp_offset(self, key: str, offset: int) -> int:
+        if key == "lifetime":
+            return 0
+        clamped = min(0, offset)
+        min_bound = self.period_min_offsets.get(key)
+        if min_bound is not None:
+            clamped = max(min_bound, clamped)
+        return clamped
+
+    def toggle_window_mode(self) -> None:
+        old_keys = period_keys(self.window_mode)
+        new_mode = "rolling" if self.window_mode == "calendar" else "calendar"
+        new_keys = period_keys(new_mode)
+        if self.selected_period in old_keys:
+            self.selected_period = new_keys[old_keys.index(self.selected_period)]
+        elif self.selected_period not in new_keys:
+            self.selected_period = new_keys[0]
+        self.window_mode = new_mode
+        self.period_offset = 0
         self.usage_scroll = 0
-        self.flash_message = f"Usage window: last {self.usage_days} days"
+        mode_label = "Rolling" if new_mode == "rolling" else "Calendar"
+        self.flash_message = f"Mode: {mode_label}"
+
+    def cycle_period(self, now: datetime, reverse: bool = False) -> None:
+        keys = period_keys(self.window_mode)
+        curr = self.selected_period if self.selected_period in keys else keys[0]
+        curr_idx = keys.index(curr)
+        step = -1 if reverse else 1
+        new_key = keys[(curr_idx + step) % len(keys)]
+        w = period_window(curr, now, self.period_offset)
+        anchor = now if (w.start <= now < w.end) else w.start
+        new_offset = self._clamp_offset(new_key, offset_for(new_key, anchor, now))
+        self.selected_period = new_key
+        self.period_offset = new_offset
+        self.usage_scroll = 0
+        self.flash_message = f"Period: {PERIOD_LABELS.get(new_key, new_key)}"
+
+    def shift_period(self, delta: int) -> None:
+        new_offset = self._clamp_offset(self.selected_period, self.period_offset + delta)
+        if new_offset != self.period_offset:
+            self.period_offset = new_offset
+            self.usage_scroll = 0
+            self.flash_message = "Current period" if new_offset == 0 else f"Shifted {new_offset:+d}"
+
+    def reset_period_offset(self) -> None:
+        self.period_offset = 0
+        self.usage_scroll = 0
+        self.flash_message = "Current period"
+
+    def sync_period_bounds(self, bounds: dict[str, int]) -> None:
+        self.period_min_offsets = dict(bounds)
+        clamped = self._clamp_offset(self.selected_period, self.period_offset)
+        if clamped != self.period_offset:
+            self.period_offset = clamped
+            self.usage_scroll = 0
+
+    def toggle_graph_split(self) -> None:
+        self.graph_split = "scope" if self.graph_split == "provider" else "provider"
+        self.usage_scroll = 0
+        self.flash_message = f"Graph: {self.graph_split}"
 
     def reconcile_roots(self, roots, external=(), history: Mapping[str, ChatModelHistory] | None = None) -> None:
         chats = home_chats(roots, external, history)
@@ -420,7 +485,7 @@ class NavigationState:
                 if target and target in screen.child_ids:
                     self.stack.append(ScreenState(node_id=target))
         elif route == "usage":
-            self.cycle_usage_days(1)
+            return
         elif route == "quota":
             self.toggle_quota_effort()
         elif self.selected_id:
@@ -494,7 +559,7 @@ class TerminalAdapter:
         return (24, 80)
 
 
-def _handle_overview(nav: NavigationState, key: str) -> None:
+def _handle_overview(nav: NavigationState, key: str, _clock: Callable[[], datetime]) -> None:
     if key in ("UP", "k", "w", "W"):
         nav.move(-1)
     elif key in ("DOWN", "j", "s", "S"):
@@ -503,6 +568,8 @@ def _handle_overview(nav: NavigationState, key: str) -> None:
         nav.enter()
     elif key in ("t", "T"):
         nav.cycle_home_chat_scope(1)
+    elif key in ("v", "V"):
+        nav.toggle_window_mode()
     elif key in ("i", "I"):
         nav.toggle_inspector()
     elif key in ("$", "c", "C"):
@@ -511,9 +578,25 @@ def _handle_overview(nav: NavigationState, key: str) -> None:
         nav.escape()
 
 
-def _handle_usage(nav: NavigationState, key: str) -> None:
-    if key in ("ENTER", "e", "E", "d", "D", " ", chr(13), chr(10)):
-        nav.cycle_usage_days(1)
+def _handle_usage(nav: NavigationState, key: str, clock: Callable[[], datetime]) -> None:
+    if key in ("a", "A"):
+        nav.cycle_period(clock(), reverse=True)
+    elif key in ("d", "D"):
+        nav.cycle_period(clock(), reverse=False)
+    elif key in ("v", "V"):
+        nav.toggle_window_mode()
+    elif key == "[":
+        nav.shift_period(-1)
+    elif key == "]":
+        nav.shift_period(1)
+    elif key in ("t", "T"):
+        nav.reset_period_offset()
+    elif key in ("g", "G"):
+        nav.toggle_graph_split()
+    elif key in ("m", "M"):
+        nav.toggle_models()
+    elif key in ("$", "c", "C"):
+        nav.toggle_measure()
     elif key in ("UP", "k", "w", "W"):
         nav.move(-1)
     elif key in ("DOWN", "j", "s", "S"):
@@ -525,7 +608,7 @@ def _handle_usage(nav: NavigationState, key: str) -> None:
         nav.escape()
 
 
-def _handle_quota(nav: NavigationState, key: str) -> None:
+def _handle_quota(nav: NavigationState, key: str, _clock: Callable[[], datetime]) -> None:
     if key in ("UP", "k", "w", "W"):
         nav.move(-1)
     elif key in ("DOWN", "j", "s", "S"):
@@ -551,7 +634,7 @@ def _handle_quota(nav: NavigationState, key: str) -> None:
         nav.escape()
 
 
-def _handle_session(nav: NavigationState, key: str) -> None:
+def _handle_session(nav: NavigationState, key: str, _clock: Callable[[], datetime]) -> None:
     screen = nav.current_screen
     if key == "1":
         nav.toggle_session_tab("overview")
@@ -577,7 +660,7 @@ def _handle_session(nav: NavigationState, key: str) -> None:
         nav.escape()
 
 
-_HANDLERS: dict[str, Callable[[NavigationState, str], None]] = {
+_HANDLERS: dict[str, Callable[[NavigationState, str, Callable[[], datetime]], None]] = {
     "overview": _handle_overview,
     "usage": _handle_usage,
     "quota": _handle_quota,
@@ -636,7 +719,7 @@ class TelemetryBrowser:
 
         handler = _HANDLERS.get(route)
         if handler is not None:
-            handler(nav, key)
+            handler(nav, key, self.clock)
         return True
 
 

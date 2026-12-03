@@ -154,8 +154,8 @@ def _child_table(node: ThreadTelemetryNode, screen: ScreenState, window: list, s
         selected = child.thread_id == selected_id
         highlighted = selected and focused
         title = Text()
-        title.append(f"{ROW_POINTER} " if selected else "  ", style="bold cyan" if highlighted else "dim")
-        title.append(child.title or child.thread_id, style=get_status_style(child.status) or "bold")
+        title.append(f"{ROW_POINTER} " if selected else "  ", style="bold" if highlighted else "bold cyan")
+        title.append(child.title or child.thread_id, style="" if highlighted else (get_status_style(child.status) or "bold"))
         # Recursive counts of the child's own descendants; running is distinct from the total.
         running = child.rollup_metrics.active_subagents
         total = child.rollup_metrics.total_subagents

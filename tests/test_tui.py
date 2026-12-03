@@ -260,8 +260,8 @@ def test_list_viewport_row_budget_60x24_select_30th_chat():
 
     # The layout must not overflow 24 lines
     assert len(lines) == 24
-    # The 30th chat must be visible with selection marker ▎
-    assert any("▎" in line and "029" in line for line in lines)
+    # The 30th chat must be visible with selection marker ▶
+    assert any("▶" in line and "029" in line for line in lines)
     # Long titles must be ellipsized to stay on one row
     assert any("…" in line for line in lines)
 
@@ -435,8 +435,8 @@ def test_detail_viewport_row_budget_60x24_with_subagents():
     lines = buf.getvalue().splitlines()
 
     assert len(lines) == 24
-    # Immediate subagent must be visible with selection marker ▎ on dedicated tab
-    assert any("▎" in line and "Immediate Subagent" in line for line in lines)
+    # Immediate subagent must be visible with selection marker ▶ on dedicated tab
+    assert any("▶" in line and "Immediate Subagent" in line for line in lines)
     # Border tab has subagents tab active
     assert any("2 ● Subagents 1" in line for line in lines)
 
@@ -908,7 +908,7 @@ def test_child_selection_is_visible_after_every_key_across_all_children(height, 
     visible_rows_seen = set()
     for expected in range(1, 6):
         lines = _render_lines(node, nav, height, width)
-        assert any("▎" in line and f"Child {expected}" in line for line in lines), (expected, lines)
+        assert any("▶" in line and f"Child {expected}" in line for line in lines), (expected, lines)
         visible_rows_seen.add(sum(1 for line in lines if "Child " in line and "0.0s" in line))
         browser.handle_key("DOWN")
     # Tall sizes expand the list to show all five rows.
@@ -917,7 +917,7 @@ def test_child_selection_is_visible_after_every_key_across_all_children(height, 
     for expected in range(5, 0, -1):
         browser.handle_key("UP") if expected < 5 else None
         lines = _render_lines(node, nav, height, width)
-        assert any("▎" in line and f"Child {expected}" in line for line in lines)
+        assert any("▶" in line and f"Child {expected}" in line for line in lines)
 
 
 def test_enter_dispatches_strictly_by_focus():
@@ -1286,7 +1286,8 @@ def test_footer_line_session_and_routes():
     from t3_telemetry.models import ThreadTelemetryNode
     from t3_telemetry.tui import ScreenState
 
-    assert _footer_line(NavigationState(), None, 100).plain == "↑↓ move  Enter open  t T3/All  I inspector  $ cost  ? keys  q quit"
+    assert _footer_line(NavigationState(), None, 100).plain == "↑/↓ move  Enter open  t T3/All  v mode  i inspector  $ cost  ? keys  q quit"
+    assert _footer_line(NavigationState(tab="usage"), None, 100).plain == "a/d period  v mode  [/] dates  g split  m models  $ cost  ? keys  q quit"
 
     child = ThreadTelemetryNode(thread_id="c1", title="Child", driver="codex", provider_instance_id="codex", model="m")
     parent = ThreadTelemetryNode(thread_id="p1", title="Parent", driver="codex", provider_instance_id="codex", model="m", subagents=[child])
@@ -1367,7 +1368,7 @@ def test_chat_list_shows_lifetime_totals_in_active_measure():
         buf = io.StringIO()
         frame = _browser_frame([record], None, nav, 30, 100, usage=usage, now=usage.generated_at)
         Console(file=buf, width=100, height=30, color_system=None).print(frame)
-        return [line for line in buf.getvalue().splitlines() if "▎ Root chat" in line]
+        return [line for line in buf.getvalue().splitlines() if "▶ Root chat" in line]
 
     assert render("tokens")[0].rstrip(" │").endswith("1.50M")
     assert render("usd")[0].rstrip(" │").endswith("$6.00")
@@ -1387,9 +1388,10 @@ def test_chats_pointer_stays_but_highlight_only_when_focused():
     nav.selected_id = "th-1"
     focused = _root_list_rows(home_chats([root]), nav, 5, 60, None, True)
     unfocused = _root_list_rows(home_chats([root]), nav, 5, 60, None, False)
-    assert "▎ Only chat" in focused[0].plain
-    assert "▎ Only chat" in unfocused[0].plain
-    assert not any("on #262626" in str(span.style) for span in unfocused[0].spans)
+    assert "▶ Only chat" in focused[0].plain
+    assert "▶ Only chat" in unfocused[0].plain
+    assert any("bold cyan" in str(span.style) for span in focused[0].spans)
+    assert not any("bold cyan" in str(span.style) for span in unfocused[0].spans)
 
 
 def test_root_list_shows_syncing_for_missing_usage():
@@ -1842,21 +1844,66 @@ def test_flat_router_tabs_providers_usage_windows_help_and_escape():
     browser.handle_key("I")
     assert nav.inspector is True
 
-    # Usage tab: Enter / d / Space cycle usage_days (7, 14, 30, 90) with flash toast & scroll reset
+    # v toggles Calendar / Rolling mode right on Overview
+    assert nav.window_mode == "calendar" and nav.selected_period == "today"
+    browser.handle_key("v")
+    assert nav.window_mode == "rolling" and nav.selected_period == "24h"
+    assert nav.flash_message == "Mode: Rolling"
+    browser.handle_key("V")
+    assert nav.window_mode == "calendar" and nav.selected_period == "today"
+    assert nav.flash_message == "Mode: Calendar"
+
+    # Usage tab: a/d cycle periods, v toggles mode, [/] shift dates, t resets, g splits graph, m models, $ cost
     browser.handle_key("2")
-    assert nav.usage_days == 14
+    assert nav.route == "usage"
+    nav.sync_period_bounds({"today": -3, "week": -2, "month": -1, "lifetime": 0})
     nav.usage_max_scroll = 10
     browser.handle_key("j")
     assert nav.usage_scroll == 1
+
+    # d / a cycle periods without switching top-level tab
     browser.handle_key("d")
-    assert nav.usage_days == 30 and nav.usage_scroll == 0
-    assert nav.flash_message == "Usage window: last 30 days"
-    browser.handle_key("ENTER")
-    assert nav.usage_days == 90
-    browser.handle_key(" ")
-    assert nav.usage_days == 7
-    browser.handle_key("D")
-    assert nav.usage_days == 14
+    assert nav.route == "usage" and nav.selected_period == "week" and nav.usage_scroll == 0
+    assert nav.flash_message == "Period: This week"
+    browser.handle_key("d")
+    assert nav.selected_period == "month"
+    browser.handle_key("a")
+    assert nav.selected_period == "week"
+
+    # [ / ] shift period offset within bounds, t resets to 0
+    browser.handle_key("[")
+    assert nav.period_offset == -1
+    browser.handle_key("[")
+    assert nav.period_offset == -2
+    browser.handle_key("[")  # clamped at min_offset -2
+    assert nav.period_offset == -2
+    browser.handle_key("]")
+    assert nav.period_offset == -1
+    browser.handle_key("t")
+    assert nav.period_offset == 0 and nav.flash_message == "Current period"
+
+    # v toggles Rolling mode and maps week -> 7d
+    browser.handle_key("v")
+    assert nav.window_mode == "rolling" and nav.selected_period == "7d" and nav.period_offset == 0
+    browser.handle_key("v")
+    assert nav.window_mode == "calendar" and nav.selected_period == "week"
+
+    # g toggles graph split, m expands models, $ toggles measure, r refreshes
+    assert nav.graph_split == "provider"
+    browser.handle_key("g")
+    assert nav.graph_split == "scope" and nav.flash_message == "Graph: scope"
+    browser.handle_key("G")
+    assert nav.graph_split == "provider"
+    assert nav.models_expanded is False
+    browser.handle_key("m")
+    assert nav.models_expanded is True
+    browser.handle_key("M")
+    assert nav.models_expanded is False
+    assert nav.measure == "tokens"
+    browser.handle_key("$")
+    assert nav.measure == "usd"
+    browser.handle_key("$")
+    assert nav.measure == "tokens"
     browser.handle_key("r")
     assert nav.usage_refresh_requested is True
     assert nav.flash_message == "Refreshed usage"
@@ -1959,7 +2006,7 @@ def test_browser_frame_threads_live_index_through_every_screen_and_alias():
     home.reconcile([node.thread_id])
     for kwargs in ({}, {"quota_effort": None}, {"period_effort": None}, {"effort": None}, {"unknown_metric": 1}):
         text = frame_text(home, **kwargs)
-        assert " 40 " in next(line for line in text.splitlines() if "▎ Parent" in line)  # the list row
+        assert " 40 " in next(line for line in text.splitlines() if "▶ Parent" in line)  # the list row
         assert "Bash" in text and "40 output tok/s" in text and "2 running" in text and "7s ago" in text  # Inspector
     # Session precedence: the detail view renders its own screen; Overview live detail stays off it.
     detail = _open_overview(node)

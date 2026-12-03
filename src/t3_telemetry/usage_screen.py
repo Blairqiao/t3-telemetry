@@ -1,51 +1,53 @@
-"""3-row multi-provider Usage dashboard renderer."""
+"""Usage page renderer: Breakdown, Usage over time, Providers & models, and Activity heatmap | Highlights."""
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Sequence
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING
 
 from rich import box
 from rich.console import Group
 from rich.panel import Panel
 from rich.text import Text
 
-from t3_telemetry.insights import _usd as format_usd
+from t3_telemetry.insights import _usd as format_usd, kind_values
 from t3_telemetry.providers import family_label
 from t3_telemetry.ui import (
     CHART_AQUA,
     CHART_BLUE,
     CHART_NEUTRAL,
-    CHART_ORANGE,
     CHART_VIOLET,
     CHART_YELLOW,
     HEADER_SEP,
+    PROVIDER_SHAPES,
     PROVIDER_STYLES,
+    _period_cost_text,
     boxed,
+    build_period_model_table,
+    format_measure,
     format_tokens,
     header_right_badge,
     hstack,
-    short_model,
+    kind_bar_line,
+    magnitude_text,
+    period_model_rows,
+    period_speed_lines,
+    period_summary_lines,
+    provider_shape,
+    renderable_lines,
+    usage_graph_lines,
 )
 from t3_telemetry.usage import (
+    PERIOD_LABELS,
+    ROLLING_PERIODS,
     HeatmapData,
-    ModelDashboardRow,
     PaceHighlights,
-    SpanUsageRow,
-    UsageDashboardData,
+    PeriodUsage,
     UsageReport,
-    WindowSummary,
 )
 
 if TYPE_CHECKING:
     from t3_telemetry.tui import NavigationState
-
-PROVIDER_GLYPHS: dict[str, str] = {
-    "Antigravity": "◆",
-    "Claude": "●",
-    "Codex": "▲",
-    "Other": "○",
-}
 
 TOKEN_STYLE = f"bold {CHART_AQUA}"
 COST_STYLE = f"bold {CHART_YELLOW}"
@@ -62,8 +64,6 @@ HEATMAP_SHADES: tuple[str, ...] = (
 )
 FUTURE_CELL_STYLE = "#4e4e4e"
 WEEKDAY_LABELS: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-
-_MAX_MODEL_ROWS = 10
 
 
 def _fit(line: Text, width: int) -> Text:
@@ -101,32 +101,6 @@ def _lr_line(left: Text, right: Text, width: int, min_gap: int = 1) -> Text:
     return _fit(out, width)
 
 
-def _cost_text(
-    usd: float,
-    pricing_state: str,
-    total_tokens: int,
-    *,
-    zero_dash: bool = True,
-    bold: bool = True,
-) -> Text:
-    if total_tokens <= 0 and zero_dash:
-        return Text("—", style=DIM_STYLE)
-    if pricing_state == "all_unpriced":
-        return Text("unpriced", style=DIM_STYLE)
-    label = f"~{format_usd(usd)}"
-    if pricing_state == "partial":
-        label += "+"
-    return Text(label, style=COST_STYLE if bold else CHART_YELLOW)
-
-
-def _format_span_dates(start: date, end: date) -> str:
-    if start == end:
-        return f"{start.day} {start:%b}"
-    if start.month == end.month and start.year == end.year:
-        return f"{start.day}–{end.day} {end:%b}"
-    return f"{start.day} {start:%b}–{end.day} {end:%b}"
-
-
 def _half_cell_bar(pct: float, width: int, fill_style: str) -> Text:
     """Render a sleek half-cell progress bar using ``━``, ``╸``, and ``─``."""
     if width <= 0:
@@ -154,266 +128,6 @@ def _section_rule(title: str, width: int) -> Text:
         out.append(" ")
         out.append("─" * rem, style=RULE_STYLE)
     return _fit(out, width)
-
-
-def _cache_hit_line(pct: float | None, width: int) -> Text:
-    out = Text(no_wrap=True)
-    if pct is None or pct <= 0.0:
-        out.append("○ no cache", style=MUTED_STYLE)
-    else:
-        style = CHART_AQUA if pct >= 50.0 else CHART_BLUE
-        out.append("● ", style=style)
-        out.append(f"{round(pct)}% cache hit", style=style)
-    return _fit(out, width)
-
-
-def _render_kpi_row(data: UsageDashboardData, width: int) -> list[Text]:
-    items: tuple[tuple[str, WindowSummary], ...] = (
-        ("Today", data.today),
-        ("Last 7d", data.last_7d),
-        ("Last 30d", data.last_30d),
-    )
-    if width < 74:
-        iw = max(1, width - 4)
-        rows: list[Text] = []
-        for label, summary in items:
-            left = Text(no_wrap=True)
-            left.append(f"{label:<8} ", style=MUTED_STYLE)
-            tok_style = TOKEN_STYLE if summary.total_tokens > 0 else DIM_STYLE
-            left.append(format_tokens(summary.total_tokens), style=tok_style)
-            right = _cost_text(summary.cost_usd, summary.pricing_state, summary.total_tokens)
-            if iw >= 42 and summary.cache_hit_pct is not None and summary.cache_hit_pct > 0:
-                hit_style = CHART_AQUA if summary.cache_hit_pct >= 50.0 else CHART_BLUE
-                right_with_hit = Text(no_wrap=True)
-                right_with_hit.append(f"{round(summary.cache_hit_pct)}% hit  ", style=hit_style)
-                right_with_hit.append_text(right)
-                right = right_with_hit
-            rows.append(_lr_line(left, right, iw))
-        return boxed(rows, width, title="Summary", focused=False)
-
-    avail = width - 2
-    base, rem = divmod(avail, 3)
-    widths = [base + (1 if i < rem else 0) for i in range(3)]
-    min_inner = min(widths) - 4
-
-    in_out_texts = [
-        f"{format_tokens(s.prompt_tokens)} in · {format_tokens(s.output_tokens)} out"
-        for _, s in items
-    ]
-    split_in_out = any(len(txt) > min_inner for txt in in_out_texts)
-    card_height = 6 if split_in_out else 5
-
-    cards: list[list[Text]] = []
-    for (title, summary), card_w, io_text in zip(items, widths, in_out_texts):
-        iw = max(1, card_w - 4)
-        tok_text = Text(
-            format_tokens(summary.total_tokens),
-            style=TOKEN_STYLE if summary.total_tokens > 0 else DIM_STYLE,
-        )
-        cost_t = _cost_text(summary.cost_usd, summary.pricing_state, summary.total_tokens)
-        line1 = _lr_line(tok_text, cost_t, iw)
-        body: list[Text] = [line1]
-        if split_in_out:
-            body.append(_fit(Text(f"{format_tokens(summary.prompt_tokens)} in", style=MUTED_STYLE), iw))
-            body.append(_fit(Text(f"{format_tokens(summary.output_tokens)} out", style=MUTED_STYLE), iw))
-        else:
-            body.append(_fit(Text(io_text, style=MUTED_STYLE), iw))
-        body.append(_cache_hit_line(summary.cache_hit_pct, iw))
-        cards.append(boxed(body, card_w, title=title, focused=False, height=card_height))
-    return hstack(cards, widths, gap=1)
-
-
-def _format_share(share_pct: float) -> str:
-    if share_pct <= 0.0:
-        return "0%"
-    if share_pct < 1.0:
-        return "<1%"
-    return f"{round(share_pct)}%"
-
-
-def _models_body(models: Sequence[ModelDashboardRow], iw: int) -> list[Text]:
-    total_w = 7
-    share_w = 6
-    cost_w = 9 if iw >= 42 else 8
-    fixed = total_w + share_w + cost_w + 3  # 3 single-space separators
-    name_w = max(8, iw - fixed)
-
-    def _row_line(
-        left: Text,
-        tot: Text,
-        share: Text,
-        cost: Text,
-    ) -> Text:
-        out = Text(no_wrap=True)
-        l = left.copy()
-        if l.cell_len > name_w:
-            l.truncate(name_w, overflow="ellipsis")
-        if l.cell_len < name_w:
-            l.pad_right(name_w - l.cell_len)
-        out.append_text(l)
-        for col_t, col_w in ((tot, total_w), (share, share_w), (cost, cost_w)):
-            out.append(" ")
-            c = col_t.copy()
-            if c.cell_len > col_w:
-                c.truncate(col_w, overflow="ellipsis")
-            if c.cell_len < col_w:
-                out.append(" " * (col_w - c.cell_len))
-            out.append_text(c)
-        return _fit(out, iw)
-
-    header = _row_line(
-        Text("Model", style=MUTED_STYLE),
-        Text("Total", style=MUTED_STYLE),
-        Text("Share", style=MUTED_STYLE),
-        Text("Cost", style=MUTED_STYLE),
-    )
-    rule = Text("─" * iw, style=RULE_STYLE, no_wrap=True)
-    lines: list[Text] = [header, rule]
-
-    if not models:
-        lines.append(_fit(Text("No model usage in this window.", style=DIM_STYLE), iw))
-    else:
-        shown = models[:_MAX_MODEL_ROWS] if len(models) <= _MAX_MODEL_ROWS else models[: _MAX_MODEL_ROWS - 1]
-        for row in shown:
-            glyph = PROVIDER_GLYPHS.get(row.family, "○")
-            label = short_model(row.model)
-            if row.active:
-                left = Text(no_wrap=True)
-                left.append(glyph, style=PROVIDER_STYLES.get(row.family, CHART_NEUTRAL))
-                left.append(f" {label}")
-                tot_t = Text(format_tokens(row.total_tokens), style=TOKEN_STYLE)
-                share_t = Text(_format_share(row.share_pct), style=MUTED_STYLE)
-                cost_t = _cost_text(row.cost_usd, row.pricing_state, row.total_tokens)
-            else:
-                left = Text(f"{glyph} {label}", style=DIM_STYLE, no_wrap=True)
-                tot_t = Text("—", style=DIM_STYLE)
-                share_t = Text("—", style=DIM_STYLE)
-                cost_t = Text("—", style=DIM_STYLE)
-            lines.append(_row_line(left, tot_t, share_t, cost_t))
-
-        if len(models) > _MAX_MODEL_ROWS:
-            extra = len(models) - len(shown)
-            lines.append(_fit(Text(f"+{extra} more", style=MUTED_STYLE), iw))
-
-    # Totals footer
-    active_rows = [r for r in models if r.active]
-    sum_tokens = sum(r.total_tokens for r in active_rows)
-    sum_usd = sum(r.cost_usd for r in active_rows)
-    if sum_tokens == 0:
-        tot_state = "known"
-    elif all(r.pricing_state == "all_unpriced" for r in active_rows):
-        tot_state = "all_unpriced"
-    elif any(r.pricing_state in ("partial", "all_unpriced") for r in active_rows):
-        tot_state = "partial"
-    else:
-        tot_state = "known"
-
-    lines.append(rule.copy())
-    lines.append(
-        _row_line(
-            Text("Total", style="bold"),
-            Text(format_tokens(sum_tokens), style=TOKEN_STYLE if sum_tokens > 0 else DIM_STYLE),
-            Text("100%" if sum_tokens > 0 else "—", style="bold" if sum_tokens > 0 else DIM_STYLE),
-            _cost_text(sum_usd, tot_state, sum_tokens),
-        )
-    )
-    return lines
-
-
-def _breakdown_body(spans: Sequence[SpanUsageRow], iw: int) -> list[Text]:
-    show_io = iw >= 44
-    total_w = 7
-    io_w = 7
-    cost_w = 9 if iw >= 42 else 8
-
-    if show_io:
-        fixed = total_w + io_w + io_w + cost_w + 4
-        date_w = max(8, iw - fixed)
-    else:
-        fixed = total_w + cost_w + 2
-        date_w = max(10, iw - fixed)
-
-    def _row_line(
-        date_t: Text,
-        tot: Text,
-        inp: Text | None,
-        out_t: Text | None,
-        cost: Text,
-    ) -> Text:
-        out = Text(no_wrap=True)
-        d = date_t.copy()
-        if d.cell_len > date_w:
-            d.truncate(date_w, overflow="ellipsis")
-        if d.cell_len < date_w:
-            d.pad_right(date_w - d.cell_len)
-        out.append_text(d)
-        cols: list[tuple[Text, int]] = [(tot, total_w)]
-        if show_io and inp is not None and out_t is not None:
-            cols.extend([(inp, io_w), (out_t, io_w)])
-        cols.append((cost, cost_w))
-        for col_t, col_w in cols:
-            out.append(" ")
-            c = col_t.copy()
-            if c.cell_len > col_w:
-                c.truncate(col_w, overflow="ellipsis")
-            if c.cell_len < col_w:
-                out.append(" " * (col_w - c.cell_len))
-            out.append_text(c)
-        return _fit(out, iw)
-
-    header = _row_line(
-        Text("Dates", style=MUTED_STYLE),
-        Text("Total", style=MUTED_STYLE),
-        Text("In", style=MUTED_STYLE) if show_io else None,
-        Text("Out", style=MUTED_STYLE) if show_io else None,
-        Text("Cost", style=MUTED_STYLE),
-    )
-    rule = Text("─" * iw, style=RULE_STYLE, no_wrap=True)
-    lines: list[Text] = [header, rule]
-
-    for row in spans:
-        label = _format_span_dates(row.start_date, row.end_date)
-        if row.total_tokens <= 0:
-            lines.append(
-                _row_line(
-                    Text(label, style=DIM_STYLE),
-                    Text("—", style=DIM_STYLE),
-                    Text("—", style=DIM_STYLE) if show_io else None,
-                    Text("—", style=DIM_STYLE) if show_io else None,
-                    Text("—", style=DIM_STYLE),
-                )
-            )
-        else:
-            lines.append(
-                _row_line(
-                    Text(label),
-                    Text(format_tokens(row.total_tokens), style=TOKEN_STYLE),
-                    Text(format_tokens(row.prompt_tokens), style=MUTED_STYLE) if show_io else None,
-                    Text(format_tokens(row.output_tokens), style=MUTED_STYLE) if show_io else None,
-                    _cost_text(row.cost_usd, row.pricing_state, row.total_tokens),
-                )
-            )
-    return lines
-
-
-def _render_middle_row(data: UsageDashboardData, width: int) -> list[Text]:
-    models_title = f"Models ({data.days} days)"
-    breakdown_title = f"Usage breakdown ({data.days} days)"
-
-    if width >= 96:
-        right_w = (width - 1) // 2
-        left_w = width - 1 - right_w
-        left_body = _models_body(data.models, max(1, left_w - 4))
-        right_body = _breakdown_body(data.spans, max(1, right_w - 4))
-        card_h = max(len(left_body), len(right_body)) + 2
-        left_box = boxed(left_body, left_w, title=models_title, focused=False, height=card_h)
-        right_box = boxed(right_body, right_w, title=breakdown_title, focused=False, height=card_h)
-        return hstack([left_box, right_box], [left_w, right_w], gap=1)
-
-    iw = max(1, width - 4)
-    left_box = boxed(_models_body(data.models, iw), width, title=models_title, focused=False)
-    right_box = boxed(_breakdown_body(data.spans, iw), width, title=breakdown_title, focused=False)
-    return [*left_box, *right_box]
 
 
 def _heatmap_shade(tokens: int, thresholds: tuple[int, ...]) -> str:
@@ -495,7 +209,8 @@ def _heatmap_body(hm: HeatmapData, iw: int, min_rows: int = 0) -> list[Text]:
 
 def _highlights_body(pace: PaceHighlights, iw: int) -> list[Text]:
     label_w = 13
-    lines: list[Text] = [_section_rule(f"Pace ({pace.window_days} days)", iw)]
+    heading_label = pace.window_label or f"{pace.window_days} days"
+    lines: list[Text] = [_section_rule(f"Pace ({heading_label})", iw)]
 
     def _kv(label: str, value: Text) -> Text:
         row = Text(no_wrap=True)
@@ -560,72 +275,120 @@ def _highlights_body(pace: PaceHighlights, iw: int) -> list[Text]:
     return lines
 
 
-def _render_bottom_row(data: UsageDashboardData, width: int) -> list[Text]:
+def _render_bottom_row(heatmap: HeatmapData, pace: PaceHighlights, width: int) -> list[Text]:
     right_w = (width - 1) // 2
     left_w = width - 1 - right_w
-    side_by_side = width >= 96 and ((left_w - 4 - 4) // 2) >= 12
+    side_by_side = width >= 90 and ((left_w - 4 - 4) // 2) >= 12
 
     if side_by_side:
-        hi_body = _highlights_body(data.pace, max(1, right_w - 4))
-        hm_body = _heatmap_body(data.heatmap, max(1, left_w - 4), min_rows=len(hi_body))
+        hi_body = _highlights_body(pace, max(1, right_w - 4))
+        hm_body = _heatmap_body(heatmap, max(1, left_w - 4), min_rows=len(hi_body))
         card_h = max(len(hm_body), len(hi_body)) + 2
         hm_box = boxed(hm_body, left_w, title="Activity heatmap", focused=False, height=card_h)
         hi_box = boxed(hi_body, right_w, title="Highlights", focused=False, height=card_h)
         return hstack([hm_box, hi_box], [left_w, right_w], gap=1)
 
     iw = max(1, width - 4)
-    hm_box = boxed(_heatmap_body(data.heatmap, iw), width, title="Activity heatmap", focused=False)
-    hi_box = boxed(_highlights_body(data.pace, iw), width, title="Highlights", focused=False)
+    hm_box = boxed(_heatmap_body(heatmap, iw), width, title="Activity heatmap", focused=False)
+    hi_box = boxed(_highlights_body(pace, iw), width, title="Highlights", focused=False)
     return [*hm_box, *hi_box]
 
 
-def usage_dashboard_lines(
-    data: UsageDashboardData | None,
-    width: int,
-    *,
-    loading: bool = False,
+def _period_range_label(period_key: str, p: PeriodUsage) -> str:
+    date_fmt = lambda d: f"{d:%a} {d.day} {d:%b}"
+    dt_fmt = lambda d: f"{d:%a} {d.day} {d:%b} {d:%H:%M}"
+    if period_key == "lifetime":
+        return "all time"
+    if period_key == "today":
+        return date_fmt(p.window.start)
+    if period_key == "month":
+        return f"{p.window.start:%B %Y}"
+    if period_key == "24h":
+        return f"{dt_fmt(p.window.start)} – {dt_fmt(p.window.end)}"
+    if period_key in ROLLING_PERIODS:
+        return f"{date_fmt(p.window.start)} – {date_fmt(p.window.end)}"
+    return f"{date_fmt(p.window.start)} – {date_fmt(p.window.end - timedelta(days=1))}"
+
+
+def usage_page_lines(
+    period: PeriodUsage,
+    heatmap: HeatmapData,
+    pace: PaceHighlights,
+    nav: NavigationState,
+    inner_height: int,
+    inner_width: int,
+    now: datetime,
 ) -> list[Text]:
-    """Render the complete 3-row Usage dashboard as exact-width Rich Text lines."""
-    if width <= 0:
+    """Build the 4 Usage sections: Breakdown, Usage over time, Providers & models, Heatmap | Highlights."""
+    if inner_width <= 0:
         return []
-    if loading or data is None:
-        return [
-            _fit(line, width)
-            for line in boxed([Text("Loading usage…", style=MUTED_STYLE)], width, title="Usage", focused=False)
-        ]
+    content_width = max(1, inner_width - 4)
 
-    lines: list[Text] = []
-    lines.extend(_render_kpi_row(data, width))
-    if not data.has_any_usage:
-        lines.extend(
-            boxed(
-                [Text("No usage recorded for this provider yet.", style=MUTED_STYLE)],
-                width,
-                title="Usage",
-                focused=False,
-            )
-        )
-        return [_fit(line, width) for line in lines]
+    # 1. Breakdown box
+    breakdown_content: list[Text] = [
+        kind_bar_line(kind_values(period.stats, nav.measure), content_width),
+        *period_summary_lines(period.stats, nav.measure, content_width),
+        *period_speed_lines(period.stats, nav.measure, content_width),
+    ]
+    b_note = "tokens" if nav.measure == "tokens" else "est. $"
+    if period.stats.cost.unpriced_tokens:
+        b_note += f" · {format_tokens(period.stats.cost.unpriced_tokens)} tokens unpriced"
+    breakdown_box = boxed(breakdown_content, inner_width, title="Breakdown", note=b_note, focused=False)
 
-    lines.extend(_render_middle_row(data, width))
-    lines.extend(_render_bottom_row(data, width))
-    return [_fit(line, width) for line in lines]
+    # 3. Providers & models box
+    rows = period_model_rows(period.stats, expanded=nav.models_expanded, measure=nav.measure)
+    if not any(r.usage for r in rows):
+        table_lines = [Text("No usage recorded", style="dim italic")]
+    else:
+        table = build_period_model_table(rows, nav.measure, content_width, show_header=True)
+        table_lines = renderable_lines(table, content_width)
+    pm_note = "est. $" if nav.measure == "usd" else "tokens"
+    models_box = boxed(table_lines, inner_width, title="Providers & models", note=pm_note, focused=False)
+
+    # 4. Activity heatmap | Highlights row
+    bottom_row = _render_bottom_row(heatmap, pace, inner_width)
+
+    # 2. Usage over time stacked bar chart, sized so all 4 sections fit at 110x61 without scroll
+    other_lines = len(breakdown_box) + len(models_box) + len(bottom_row)
+    avail_for_graph = inner_height - other_lines - 4  # 2 box borders + 1 legend + 1 x-axis
+    plot_rows = max(4, min(10, avail_for_graph))
+    graph_content = usage_graph_lines(
+        period,
+        content_width,
+        plot_rows,
+        now,
+        split=nav.graph_split,
+        measure=nav.measure,
+    )
+    graph_box = boxed(graph_content, inner_width, title="Usage over time", note=nav.graph_split, focused=False)
+
+    all_lines = [*breakdown_box, *graph_box, *models_box, *bottom_row]
+    return [_fit(line, inner_width) for line in all_lines]
 
 
 def render_usage_body(
-    data: UsageDashboardData | None,
+    usage: UsageReport | None,
+    nav: NavigationState,
     height: int,
     width: int,
-    *,
-    scroll: int = 0,
-    loading: bool = False,
+    now: datetime,
 ) -> tuple[list[Text], int]:
-    """Slice and pad the Usage dashboard to ``height x width``, returning ``(lines, max_scroll)``."""
+    """Slice and pad the Usage page to ``height x width``, returning ``(lines, max_scroll)``."""
     if height <= 0 or width <= 0:
         return ([], 0)
-    all_lines = usage_dashboard_lines(data, width, loading=loading)
+    if usage is None:
+        all_lines = [
+            _fit(line, width)
+            for line in boxed([Text("Loading usage…", style=MUTED_STYLE)], width, title="Usage", focused=False)
+        ]
+    else:
+        period = usage.period(nav.selected_period, nav.period_offset, nav.home_provider)
+        heatmap = usage.activity_heatmap(nav.home_provider, now)
+        pace = usage.pace_highlights(period, now)
+        all_lines = usage_page_lines(period, heatmap, pace, nav, height, width, now)
+
     max_scroll = max(0, len(all_lines) - height)
-    clamped_scroll = max(0, min(scroll, max_scroll))
+    clamped_scroll = max(0, min(nav.usage_scroll, max_scroll))
     visible = all_lines[clamped_scroll : clamped_scroll + height]
     result = [_fit(line, width) for line in visible]
     while len(result) < height:
@@ -646,25 +409,33 @@ def usage_frame(
     inner_width = max(10, width - 4)
     today = now or datetime.now().astimezone()
 
-    data = usage.dashboard(days=nav.usage_days, provider=nav.home_provider, now=today) if usage is not None else None
-    lines, max_scroll = render_usage_body(
-        data,
-        inner_height,
-        inner_width,
-        scroll=nav.usage_scroll,
-        loading=usage is None,
-    )
+    lines, max_scroll = render_usage_body(usage, nav, inner_height, inner_width, today)
     nav.usage_max_scroll = max_scroll
     nav.usage_scroll = max(0, min(nav.usage_scroll, max_scroll))
 
+    period_key = nav.selected_period
+    mode_label = "Rolling" if nav.window_mode == "rolling" else "Calendar"
+    p = usage.period(period_key, nav.period_offset, nav.home_provider) if usage is not None else None
+    window_label = p.window.label if p is not None else PERIOD_LABELS.get(period_key, period_key)
+
     parts = [
         Text("t3-top", style="bold cyan"),
-        Text("Usage", style="bold"),
-        Text(f"Last {nav.usage_days}d", style="cyan"),
+        Text(mode_label, style="dim"),
+        Text(window_label, style="bold"),
     ]
+    if p is not None:
+        parts.append(Text(_period_range_label(period_key, p), style="bold"))
+        total = Text("Total ", style="bold")
+        amount = (
+            _period_cost_text(p.stats.cost, p.stats.tokens)
+            if nav.measure == "usd"
+            else magnitude_text(format_measure(p.total_value(nav.measure), nav.measure))
+        )
+        total.append_text(amount)
+        parts.append(total)
     if nav.home_provider != "all":
         fam = family_label(nav.home_provider)
-        parts.append(Text(fam, style=PROVIDER_STYLES.get(fam, "cyan")))
+        parts.append(Text(f"{provider_shape(fam)} {fam}", style=PROVIDER_STYLES.get(fam, "cyan")))
 
     right = header_right_badge(today, nav.flash_message)
     while True:

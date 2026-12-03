@@ -40,7 +40,18 @@ from t3_telemetry.cache_cost import (
     within_alert_idle_window,
 )
 from datetime import datetime, timezone, timedelta
-from t3_telemetry.usage import filter_period_stats, UsageCache, UsageReport, node_cost, read_store_usage_report, stats_for_node
+from t3_telemetry.usage import (
+    PERIOD_LABELS,
+    ROLLING_PERIODS,
+    UsageCache,
+    UsageReport,
+    filter_period_stats,
+    node_cost,
+    period_keys,
+    period_spark,
+    read_store_usage_report,
+    stats_for_node,
+)
 from t3_telemetry.collector import Collector, default_roots
 from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, is_display_asleep, offline_mode
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
@@ -109,7 +120,7 @@ from t3_telemetry.ui import (
     limits_strip,
     format_tokens,
     PROVIDER_STYLES, magnitude_text, model_pill, inspector_lines, renderable_lines, short_model,
-    get_status_style,
+    get_status_style, usage_card_lines, usage_row_line,
 )
 from t3_telemetry.screen_common import (
     _agent_total,
@@ -650,7 +661,10 @@ def run_live_loop(
             nav.measure,
             nav.models_expanded,
             nav.inspector,
-            nav.usage_days,
+            nav.selected_period,
+            nav.window_mode,
+            nav.period_offset,
+            nav.graph_split,
             nav.usage_scroll,
             nav.quota_win,
             nav.quota_scroll,
@@ -750,12 +764,17 @@ def run_live_loop(
                             if _usage_cache is None or (
                                 t3_stamp is not None and store_stamp is not None and isinstance(usage_cache, UsageCache)
                             ):
-                                usage_version = (t3_stamp, store_stamp, frame_now.date(), frame_now.tzinfo)
+                                rolling_minute = int(frame_now.timestamp() // 60) if browser.navigation.window_mode == "rolling" else None
+                                usage_version = (t3_stamp, store_stamp, frame_now.date(), frame_now.tzinfo, rolling_minute)
                                 usage = usage_cache.get(t3_dir, snapshot, force=force_u, version=usage_version)
                             elif force_u:
                                 usage = usage_cache.get(t3_dir, snapshot, force=True)
                             else:
                                 usage = usage_cache.get(t3_dir, snapshot)
+                            if usage is not None and hasattr(usage, "min_offset"):
+                                browser.navigation.sync_period_bounds(
+                                    {key: usage.min_offset(key) for key in period_keys(browser.navigation.window_mode)}
+                                )
                             if browser.navigation.route == "quota":
                                 force_q = browser.navigation.quota_refresh_requested
                                 browser.navigation.quota_refresh_requested = False
@@ -912,6 +931,10 @@ def run_live_loop(
                         nav.usage_refresh_requested = False
                         # Keep the last version so the next poll doesn't rebuild the report again.
                         usage = usage_cache.get(t3_dir, cached_snapshot, force=True, version=usage_version)
+                    if usage is not None and hasattr(usage, "min_offset"):
+                        nav.sync_period_bounds(
+                            {key: usage.min_offset(key) for key in period_keys(nav.window_mode)}
+                        )
                     if nav.route == "quota" and (quota is None or nav.quota_refresh_requested):
                         force_q = nav.quota_refresh_requested
                         nav.quota_refresh_requested = False
@@ -1046,14 +1069,14 @@ def _footer_line(nav: NavigationState, node: ThreadTelemetryNode | None, width: 
             tab_hint = "Tab subagents  " if node.subagents else ""
             keys = f"{tab_hint}{models}  {money}  Esc back  ? keys  q quit"
     elif route == "usage":
-        scroll_hint = "↑↓ scroll  " if nav.usage_max_scroll > 0 else ""
-        keys = f"Enter/d {nav.usage_days}d  {scroll_hint}f provider  R refresh  ? keys  q quit"
+        models = "m fewer" if nav.models_expanded else "m models"
+        keys = f"a/d period  v mode  [/] dates  g split  {models}  {money}  ? keys  q quit"
     elif route == "quota":
         models = "M confident" if nav.quota_expanded else "M all"
         action = "↑↓ select  Enter effort" if nav.quota_model_keys else "↑↓ scroll"
         keys = f"{action}  v win:{nav.quota_win}  {models}  {money}  ? keys  q quit"
     else:
-        keys = f"↑↓ move  Enter open  t T3/All  I inspector  {money}  ? keys  q quit"
+        keys = f"↑/↓ move  Enter open  t T3/All  v mode  i inspector  {money}  ? keys  q quit"
 
     foot = Text()
     if nav.notice:
@@ -1174,7 +1197,7 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
     if ih:
         chat = next((c for c in chats if c.thread_id == nav.selected_id), None)
         if chat is None:
-            details = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector")
+            details = boxed([Text("No chat selected", style="dim italic")], iw, title="Inspector", height=ih)
         else:
             selected = node if node is not None and node.thread_id == chat.thread_id else None
             act = live_index.get(chat.thread_id) if live_index is not None else None
@@ -1197,7 +1220,7 @@ def _chats_body(chats, nav, height, width, snapshot, usage=None, syncing=False, 
                 turn=_current_turn_summary(snapshot, chat.thread_id),
             )
         if stacked:
-            list_h = height - len(details)
+            list_h = height - ih
     visible = max(0, list_h - 2)
     unit = "lifetime est. $" if nav.measure == "usd" else "lifetime tokens"
     rows = _root_list_rows(chats, nav, visible, list_w - 4, snapshot, focused, usage, syncing, now=now, live_index=live_index, header=True)
@@ -1419,6 +1442,8 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
             title_style = _chat_list_title_style(status)
         elif cold:
             title_style = badge.style
+        elif is_selected:
+            title_style = ""
         else:
             title_style = _chat_list_title_style(status)
         title = _fit(Text(root.title or root.thread_id, style=title_style), title_w)
@@ -1427,14 +1452,14 @@ def _root_list_rows(roots, nav, visible_rows, inner_width, snapshot, focused, us
         if model_w:
             model_label = _home_model_label(root, model_w)
             line.append("  ")
-            fitted_model = _fit(model_label, model_w)
+            fitted_model = _fit(Text(model_label.plain) if is_selected else model_label, model_w)
             line.append_text(fitted_model)
             # Pad to the column width so live info and cache badges line up across rows.
             line.append(" " * max(0, model_w - fitted_model.cell_len))
         if live_w:
             # Right-aligned so the figures line up down the list.
             line.append("  ")
-            line.append(rate.rjust(live_w), style="bright_white")
+            line.append(rate.rjust(live_w), style="" if is_selected else "bright_white")
         if cache_w:
             line.append("  ")
             line.append(" " * max(0, cache_w - badge.cell_len))
@@ -1537,7 +1562,79 @@ def _home_header(roots, usage, nav, snapshot, now: datetime, width: int, syncing
     return line
 
 
+CARDS_MIN_WIDTH = 96
 CHATS_MIN_LINES = 8
+
+
+def _overview_usage_strip(usage, nav, inner_height: int, inner_width: int, now: datetime, limit_box_h: int) -> list[Text]:
+    """Non-focusable Usage summary cards (wide) or rows (narrow) on Overview."""
+    if inner_height < CHATS_MIN_LINES:
+        return []
+    unit_note = "est. $" if nav.measure == "usd" else "tokens"
+    mode_label = "Rolling" if nav.window_mode == "rolling" else "Calendar"
+    periods = []
+    for key in period_keys(nav.window_mode):
+        if usage is not None and hasattr(usage, "period"):
+            period = usage.period(key)
+        elif usage is not None and hasattr(usage, "periods") and key in usage.periods:
+            period = usage.periods[key]
+        else:
+            period = None
+        if key == "lifetime" and period is None and usage is not None and hasattr(usage, "lifetime_stats"):
+            stats = filter_period_stats(usage.lifetime_stats, nav.home_provider)
+            date_label = "all time"
+        else:
+            stats = filter_period_stats(period.stats, nav.home_provider) if period else None
+            date_label = ""
+            if period:
+                if key == "lifetime":
+                    date_label = "all time"
+                elif key == "today":
+                    date_label = f"{period.window.start:%b %d}"
+                elif key == "24h":
+                    date_label = f"{period.window.start:%H:%M}–{period.window.end:%H:%M}"
+                elif key in ROLLING_PERIODS:
+                    date_label = f"{period.window.start:%b %d}–{period.window.end:%b %d}"
+                else:
+                    start = period.window.start
+                    last = period.window.end - timedelta(days=1)
+                    date_label = f"{start:%b %d}–{last:%b %d}"
+        periods.append((key, period, stats, date_label))
+
+    if inner_width >= CARDS_MIN_WIDTH and inner_height >= 6 + CHATS_MIN_LINES:
+        cw = (inner_width - 3) // len(periods)
+        widths = [cw] * (len(periods) - 1) + [inner_width - 3 - (len(periods) - 1) * cw]
+        return hstack([
+            usage_card_lines(
+                stats, nav.measure, width,
+                title=PERIOD_LABELS.get(key, "Lifetime"),
+                date_label=date_label,
+                spark=period_spark(period, nav.measure, now, nav.home_provider) if period else [],
+                focused=False,
+                selected=False,
+                spark_states=period.bucket_pricing_states("provider", nav.home_provider) if (period and hasattr(period, "bucket_pricing_states")) else None,
+            )
+            for (key, period, stats, date_label), width in zip(periods, widths)
+        ], widths, gap=1)
+
+    use_box = (inner_height - limit_box_h) >= 6 + CHATS_MIN_LINES or (limit_box_h == 0 and inner_height >= 6 + CHATS_MIN_LINES)
+    row_width = inner_width - 4 if use_box else inner_width
+    narrow_note = f"{mode_label} · {unit_note}"
+    rows = [
+        usage_row_line(
+            PERIOD_LABELS.get(key, "Lifetime"),
+            "" if key == "lifetime" else date_label,
+            stats,
+            nav.measure,
+            row_width,
+            pointed=False,
+            focused=False,
+        )
+        for key, _, stats, date_label in periods
+    ]
+    if use_box:
+        return boxed(rows, inner_width, title="Usage", note=narrow_note, focused=False)
+    return [section_rule("Usage", inner_width, note=narrow_note, focused=False), *rows]
 
 
 def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, syncing=False, limits=None, node=None,
@@ -1552,11 +1649,14 @@ def _home_body(roots, usage, nav, snapshot, inner_height, inner_width, now, sync
     if limits is not None and nav.home_provider != "all":
         limits = [row for row in limits if row.provider.lower() == nav.home_provider]
 
+    limit_rows = limit_lines(limits, now, inner_width - 4) if limits is not None else None
+    limit_box_h = (len(limit_rows) + 2) if limit_rows is not None else 0
+    usage_lines = _overview_usage_strip(usage, nav, inner_height, inner_width, now, limit_box_h)
+
     top = []
-    if limits is not None:
-        rows = limit_lines(limits, now, inner_width - 4)
-        if inner_height - (len(rows) + 2) >= CHATS_MIN_LINES:
-            top.extend(boxed(rows, inner_width, title="Limits", note="3 quota · 5h · week"))
+    if limit_rows is not None and inner_height - len(usage_lines) - limit_box_h >= CHATS_MIN_LINES:
+        top.extend(boxed(limit_rows, inner_width, title="Limits", note="3 quota · % left · 5h · week"))
+    top.extend(usage_lines)
 
     snapshots = getattr(usage, "cache_snapshots", None) or {}
     ttl_profiles = getattr(usage, "ttl_profiles", None)
