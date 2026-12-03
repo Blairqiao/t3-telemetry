@@ -92,6 +92,7 @@ from t3_telemetry.tui import (
     window_start,
 )
 from t3_telemetry.ui import (
+    inset_header,
     ROW_POINTER,
     SELECTED_ROW_STYLE,
     TurnSummary,
@@ -1712,7 +1713,7 @@ def _browser_frame(
             box=box.ROUNDED,
             expand=True,
         )
-        header = _home_header(roots, usage, nav, snapshot, today, width, syncing, live_index=live_index)
+        header = inset_header(_home_header(roots, usage, nav, snapshot, today, max(0, width - 2), syncing, live_index=live_index))
 
     tab_bar = tab_bar_line(
         nav,

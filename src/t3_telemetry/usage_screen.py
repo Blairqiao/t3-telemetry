@@ -13,6 +13,7 @@ from rich.text import Text
 from t3_telemetry.insights import _usd as format_usd, kind_values
 from t3_telemetry.providers import family_label
 from t3_telemetry.ui import (
+    page_header,
     CHART_AQUA,
     CHART_BLUE,
     CHART_NEUTRAL,
@@ -421,21 +422,7 @@ def usage_frame(
         range_label = _period_range_label(period_key, p)
         if range_label not in (right.plain, "all time"):
             parts.append(Text(range_label, style="bold"))
-    while True:
-        header = Text(no_wrap=True)
-        for i, part in enumerate(parts):
-            if i:
-                header.append(HEADER_SEP, style="dim")
-            header.append_text(part)
-        if header.cell_len + 2 + right.cell_len <= width or len(parts) <= 1:
-            break
-        parts.pop()
-    if header.cell_len + 2 + right.cell_len <= width:
-        header.append(" " * (width - header.cell_len - right.cell_len))
-        header.append_text(right)
-    else:
-        header.truncate(width, overflow="ellipsis")
-        header.pad_right(max(0, width - header.cell_len))
+    header = page_header(parts, right, width)
 
     body_panel = Panel(
         Group(*lines),

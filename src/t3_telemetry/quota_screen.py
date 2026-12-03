@@ -20,6 +20,7 @@ from t3_telemetry.reasoning_report import ReasoningReport
 from t3_telemetry.screen_common import _fit
 from t3_telemetry.tui import NavigationState
 from t3_telemetry.ui import (
+    page_header,
     HEADER_SEP,
     PROVIDER_STYLES,
     ROW_POINTER,
@@ -717,20 +718,6 @@ def quota_frame(
     parts = [Text("t3-top", style="bold cyan"), Text(_WIN_LABELS.get(nav.quota_win, nav.quota_win), style="cyan")]
     if refreshing:
         parts.append(Text("refreshing…", style="dim"))
-    while True:
-        header = Text(no_wrap=True)
-        for i, part in enumerate(parts):
-            if i:
-                header.append(HEADER_SEP, style="dim")
-            header.append_text(part)
-        if header.cell_len + 2 + right.cell_len <= width or len(parts) <= 1:
-            break
-        parts.pop()
-    if header.cell_len + 2 + right.cell_len <= width:
-        header.append(" " * (width - header.cell_len - right.cell_len))
-        header.append_text(right)
-    else:
-        header.truncate(width, overflow="ellipsis")
-        header.pad_right(max(0, width - header.cell_len))
+    header = page_header(parts, right, width)
 
     return header, body_panel

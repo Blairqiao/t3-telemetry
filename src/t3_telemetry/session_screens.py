@@ -32,6 +32,7 @@ from t3_telemetry.tui import (
     window_start,
 )
 from t3_telemetry.ui import (
+    inset_header,
     ROW_POINTER,
     SELECTED_ROW_STYLE,
     _kind_values_of,
@@ -447,5 +448,5 @@ def session_frame(
     crumbs = [s.title or s.node_id[:8] for s in nav.stack]
     if nav.stack and not nav.stack[-1].title:
         crumbs[-1] = node.title
-    header = session_header(node, crumbs, nav.measure, width, today, flash_message=nav.flash_message)
+    header = inset_header(session_header(node, crumbs, nav.measure, max(0, width - 2), today, flash_message=nav.flash_message))
     return header, body_panel

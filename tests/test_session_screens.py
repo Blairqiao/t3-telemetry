@@ -17,7 +17,8 @@ def test_session_frame_header_and_tabs():
     parent = node("Parent", [child])
     nav = NavigationState(stack=[ScreenState("Parent", title="Parent")])
     header, panel = session_frame(parent, nav, 40, 120, now=datetime(2026, 11, 15, tzinfo=timezone.utc))
-    assert header.plain.startswith("t3-top")
+    # Inset one column so it lines up with the tab bar below.
+    assert header.plain.startswith(" t3-top") and header.cell_len == 120
     assert "Parent" in header.plain
     assert panel.title.plain == " 1 ● Overview │ 2 Subagents 1 "
     assert "Activity" not in panel.title.plain

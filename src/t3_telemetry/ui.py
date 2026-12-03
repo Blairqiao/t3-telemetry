@@ -2444,6 +2444,38 @@ def _inspector_breakdown_lines(tokens, cost, measure: str, width: int) -> list[T
 HEADER_SEP = "  ·  "
 
 
+def inset_header(line: Text) -> Text:
+    """Pad a header built for ``width - 2`` with one space each side, so it lines up
+    with the tab bar below (which starts one column in and keeps a trailing space)."""
+    out = Text(" ", no_wrap=True)
+    out.append_text(line)
+    out.append(" ")
+    return out
+
+
+def page_header(parts: list[Text], right: Text, width: int) -> Text:
+    """Join ``parts`` with HEADER_SEP, dropping trailing parts until they fit beside the
+    right badge, then inset the line by one column each side."""
+    inner = max(0, width - 2)
+    parts = list(parts)
+    while True:
+        header = Text(no_wrap=True)
+        for i, part in enumerate(parts):
+            if i:
+                header.append(HEADER_SEP, style="dim")
+            header.append_text(part)
+        if header.cell_len + 2 + right.cell_len <= inner or len(parts) <= 1:
+            break
+        parts.pop()
+    if header.cell_len + 2 + right.cell_len <= inner:
+        header.append(" " * (inner - header.cell_len - right.cell_len))
+        header.append_text(right)
+    else:
+        header.truncate(inner, overflow="ellipsis")
+        header.pad_right(max(0, inner - header.cell_len))
+    return inset_header(header)
+
+
 def header_right_badge(now: datetime, flash_message: str | None = None) -> Text:
     """Right-aligned header badge: flash toast when active, otherwise dim local date."""
     if flash_message:
