@@ -37,7 +37,7 @@ import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 from t3_telemetry import paths
 from t3_telemetry.providers import FAMILY_LABELS, provider_key
@@ -61,6 +61,9 @@ FETCHING_NOTE = "fetching…"
 _T3_MARKERS = ('"rate_limit_event"', '"account/rateLimits/updated"')
 _CODEX_MARKER = '"rate_limits"'
 _CLAUDE_MARKER = '"rate_limit_info"'
+_T3_MARKERS_B = (b'"rate_limit_event"', b'"account/rateLimits/updated"')
+_CODEX_MARKERS_B = (b'"rate_limits"',)
+_CLAUDE_MARKERS_B = (b'"rate_limit_info"',)
 _INSTANCE_RE = re.compile(r"provider-instance:([^:]+):")
 _LINE_TS_RE = re.compile(r"^\[([^\]]+)\]")
 # Never buffer more than this from one file in one refresh.
@@ -321,26 +324,31 @@ class LimitsReader:
                 continue
         return out
 
-    def _new_lines(self, path: Path) -> list[str]:
+    def _new_lines(self, path: Path, markers: tuple[bytes, ...] | None = None) -> Iterator[str]:
         try:
             size = path.stat().st_size
             offset = self._offsets.get(path, 0)
             if size < offset:  # truncated or replaced by rotation
                 offset = 0
             if size == offset:
-                return []
+                return
             with path.open("rb") as fh:
                 if size - offset > _MAX_READ:
                     offset = size - _MAX_READ
                 fh.seek(offset)
-                chunk = fh.read(size - offset)
+                remaining = size - offset
+                last_complete = offset
+                while remaining > 0:
+                    raw = fh.readline(remaining)
+                    if not raw or not raw.endswith(b"\n"):
+                        break
+                    last_complete += len(raw)
+                    remaining -= len(raw)
+                    if markers is None or any(m in raw for m in markers):
+                        yield raw[:-1].decode("utf-8", errors="replace").rstrip("\r")
+                self._offsets[path] = last_complete
         except OSError:
-            return []
-        end = chunk.rfind(b"\n")
-        if end < 0:  # no complete line yet
-            return []
-        self._offsets[path] = offset + end + 1
-        return chunk[: end + 1].decode("utf-8", errors="replace").splitlines()
+            return
 
     def _remember(self, instance: str, win: str, observed_at: datetime, used: float | None,
                   resets_at: datetime | None) -> None:
@@ -475,15 +483,15 @@ class LimitsReader:
         now = now or datetime.now(timezone.utc)
         cutoff = (now - WINDOW).timestamp()
         for path in self._recent((self.t3_dir / "logs" / "provider").glob("events.*"), cutoff):
-            for line in self._new_lines(path):
+            for line in self._new_lines(path, _T3_MARKERS_B):
                 found = parse_t3_log_line(line)
                 if found:
                     self._note(*found)
         for path in self._recent(self._codex_rollouts(now), cutoff):
-            for line in self._new_lines(path):
+            for line in self._new_lines(path, _CODEX_MARKERS_B):
                 self._note("codex", parse_codex_rollout_line(line))
         for path in self._recent((self.claude_home / "projects").glob("*/*.jsonl"), cutoff):
-            for line in self._new_lines(path):
+            for line in self._new_lines(path, _CLAUDE_MARKERS_B):
                 self._note("claudeAgent", parse_claude_transcript_line(line))
         self._refresh_from_store(now)
 

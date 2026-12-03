@@ -4,7 +4,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from t3_telemetry.limits import Observation, parse_codex_rollout_line, parse_t3_log_line
+from t3_telemetry.limits import (
+    Observation,
+    _CODEX_MARKERS_B,
+    _T3_MARKERS_B,
+    parse_codex_rollout_line,
+    parse_t3_log_line,
+)
 from t3_telemetry.store import TelemetryStore, utc_iso
 
 POOL_ALL = "all"
@@ -64,6 +70,7 @@ def _ingest_quota_file(store: TelemetryStore, path: Path, source: str) -> int:
         if previous and previous[:2] == (size, mtime):
             return 0
         offset = previous[2] if previous and size >= previous[2] else 0
+        markers = _T3_MARKERS_B if source == "t3_log" else _CODEX_MARKERS_B
         readings = []
         with path.open("rb") as file:
             file.seek(offset)
@@ -72,6 +79,8 @@ def _ingest_quota_file(store: TelemetryStore, path: Path, source: str) -> int:
                 if not raw.endswith(b"\n"):
                     break
                 offset += len(raw)
+                if not any(m in raw for m in markers):
+                    continue
                 line = raw.decode("utf-8", errors="replace")
                 try:
                     if source == "t3_log":
