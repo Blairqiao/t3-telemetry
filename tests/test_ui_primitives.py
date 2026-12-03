@@ -946,9 +946,9 @@ def test_limit_lines_pace_and_runout_forecast():
         used=0.50, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
         weekly_used=0.20, weekly_resets_at=now + timedelta(days=4),
     )
-    wide = limit_lines([row], now, 120)[0]
-    assert wide.cell_len <= 120
-    assert "50% ↑ pace 25%" in wide.plain
+    wide = limit_lines([row], now, 130)[0]
+    assert wide.cell_len <= 130
+    assert "50% ↑ █████░░░░░ pace 25%" in wide.plain
     assert "out in 1h 15m" in wide.plain
     assert any(s.style == "yellow" and "out in" in wide.plain[s.start:s.end] for s in wide.spans)
 
@@ -963,6 +963,6 @@ def test_limit_lines_pace_and_runout_forecast():
         "codex", "codex", "Codex",
         used=0.90, resets_at=now + timedelta(hours=3, minutes=45), observed_at=now,
     )
-    hot_line = limit_lines([hot_row], now, 120)[0]
+    hot_line = limit_lines([hot_row], now, 130)[0]
     assert "out in" in hot_line.plain
     assert any(s.style == "red" and "out in" in hot_line.plain[s.start:s.end] for s in hot_line.spans)

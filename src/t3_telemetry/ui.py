@@ -3037,9 +3037,19 @@ def pace_runout_seconds(
     return eta if 0.0 < eta < remaining_secs else None
 
 
+def limit_bar(used: float, width: int = 10) -> Text:
+    """Used share of a quota window: fills left to right as quota is spent."""
+    if width <= 0:
+        return Text("")
+    filled = max(0, min(width, round(max(0.0, min(1.0, used)) * width)))
+    bar = Text("█" * filled, style=_limit_color(used))
+    bar.append("░" * (width - filled), style="dim")
+    return bar
+
+
 def _pace_pct(resets_at: datetime, now: datetime, window: timedelta) -> Text:
     """`` pace 40%``: the share of the window already elapsed, i.e. the usage you'd be
-    at if spending evenly. Read it against the used % and its ↑/↓ arrow."""
+    at if spending evenly. Read it against the used % bar and its ↑/↓ arrow."""
     return Text(f" pace {round(_window_elapsed(resets_at, now, window) * 100)}%", style="dim")
 
 
@@ -3048,7 +3058,7 @@ _LIMIT_LEVELS = ((0, 0), (1, 0), (2, 0), (2, 1), (3, 1), (3, 2), (3, 3), (3, Non
 
 
 def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
-    """Styled text after the 5h percentage and pace arrow."""
+    """Styled text after the 5h percentage, pace arrow, and bar."""
     state = row.state(now)
     if state == "current":
         reset = row.resets_at.astimezone(now.tzinfo)
@@ -3056,7 +3066,7 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
         base = (
             f"  resets {reset:%H:%M} · in {left}",
             f"  resets {reset:%H:%M} · in {left}",
-            f"  resets in {left}",
+            f"  in {left}",
             f"  {left}",
         )[variant]
         tail = _pace_pct(row.resets_at, now, WINDOW) if variant < 3 and row.used is not None else Text()
@@ -3074,7 +3084,7 @@ def _five_hour_tail(row: Any, now: datetime, variant: int) -> Text:
 
 
 def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
-    """The weekly window after the 5h part: ``│ week  20% ↓ pace 43%  Sat 13:59 · in 4d 10h``."""
+    """The weekly window after the 5h part: ``│ week  20% ↓ █░░░░░ pace 43%  Sat 13:59 · in 4d 10h``."""
     tail = Text()
     if variant is None or row.weekly_used is None or row.state(now) == "unavailable":
         return tail
@@ -3089,6 +3099,8 @@ def _weekly_tail(row: Any, now: datetime, variant: int | None) -> Text:
     tail.append_text(_session_pace(row, now, weekly=True))
     left = format_countdown((row.weekly_resets_at - now).total_seconds())
     if variant < 2:
+        tail.append(" ")
+        tail.append_text(limit_bar(used, 6))
         tail.append_text(_pace_pct(row.weekly_resets_at, now, timedelta(days=7)))
         reset = row.weekly_resets_at.astimezone(now.tzinfo)
         tail.append(f"  {reset:%a %H:%M} · in {left}" if variant == 0 else f"  in {left}", style="dim")
@@ -3113,10 +3125,13 @@ def limit_lines(rows: Sequence[Any], now: datetime, width: int) -> list[Text]:
             line.append(f"{round(used * 100):>3d}%", style=_limit_color(used))
             # ↑ red: using quota faster than time passes; ↓ green: slower; → on pace.
             line.append_text(_session_pace(row, now))
+            line.append(" ")
+            line.append_text(limit_bar(used, 10))
         elif state in ("reset", "no_data"):
             # No reading for the live window (offline, or the CLI couldn't be asked).
             # Server-side windows run on their own clock, so don't guess a time or a 0%.
-            line.append(" --%  ", style="dim")
+            line.append(" --%   ", style="dim")
+            line.append("░" * 10, style="dim")
         else:
             line.append(row.note or "unavailable", style="dim")
         return line
