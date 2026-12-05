@@ -415,6 +415,30 @@ def test_stats_large_context_and_unpriced():
     assert stats.cost.unpriced_tokens == 210_000
 
 
+def test_thread_to_dict_emits_estimated_cost_usd():
+    child = node("child", "Child", "codex", [ModelStep(step_index=1, started_at=None, input_tokens=1_000_000)])
+    child.model = "gpt-6.1-sol"
+    child.self_metrics.input_tokens = 1_000_000
+    child.rollup_metrics.input_tokens = 1_000_000
+
+    root = node("root", "Root", "claude", [ModelStep(step_index=1, started_at=None, output_tokens=1_000_000)], [child])
+    root.model = "claude-opus-5-5"
+    root.self_metrics.output_tokens = 1_000_000
+    root.rollup_metrics.input_tokens = 1_000_000
+    root.rollup_metrics.output_tokens = 1_000_000
+
+    data = root.to_dict()
+    assert data["self_metrics"]["estimated_cost_usd"] == pytest.approx(20.0)
+    assert data["rollup_metrics"]["estimated_cost_usd"] == pytest.approx(24.0)
+
+    unpriced = node("u", "Unpriced", "claude", [ModelStep(step_index=1, started_at=None, input_tokens=1000)])
+    unpriced.self_metrics.input_tokens = 1000
+    unpriced.rollup_metrics.input_tokens = 1000
+    u_data = unpriced.to_dict()
+    assert u_data["self_metrics"]["estimated_cost_usd"] is None
+    assert u_data["rollup_metrics"]["estimated_cost_usd"] is None
+
+
 def test_provider_models_and_cache_hit_percentage():
     from t3_telemetry.prices import step_cost
     from t3_telemetry.usage import TokenBreakdown, cache_hit_pct

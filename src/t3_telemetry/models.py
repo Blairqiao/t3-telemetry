@@ -571,7 +571,18 @@ class ThreadTelemetryNode:
         return min(100.0, (self.context_used_tokens / lim) * 100.0)
 
     def to_dict(self) -> dict[str, Any]:
-        from .usage import provider_breakdown
+        from .usage import node_cost, pricing_state, provider_breakdown
+
+        def _cost_usd(total_tokens: int, rollup: bool) -> float | None:
+            cost = node_cost(self, rollup=rollup)
+            if pricing_state(total_tokens, cost.unpriced_tokens) == "all_unpriced":
+                return None
+            return round(cost.total, 6)
+
+        self_metrics = self.self_metrics.to_dict()
+        self_metrics["estimated_cost_usd"] = _cost_usd(self.self_metrics.total_tokens, rollup=False)
+        rollup_metrics = self.rollup_metrics.to_dict()
+        rollup_metrics["estimated_cost_usd"] = _cost_usd(self.rollup_metrics.total_tokens, rollup=True)
 
         return {
             "thread_id": self.thread_id,
@@ -595,8 +606,8 @@ class ThreadTelemetryNode:
             "context_uncertainty": self.context_uncertainty,
             "context_pct": round(self.context_pct, 2),
             "context_samples": [s.to_dict() for s in self.context_samples],
-            "self_metrics": self.self_metrics.to_dict(),
-            "rollup_metrics": self.rollup_metrics.to_dict(),
+            "self_metrics": self_metrics,
+            "rollup_metrics": rollup_metrics,
             "current_turn_metrics": self.current_turn_metrics.to_dict() if self.current_turn_metrics else None,
             "turn_metrics_availability": self.turn_metrics_availability,
             "latest_step_label": self.latest_step_label,
