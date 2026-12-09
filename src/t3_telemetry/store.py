@@ -983,9 +983,18 @@ class TelemetryStore:
                 SELECT session_key, MIN(path) FROM files WHERE session_key IS NOT NULL GROUP BY session_key
             """).fetchall())
 
-    def replace_t3_graph(self, threads: list[dict], bindings: list[dict]) -> None:
+    def replace_t3_graph(
+        self, threads: list[dict], bindings: list[dict], deleted: dict[str, str] | None = None
+    ) -> None:
         with self.lock, self.conn:
             self._upsert_t3_graph(threads, bindings)
+            if deleted:
+                # T3 soft-deletes threads and then drops them from the live snapshot,
+                # so without this the store keeps the last pre-delete row forever.
+                self.conn.executemany(
+                    "UPDATE t3_threads SET deleted_at=? WHERE thread_id=? AND deleted_at IS NULL",
+                    [(deleted_at, tid) for tid, deleted_at in deleted.items()],
+                )
 
     def _upsert_t3_graph(self, threads: list[dict], bindings: list[dict]) -> None:
         columns = (

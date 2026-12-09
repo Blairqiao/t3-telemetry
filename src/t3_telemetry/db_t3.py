@@ -80,6 +80,9 @@ class T3StateSnapshot:
     subagents_by_parent: dict[str, list[SubagentLinkRecord]] = field(default_factory=dict)
     provider_threads_by_thread: dict[str, list[ProviderThreadRecord]] = field(default_factory=dict)
     runs_by_thread: dict[str, list[ProviderRunRecord]] = field(default_factory=dict)
+    # Soft-deleted app threads (thread_id -> deleted_at). Kept out of ``threads`` so
+    # nothing renders them, but mirrored so the store stops treating them as live.
+    deleted_threads: dict[str, str] = field(default_factory=dict)
 
     def get_provider_thread(self, thread_id: str) -> ProviderThreadRecord | None:
         """Get the active provider thread for an app thread, or latest available."""
@@ -222,6 +225,13 @@ def read_t3_state(t3_dir: Path | str) -> T3StateSnapshot:
                     snoozed_until=payload.get("snoozedUntil"),
                 )
                 snapshot.threads[thread_id] = app_record
+
+            cur.execute("""
+                SELECT thread_id, deleted_at
+                FROM orchestration_v2_projection_threads
+                WHERE deleted_at IS NOT NULL
+            """)
+            snapshot.deleted_threads = {row["thread_id"]: row["deleted_at"] for row in cur}
 
         if "orchestration_v2_projection_runs" in tables:
             cur.execute("""

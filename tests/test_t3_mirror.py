@@ -269,6 +269,31 @@ def test_upsert_only_thread_vanishes(tmp_path: Path):
     store.close()
 
 
+def test_mirror_marks_thread_deleted_in_t3_as_deleted(tmp_path: Path):
+    """A thread T3 soft-deletes leaves the live snapshot; the store must record the delete
+    instead of keeping its last pre-delete row as a live, unsettled root."""
+    from t3_telemetry.thread_view import list_root_threads
+
+    store = TelemetryStore(tmp_path / "store.db")
+    snap1 = T3StateSnapshot()
+    snap1.threads["t-a"] = _make_app_thread("t-a", title="Thread A")
+    snap1.threads["t-b"] = _make_app_thread("t-b", title="Thread B")
+    mirror_t3_graph(store, snap1)
+
+    snap2 = T3StateSnapshot()
+    snap2.threads["t-b"] = _make_app_thread("t-b", title="Thread B")
+    snap2.deleted_threads = {"t-a": "2026-11-03T11:00:00Z", "t-never-mirrored": "2026-11-03T11:00:00Z"}
+    mirror_t3_graph(store, snap2)
+
+    threads = store.t3_threads()
+    assert threads["t-a"]["deleted_at"] == "2026-11-03T11:00:00Z"
+    assert threads["t-b"]["deleted_at"] is None
+    assert "t-never-mirrored" not in threads
+    assert [t.thread_id for t in list_root_threads(snap2, store)] == ["t-b"]
+
+    store.close()
+
+
 def test_mirror_native_claude_subagent_bindings(tmp_path: Path):
     """A snapshot with parent thread (native_id='P') and provider-native Claude subagent link
     produces claude:P/agent-<id> binding for child thread. An app_owned link produces none.

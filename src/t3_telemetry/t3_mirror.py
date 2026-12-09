@@ -253,7 +253,7 @@ def mirror_t3_graph(store: TelemetryStore, snapshot: T3StateSnapshot, *, host: s
     if fallback_sessions:
         store.upsert_sessions(fallback_sessions)
         store.upsert_steps(fallback_steps)
-    store.replace_t3_graph(threads, bindings)
+    store.replace_t3_graph(threads, bindings, getattr(snapshot, "deleted_threads", None))
 
     updates = []
     for row in store.null_reasoning_steps():

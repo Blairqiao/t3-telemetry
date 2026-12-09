@@ -271,6 +271,7 @@ def test_read_t3_state_synthetic_db(tmp_path: Path):
     assert "thread-1" in snapshot.threads
     assert "thread-2" in snapshot.threads
     assert "thread-deleted" not in snapshot.threads
+    assert snapshot.deleted_threads == {"thread-deleted": "2026-11-03T09:02:00.000Z"}
 
     t1 = snapshot.threads["thread-1"]
     assert t1.model == "gemini-3.8-flash"
