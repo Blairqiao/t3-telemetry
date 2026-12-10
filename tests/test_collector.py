@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 from pathlib import Path
 
@@ -216,6 +217,32 @@ def test_antigravity_app_folder_is_read_with_titles(tmp_path, monkeypatch):
     assert sessions["antigravity:cli-chat"].origin_hint == "cli"
     assert sessions["antigravity:app-chat"].origin_hint == "unknown"
     store.close()
+
+
+def test_sync_discovers_antigravity_cli_directory_created_after_start(tmp_path, monkeypatch):
+    cli_dir = tmp_path / "agy-cli"
+    monkeypatch.setenv("ANTIGRAVITY_CLI_DIR", str(cli_dir))
+
+    def reader(native_id, _t3_dir):
+        return ConversationTelemetry(
+            native_id=native_id,
+            steps=[ModelStep(step_index=1, started_at="2026-11-03T00:00:00Z", input_tokens=25)],
+        )
+
+    with closing(TelemetryStore(tmp_path / "store.db")) as store:
+        collector = Collector(store, default_roots(tmp_path / "t3"), reader=reader)
+        assert collector.sync().files_seen == 0
+
+        conversations = cli_dir / "conversations"
+        conversations.mkdir(parents=True)
+        (conversations / "new-chat.db").touch()
+
+        stats = collector.sync()
+        assert (stats.files_seen, stats.steps_written, stats.errors) == (1, 1, 0)
+        session_key = "antigravity:new-chat"
+        assert store.sessions_by_key()[session_key].origin_hint == "cli"
+        assert [row["input_tokens"] for row in store.steps_for([session_key])] == [25]
+        assert collector.sync().files_read == 0
 
 
 def test_untitled_sessions_are_named_by_first_prompt(tmp_path):
