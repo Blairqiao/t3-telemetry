@@ -4717,3 +4717,10 @@ def test_live_usage_refresh_key_rebuilds_once_and_keeps_version(synthetic_t3_dir
 
     # The initial build and the forced `r` rebuild; later polls with unchanged databases reuse it.
     assert stamps == [0, 2]
+
+
+def test_sync_with_no_store_is_a_usage_error(tmp_path, synthetic_t3_dir, capsys):
+    path = tmp_path / "store.sqlite"
+    assert main(["--sync", "--no-store", "--store", str(path), "--t3-dir", str(synthetic_t3_dir)]) == 2
+    assert "contradict" in capsys.readouterr().err
+    assert not path.exists()

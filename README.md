@@ -228,7 +228,7 @@ an unavailable comparison, such as a model without baseline samples.
 | `--ingest` | Read a gzipped or plain JSON telemetry bundle from stdin, merge it into the store, print JSON stats, and exit. |
 | `--host NAME` | Host name stamped on locally synced records (env: `T3_TELEMETRY_HOST`; default: local hostname). |
 | `--print-launchd shipper\|hub` | Print a ready-to-install macOS `launchd` plist for the MacBook shipper or Mac Mini hub and exit. |
-| `--no-store` | Don't sync; read the store as it is. |
+| `--no-store` | Don't sync; read the store as it is. Rejected with `--sync` unless `--push` is given, since the two contradict. |
 | `--store PATH` | Use a different store file. |
 | `--t3-dir PATH` | Use a different T3 userdata directory. |
 | `--interval SECONDS` | Live refresh interval (default 0.5). |

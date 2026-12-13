@@ -1992,6 +1992,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    # --no-store skips the sync that --sync asks for, so the pair used to exit 0 having done nothing.
+    # With --push, --sync wins (see the push branch below).
+    if args.sync and args.no_store and args.push is None and not args.push_full:
+        print("t3-top: --sync and --no-store contradict each other; drop one", file=sys.stderr)
+        return 2
+
     if args.print_launchd:
         plist_xml = render_launchd_plist(
             args.print_launchd,
