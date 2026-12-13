@@ -1,5 +1,6 @@
 """Tests for multi-host delta export, atomic ingest, and SSH push transport."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import subprocess
@@ -563,6 +564,96 @@ def test_sync_preserves_and_updates_thread_lifecycle_fields(tmp_path):
 
     spoke.close()
     hub.close()
+
+
+@pytest.mark.parametrize("bad_response", [
+    "not JSON",
+    json.dumps(IngestStats(source_host="another-host").to_dict()),
+])
+def test_invalid_ssh_acknowledgment_preserves_cursor_for_retry(tmp_path, bad_response):
+    with (closing(TelemetryStore(tmp_path / "spoke.sqlite")) as spoke,
+          closing(TelemetryStore(tmp_path / "hub.sqlite")) as hub):
+        timestamp = "2026-11-19T08:00:00Z"
+        session_key = "claude:demo"
+        spoke.upsert_sessions([SessionRecord(session_key, "claude", "demo")])
+        spoke.upsert_steps([StepRecord(session_key, "initial", timestamp, input_tokens=10)])
+        runner = _pipe_runner(hub, [])
+        push_to_remote(spoke, "hub", source_host="laptop", runner=runner)
+        cursor_key = f"{PUSH_CURSOR_PREFIX}hub"
+        acknowledged = spoke.get_meta(cursor_key)
+        assert acknowledged is not None
+
+        spoke.upsert_steps([StepRecord(session_key, "later", timestamp, input_tokens=20)])
+
+        def invalid_ack(command, **_kwargs):
+            return subprocess.CompletedProcess(command, 0, bad_response, "")
+
+        with pytest.raises(RuntimeError, match="Invalid ingest response"):
+            push_to_remote(spoke, "hub", source_host="laptop", runner=invalid_ack)
+        assert spoke.get_meta(cursor_key) == acknowledged
+        assert [row["event_id"] for row in hub.steps_for([session_key])] == ["initial"]
+
+        push_to_remote(spoke, "hub", source_host="laptop", runner=runner)
+        assert {row["event_id"] for row in hub.steps_for([session_key])} == {"initial", "later"}
+
+
+def test_prune_keeps_update_during_an_established_push(tmp_path):
+    from t3_telemetry.sync_remote import prune_sync_changes
+
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    thread = {"thread_id": "history", "title": "Initial", "host": "laptop",
+              "updated_at": "2026-11-15T12:00:00Z"}
+    with (closing(TelemetryStore(tmp_path / "spoke.sqlite")) as spoke,
+          closing(TelemetryStore(spoke.path)) as tracker,
+          closing(TelemetryStore(tmp_path / "hub.sqlite")) as hub):
+        remote = _pipe_runner(hub, [])
+        spoke.replace_t3_graph([thread], [])
+        push_to_remote(spoke, "hub", source_host="laptop", runner=remote, now=now)
+        spoke.replace_t3_graph([{**thread, "title": "In flight"}], [])
+
+        def update_during_push(command, **kwargs):
+            tracker.replace_t3_graph([{**thread, "title": "After export"}], [])
+            prune_sync_changes(tracker)
+            return remote(command, **kwargs)
+
+        push_to_remote(spoke, "hub", source_host="laptop", runner=update_during_push,
+                       now=now + timedelta(minutes=5))
+        assert hub.t3_threads()["history"]["title"] == "In flight"
+
+        push_to_remote(spoke, "hub", source_host="laptop", runner=remote,
+                       now=now + timedelta(minutes=10))
+        assert hub.t3_threads()["history"]["title"] == "After export"
+
+
+def test_incremental_push_hides_soft_deleted_thread_and_keeps_history(tmp_path):
+    from t3_telemetry.db_t3 import T3StateSnapshot
+    from t3_telemetry.thread_view import list_root_threads
+
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    started = "2026-11-15T12:00:00Z"
+    deleted = "2026-12-10T00:02:00Z"
+    session_key = "claude:history"
+    with (closing(TelemetryStore(tmp_path / "spoke.sqlite")) as spoke,
+          closing(TelemetryStore(tmp_path / "hub.sqlite")) as hub):
+        spoke.upsert_sessions([SessionRecord(session_key, "claude", "history", host="laptop")])
+        spoke.upsert_steps([StepRecord(session_key, "step", started, input_tokens=25)])
+        spoke.replace_t3_graph(
+            [{"thread_id": "history", "title": "Old chat", "host": "laptop", "updated_at": started}],
+            [{"session_key": session_key, "thread_id": "history"}],
+        )
+        remote = _pipe_runner(hub, [])
+        push_to_remote(spoke, "hub", source_host="laptop", runner=remote, now=now)
+        assert [thread.thread_id for thread in list_root_threads(T3StateSnapshot(), hub)] == ["history"]
+
+        spoke.replace_t3_graph([], [], deleted={"history": deleted})
+        result = push_to_remote(spoke, "hub", source_host="laptop", runner=remote,
+                                now=now + timedelta(minutes=5))
+
+        assert result.stats is not None and result.stats.threads == 1
+        assert hub.t3_threads()["history"]["deleted_at"] == deleted
+        assert list_root_threads(T3StateSnapshot(), hub) == []
+        assert hub.bindings()[session_key] == "history"
+        assert [row["input_tokens"] for row in hub.steps_for([session_key])] == [25]
 
 
 def test_prune_sync_changes_keeps_rows_a_push_target_still_needs(tmp_path):
