@@ -687,3 +687,51 @@ def test_push_prunes_acknowledged_changes(tmp_path):
     assert spoke.conn.execute("SELECT COUNT(*) FROM sync_changes").fetchone()[0] == 0
     spoke.close()
     hub.close()
+
+
+def test_first_push_preserves_historical_update_during_prune(tmp_path):
+    from contextlib import closing
+    from t3_telemetry.sync_remote import PUSH_PENDING_PREFIX, prune_sync_changes
+
+    now = datetime(2026, 12, 10, tzinfo=timezone.utc)
+    old = "2026-11-15T12:00:00Z"
+    thread = {"thread_id": "historical", "title": "Before", "updated_at": old, "host": "laptop"}
+    with (
+        closing(TelemetryStore(tmp_path / "spoke.sqlite")) as spoke,
+        closing(TelemetryStore(spoke.path)) as tracker,
+        closing(TelemetryStore(tmp_path / "hub.sqlite")) as hub,
+    ):
+        spoke.replace_t3_graph([thread], [])
+        first = True
+
+        def pipe(command, *, input, **kwargs):
+            nonlocal first
+            if first:
+                first = False
+                tracker.replace_t3_graph([{**thread, "title": "After"}], [])
+                prune_sync_changes(tracker)
+            stats = ingest_bundle(hub, decode_bundle(input))
+            return subprocess.CompletedProcess(command, 0, json.dumps(stats.to_dict()), "")
+
+        push_to_remote(spoke, "hub", source_host="laptop", runner=pipe, now=now)
+        assert hub.t3_threads()["historical"]["title"] == "Before"
+        assert spoke.get_meta(f"{PUSH_PENDING_PREFIX}hub") is None
+        push_to_remote(spoke, "hub", source_host="laptop", runner=pipe, now=now + timedelta(minutes=5))
+        assert hub.t3_threads()["historical"]["title"] == "After"
+
+
+def test_prune_sync_changes_expires_stale_pending_floor(tmp_path):
+    from t3_telemetry.sync_remote import PENDING_PUSH_TTL, PUSH_PENDING_PREFIX, prune_sync_changes
+
+    store = TelemetryStore(tmp_path / "spoke.sqlite")
+    ts = "2026-12-10T10:00:00Z"
+    store.upsert_sessions([SessionRecord("claude:a", "claude", "a", first_ts=ts, last_ts=ts)])
+    store.set_meta(
+        f"{PUSH_PENDING_PREFIX}hub",
+        json.dumps({"last_change_seq": 0, "started_at": "2026-12-10T08:00:00Z"}),
+    )
+    now = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc)
+    assert now - datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc) > PENDING_PUSH_TTL
+    assert prune_sync_changes(store, now=now) == 1
+    assert store.get_meta(f"{PUSH_PENDING_PREFIX}hub") is None
+    store.close()

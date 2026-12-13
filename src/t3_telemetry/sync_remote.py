@@ -25,6 +25,8 @@ from t3_telemetry.store import (
 BUNDLE_VERSION = 1
 OVERLAP_SECONDS = 120
 PUSH_CURSOR_PREFIX = "push_cursor:"
+PUSH_PENDING_PREFIX = "push_pending:"
+PENDING_PUSH_TTL = timedelta(hours=1)
 LAST_INGEST_PREFIX = "last_ingest_at:"
 _SQL_CHUNK = 500
 
@@ -477,6 +479,7 @@ def export_bundle(
     target: str | None = None,
     full: bool = False,
     now: datetime | None = None,
+    reserve_floor: bool = False,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Export local telemetry records (full or incremental delta) and the next cursor."""
     if not source_host or not source_host.strip():
@@ -486,7 +489,7 @@ def export_bundle(
 
     with store.lock, store.conn:
         conn = store.conn
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE" if (reserve_floor and target) else "BEGIN")
         prior_cursor = None
         if target and not full:
             row = conn.execute("SELECT value FROM meta WHERE key=?", (f"{PUSH_CURSOR_PREFIX}{target}",)).fetchone()
@@ -498,6 +501,15 @@ def export_bundle(
             "last_quota_rowid": conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM quota_readings").fetchone()[0],
             "last_change_seq": conn.execute("SELECT COALESCE(MAX(seq), 0) FROM sync_changes").fetchone()[0],
         }
+        if reserve_floor and target:
+            pending = {
+                "last_change_seq": next_cursor["last_change_seq"],
+                "started_at": utc_iso(datetime.now(timezone.utc)),
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (f"{PUSH_PENDING_PREFIX}{target}", json.dumps(pending)),
+            )
         if target and any(records.values()):
             if prior_cursor and prior_cursor.get("overlap_digest") == _records_digest(records):
                 records = {key: [] for key in _BUNDLE_LIST_KEYS}
@@ -732,48 +744,87 @@ def _push_locked(
         target=target,
         full=full,
         now=now,
+        reserve_floor=True,
     )
-    if bundle_is_empty(payload):
-        return PushResult(target=target, source_host=source_host, skipped=True, stats=None)
-
-    encoded = encode_bundle(payload, compress=True)
-    run = runner or subprocess.run
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", target, remote_cmd]
-    proc = run(cmd, input=encoded, capture_output=True, check=False)
-
-    if proc.returncode != 0:
-        stderr = proc.stderr
-        if isinstance(stderr, bytes):
-            stderr_text = stderr.decode("utf-8", errors="replace").strip()
-        else:
-            stderr_text = str(stderr or "").strip()
-        raise RuntimeError(
-            f"SSH push to {target} failed (exit {proc.returncode})"
-            + (f": {stderr_text}" if stderr_text else "")
-        )
-
-    stdout = proc.stdout
-    stdout_text = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else str(stdout or "")
+    pending_key = f"{PUSH_PENDING_PREFIX}{target}"
+    pending_cleared = False
     try:
-        stats = IngestStats.from_dict(json.loads(stdout_text))
-        if stats.source_host != source_host.strip():
-            raise ValueError("Ingest response identifies a different source host")
-    except (ValueError, TypeError, OverflowError) as exc:
-        raise RuntimeError(f"Invalid ingest response from {target}: {stdout_text!r}") from exc
+        if bundle_is_empty(payload):
+            return PushResult(target=target, source_host=source_host, skipped=True, stats=None)
 
-    store.set_meta(f"{PUSH_CURSOR_PREFIX}{target}", json.dumps(next_cursor))
-    prune_sync_changes(store)
-    return PushResult(target=target, source_host=source_host, skipped=False, stats=stats)
+        encoded = encode_bundle(payload, compress=True)
+        run = runner or subprocess.run
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", target, remote_cmd]
+        proc = run(cmd, input=encoded, capture_output=True, check=False)
+
+        if proc.returncode != 0:
+            stderr = proc.stderr
+            if isinstance(stderr, bytes):
+                stderr_text = stderr.decode("utf-8", errors="replace").strip()
+            else:
+                stderr_text = str(stderr or "").strip()
+            raise RuntimeError(
+                f"SSH push to {target} failed (exit {proc.returncode})"
+                + (f": {stderr_text}" if stderr_text else "")
+            )
+
+        stdout = proc.stdout
+        stdout_text = stdout.decode("utf-8", errors="replace") if isinstance(stdout, bytes) else str(stdout or "")
+        try:
+            stats = IngestStats.from_dict(json.loads(stdout_text))
+            if stats.source_host != source_host.strip():
+                raise ValueError("Ingest response identifies a different source host")
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise RuntimeError(f"Invalid ingest response from {target}: {stdout_text!r}") from exc
+
+        with store.lock, store.conn:
+            store.conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (f"{PUSH_CURSOR_PREFIX}{target}", json.dumps(next_cursor)),
+            )
+            store.conn.execute("DELETE FROM meta WHERE key=?", (pending_key,))
+        pending_cleared = True
+        prune_sync_changes(store)
+        return PushResult(target=target, source_host=source_host, skipped=False, stats=stats)
+    finally:
+        if not pending_cleared:
+            with store.lock, store.conn:
+                store.conn.execute("DELETE FROM meta WHERE key=?", (pending_key,))
 
 
-def prune_sync_changes(store: TelemetryStore) -> int:
+def _parse_pending_floor(raw: str | None, cutoff: datetime) -> tuple[int | None, bool]:
+    """Return ``(seq, expired)`` for a ``push_pending:*`` meta value."""
+    if not raw:
+        return None, True
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, True
+    if not isinstance(data, dict):
+        return None, True
+    seq = data.get("last_change_seq")
+    started = data.get("started_at")
+    if not isinstance(seq, int) or isinstance(seq, bool) or not isinstance(started, str):
+        return None, True
+    try:
+        started_dt = _parse_iso_dt(started)
+    except ValueError:
+        return None, True
+    if started_dt < cutoff:
+        return None, True
+    return seq, False
+
+
+def prune_sync_changes(store: TelemetryStore, *, now: datetime | None = None) -> int:
     """Drop change-log rows every push target has acknowledged; return how many went.
 
     Only incremental exports read ``sync_changes``, from their cursor's
     ``last_change_seq`` on. A host with no cursors (a hub) needs none of it, and a new
-    target's first push is a full export. AUTOINCREMENT keeps later sequence numbers
-    above the deleted ones.
+    target's first push is a full export (protected while in flight by a
+    ``push_pending:*`` floor). AUTOINCREMENT keeps later sequence numbers above the
+    deleted ones.
     """
+    cutoff = (now or datetime.now(timezone.utc)) - PENDING_PUSH_TTL
     with store.lock, store.conn:
         floors = []
         for (raw,) in store.conn.execute("SELECT value FROM meta WHERE key LIKE ?", (f"{PUSH_CURSOR_PREFIX}%",)):
@@ -781,6 +832,15 @@ def prune_sync_changes(store: TelemetryStore) -> int:
             seq = cursor.get("last_change_seq") if cursor is not None else None
             if isinstance(seq, int) and not isinstance(seq, bool):
                 floors.append(seq)
+        expired_pending: list[str] = []
+        for key, raw in store.conn.execute("SELECT key, value FROM meta WHERE key LIKE ?", (f"{PUSH_PENDING_PREFIX}%",)):
+            seq, expired = _parse_pending_floor(raw, cutoff)
+            if expired:
+                expired_pending.append(key)
+            elif seq is not None:
+                floors.append(seq)
+        if expired_pending:
+            store.conn.executemany("DELETE FROM meta WHERE key=?", [(key,) for key in expired_pending])
         if floors:
             return store.conn.execute("DELETE FROM sync_changes WHERE seq <= ?", (min(floors),)).rowcount
         return store.conn.execute("DELETE FROM sync_changes").rowcount
