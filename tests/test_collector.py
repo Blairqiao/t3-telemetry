@@ -245,6 +245,31 @@ def test_sync_discovers_antigravity_cli_directory_created_after_start(tmp_path, 
         assert collector.sync().files_read == 0
 
 
+def test_collector_notices_t3_antigravity_directory_created_after_start(tmp_path):
+    import sqlite3
+    from t3_telemetry.protobuf import encode_field, encode_varint
+
+    t3_dir = tmp_path / "t3"
+    with closing(TelemetryStore(tmp_path / "store.sqlite")) as store:
+        collector = Collector(store, default_roots(t3_dir))
+        assert collector.sync().files_seen == 0
+        folder = t3_dir / "providers/antigravity/new/antigravity-acp/conversations"
+        folder.mkdir(parents=True)
+        metadata = (
+            encode_field(1, 2, encode_varint(1 << 3) + encode_varint(1_800_000_000))
+            + encode_field(9, 2, encode_varint(2 << 3) + encode_varint(25))
+        )
+        with closing(sqlite3.connect(folder / "chat.db")) as db:
+            db.execute("CREATE TABLE steps (idx, step_type, status, metadata)")
+            db.execute("INSERT INTO steps VALUES (1, 15, 3, ?)", (metadata,))
+            db.commit()
+
+        while_running = collector.sync()
+        after_restart = Collector(store, default_roots(t3_dir)).sync()
+        assert (while_running.steps_written, after_restart.steps_written) == (1, 0)
+        assert store.sessions_by_key()["antigravity:chat"].origin_hint == "t3"
+
+
 def test_untitled_sessions_are_named_by_first_prompt(tmp_path):
     from datetime import datetime, timezone
     from t3_telemetry.store import SessionRecord, StepRecord, TurnRecord

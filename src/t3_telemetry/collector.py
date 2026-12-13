@@ -86,6 +86,10 @@ class Collector:
             self.store.upsert_sessions(updates)
         return bool(updates)
 
+    def _antigravity_dirs(self) -> list[Path]:
+        t3_agy = (self.roots.t3_dir / "providers" / "antigravity").glob("*/antigravity-acp/conversations")
+        return list(dict.fromkeys([*self.roots.antigravity_dirs, *t3_agy]))
+
     def sync(self, snapshot: T3StateSnapshot | None = None,
              progress: Callable[[int, int], None] | None = None) -> SyncStats:
         """Ingest new or changed session files. ``progress(done, total)`` is called once per file."""
@@ -98,7 +102,8 @@ class Collector:
         files.extend((p, "claude") for p in self.roots.claude_projects.glob("*/*/subagents/agent-*.jsonl"))
         for root in self.roots.codex_dirs:
             files.extend((p, "codex") for p in root.rglob("rollout-*.jsonl"))
-        for root in self.roots.antigravity_dirs:
+        agy_dirs = self._antigravity_dirs()
+        for root in agy_dirs:
             files.extend((p, "antigravity") for p in root.glob("*.db"))
         files = list(dict.fromkeys(files))
         for index, (path, provider) in enumerate(files, 1):
@@ -155,7 +160,7 @@ class Collector:
         # Antigravity files carry no origin; their folder says whether T3 or the agy CLI wrote them.
         # The Antigravity app's own folders stay unknown.
         t3_providers = (self.roots.t3_dir / "providers").resolve()
-        for root in self.roots.antigravity_dirs:
+        for root in agy_dirs:
             resolved = root.resolve()
             if resolved.is_relative_to(t3_providers):
                 origin = "t3"
