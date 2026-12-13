@@ -112,7 +112,7 @@ class Collector:
             stats.files_seen += 1
             try:
                 stat = path.stat()
-                size, mtime = stat.st_size, stat.st_mtime_ns
+                size, mtime, inode = stat.st_size, stat.st_mtime_ns, stat.st_ino
                 if provider == "antigravity":
                     wal = Path(f"{path}-wal")
                     try:
@@ -122,10 +122,11 @@ class Collector:
                     else:
                         size += wal_stat.st_size
                         mtime = max(mtime, wal_stat.st_mtime_ns)
-                previous = self.store.get_file(path)
-                if previous and previous[:2] == (size, mtime):
+                previous = self.store.get_file_state(path)
+                same_inode = previous is not None and (previous[3] is None or previous[3] == inode)
+                if previous and previous[:2] == (size, mtime) and same_inode:
                     continue
-                offset = previous[2] if previous and size >= previous[2] else 0
+                offset = previous[2] if previous and same_inode and size >= previous[2] else 0
                 if provider == "claude":
                     key = self.store.get_file_session_key(path)
                     result = parse_claude_file(
@@ -144,7 +145,7 @@ class Collector:
                 for session in result.sessions:
                     if session.host is None:
                         session.host = self.host
-                self.store.commit_file_batch(path, provider, size, mtime, result)
+                self.store.commit_file_batch(path, provider, size, mtime, result, inode=inode)
                 # Binding inference and step backfill also depend on the stored native data.
                 self._last_mirrored_snapshot = None
                 models.update((s.session_key, s.model) for s in result.sessions if s.model is not None)

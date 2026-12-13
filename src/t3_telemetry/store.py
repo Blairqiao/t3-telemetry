@@ -17,7 +17,7 @@ from t3_telemetry.reasoning import extract_model_reasoning_level
 if TYPE_CHECKING:
     from t3_telemetry.quota_log import QuotaReading
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 MAX_TEXT_CHARS = 2000
 MAX_ITEM_CHARS = 300
 QUOTA_RESET_JITTER_SECONDS = 5.0
@@ -174,7 +174,8 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS files (
   path TEXT PRIMARY KEY, provider TEXT NOT NULL, size INTEGER NOT NULL,
-  mtime_ns INTEGER NOT NULL, offset INTEGER NOT NULL, session_key TEXT
+  mtime_ns INTEGER NOT NULL, offset INTEGER NOT NULL, session_key TEXT,
+  inode INTEGER
 );
 CREATE TABLE IF NOT EXISTS sessions (
   session_key TEXT PRIMARY KEY, provider TEXT NOT NULL, native_id TEXT NOT NULL,
@@ -363,6 +364,10 @@ class TelemetryStore:
                 if "host" not in quota_columns:
                     # v11: synced readings remember their host; NULL is this machine.
                     self.conn.execute("ALTER TABLE quota_readings ADD COLUMN host TEXT")
+                file_columns = {info[1] for info in self.conn.execute("PRAGMA table_info(files)")}
+                if "inode" not in file_columns:
+                    # v12: track inode so atomic file replacements reset byte offsets.
+                    self.conn.execute("ALTER TABLE files ADD COLUMN inode INTEGER")
                 _install_sync_change_tracking(self.conn)
                 self.conn.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
 
@@ -831,25 +836,40 @@ class TelemetryStore:
             row = self.conn.execute("SELECT size, mtime_ns, offset FROM files WHERE path=?", (str(path),)).fetchone()
             return tuple(row) if row else None
 
+    def get_file_state(self, path: Path) -> tuple[int, int, int, int | None] | None:
+        with self.lock:
+            try:
+                row = self.conn.execute(
+                    "SELECT size, mtime_ns, offset, inode FROM files WHERE path=?", (str(path),)
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = self.conn.execute(
+                    "SELECT size, mtime_ns, offset FROM files WHERE path=?", (str(path),)
+                ).fetchone()
+                return (row[0], row[1], row[2], None) if row else None
+            return tuple(row) if row else None
+
     def get_file_session_key(self, path: Path) -> str | None:
         with self.lock:
             row = self.conn.execute("SELECT session_key FROM files WHERE path=?", (str(path),)).fetchone()
             return row[0] if row else None
 
     def set_file(self, path: Path, provider: str, size: int, mtime_ns: int, offset: int,
-                 session_key: str | None) -> None:
+                 session_key: str | None, *, inode: int | None = None) -> None:
         with self.lock, self.conn:
-            self._set_file(path, provider, size, mtime_ns, offset, session_key)
+            self._set_file(path, provider, size, mtime_ns, offset, session_key, inode=inode)
 
     def _set_file(self, path: Path, provider: str, size: int, mtime_ns: int, offset: int,
-                  session_key: str | None) -> None:
-        self.conn.execute("""INSERT INTO files VALUES (?, ?, ?, ?, ?, ?)
+                  session_key: str | None, *, inode: int | None = None) -> None:
+        self.conn.execute("""INSERT INTO files (path, provider, size, mtime_ns, offset, session_key, inode)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET provider=excluded.provider, size=excluded.size,
-            mtime_ns=excluded.mtime_ns, offset=excluded.offset, session_key=excluded.session_key""",
-            (str(path), provider, size, mtime_ns, offset, session_key))
+            mtime_ns=excluded.mtime_ns, offset=excluded.offset, session_key=excluded.session_key,
+            inode=excluded.inode""",
+            (str(path), provider, size, mtime_ns, offset, session_key, inode))
 
     def commit_file_batch(self, path: Path, provider: str, size: int, mtime_ns: int,
-                          result: ParseResult) -> None:
+                          result: ParseResult, *, inode: int | None = None) -> None:
         """Atomically persist one file's parsed rows and its new file cursor."""
         key = result.sessions[0].session_key if result.sessions else None
         with self.lock, self.conn:
@@ -857,7 +877,7 @@ class TelemetryStore:
             self._upsert_steps(result.steps)
             self._upsert_turns(result.turns)
             self._upsert_items(result.items)
-            self._set_file(path, provider, size, mtime_ns, result.offset, key)
+            self._set_file(path, provider, size, mtime_ns, result.offset, key, inode=inode)
 
     def insert_quota_readings(self, readings: Iterable[QuotaReading], *, min_gap_seconds: float = 300.0) -> int:
         ordered = sorted(readings, key=lambda reading: reading.observed_at)

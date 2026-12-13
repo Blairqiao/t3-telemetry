@@ -170,7 +170,7 @@ def test_v2_migration_and_v3_reopen(tmp_path):
     store = TelemetryStore(path)
     assert "turn_id" in {row[1] for row in store.conn.execute("PRAGMA table_info(steps)")}
     assert store.conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     store.set_file(tmp_path / "new", "claude", 1, 2, 3, None)
     store.close()
     store = TelemetryStore(path)
@@ -200,7 +200,7 @@ def test_v3_migration_through_v7_clears_file_checkpoints(tmp_path):
     store = TelemetryStore(path)
     assert store.get_file(tmp_path / "agy.db") is None
     assert store.get_file(tmp_path / "codex.jsonl") is None
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     store.close()
 
 
@@ -227,7 +227,7 @@ def test_v4_migration_cleans_claude_and_synthetic(tmp_path):
     remaining_steps = store.steps_for(["claude:s1"])
     assert len(remaining_steps) == 1
     assert remaining_steps[0]["model"] == "claude-opus-5-5"
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     store.close()
 
 
@@ -364,7 +364,7 @@ def test_v6_migration_backfills_suffixes_and_preserves_history(tmp_path):
     store.close()
 
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     assert store.get_file(source) is None
     session, = store.sessions()
     assert (session.session_key, session.reasoning_level) == (key, None)
@@ -433,7 +433,7 @@ def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
 
     # First migration open: adds columns, invalidates file cursors, preserves usage and quota.
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     assert store.get_file(source) is None
     assert store.get_quota_file(quota_file) == (50, 60, 50)
     assert len(store.quota_readings()) == 1
@@ -446,7 +446,7 @@ def test_v7_to_v8_migration_twice_preserves_usage_and_quota(tmp_path):
 
     # Second open: already v8, idempotent and keeps new file cursor intact.
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     assert store.get_file(source) == (100, 200, 100)
     assert len(store.all_steps()) == 1
     store.close()
@@ -686,7 +686,7 @@ def test_v8_to_v9_migration_adds_host_columns_and_preserves_files(tmp_path):
     thread_cols = {row[1] for row in store.conn.execute("PRAGMA table_info(t3_threads)")}
     assert "host" in session_cols
     assert "host" in thread_cols
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     # Migration < 9 must NOT delete files checkpoints.
     assert [tuple(r) for r in store.conn.execute("SELECT path, offset FROM files").fetchall()] == [("/logs/a.jsonl", 100)]
     assert store.conn.execute("SELECT host FROM sessions WHERE session_key='claude:a'").fetchone()[0] is None
@@ -791,7 +791,7 @@ def test_v9_to_v10_migration_adds_thread_lifecycle_columns_and_rebuilds_triggers
     thread_cols = {row[1] for row in store.conn.execute("PRAGMA table_info(t3_threads)")}
     for col in ("archived_at", "deleted_at", "settled_at", "settled_override", "unsettled_at", "snoozed_until"):
         assert col in thread_cols
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
 
     # Clear any prior sync_changes and verify updating settled_at triggers sync_changes.
     with store.conn:
@@ -839,7 +839,7 @@ def test_v10_to_v11_migration_adds_quota_host_and_keeps_readings(tmp_path):
     store.close()
 
     store = TelemetryStore(path)
-    assert store.get_meta("schema_version") == "11"
+    assert store.get_meta("schema_version") == "12"
     row, = store.quota_readings()
     assert (row["used"], row["host"]) == (0.25, None)
     store.close()

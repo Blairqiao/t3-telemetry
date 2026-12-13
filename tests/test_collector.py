@@ -270,6 +270,35 @@ def test_collector_notices_t3_antigravity_directory_created_after_start(tmp_path
         assert store.sessions_by_key()["antigravity:chat"].origin_hint == "t3"
 
 
+def test_collector_rereads_replacement_codex_rollout(tmp_path):
+    def save(path, events):
+        rows = [{"type": "session_meta", "payload": {"id": "demo"}}]
+        for event, timestamp in events:
+            rows.append({
+                "type": "token_usage_record", "timestamp": timestamp,
+                "payload": {"response_id": event, "usage": {"input_tokens": 25}},
+            })
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    path = tmp_path / "rollout-demo.jsonl"
+    recorded = ("recorded", "2026-12-10T12:00:00Z")
+    save(path, [recorded])
+    old_size = path.stat().st_size
+    with closing(TelemetryStore(tmp_path / "store.sqlite")) as store:
+        collector = Collector(store, SourceRoots(tmp_path / "claude", [tmp_path], [], tmp_path / "t3"))
+        assert collector.sync().steps_written == 1
+        restored = ("restored-from-backup", "2026-12-10T11:00:00Z")
+        later = ("later", "2026-12-10T13:00:00Z")
+        replacement = tmp_path / "new.jsonl"
+        save(replacement, [restored, recorded, later])
+        assert replacement.stat().st_size > old_size
+        replacement.replace(path)
+        collector.sync()
+        assert {row["event_id"] for row in store.steps_for(["codex:demo"])} == {
+            "restored-from-backup", "recorded", "later",
+        }
+
+
 def test_untitled_sessions_are_named_by_first_prompt(tmp_path):
     from datetime import datetime, timezone
     from t3_telemetry.store import SessionRecord, StepRecord, TurnRecord
