@@ -75,8 +75,8 @@ _MODEL_ALIASES: dict[str, str] = {
     "sol": "gpt-6.1-sol",
     "gpt-terra": "gpt-6.1-terra",
     "terra": "gpt-6.1-terra",
-    "gpt-astra": "gpt-6-astra",
-    "astra": "gpt-6-astra",
+    "gpt-astra": "gpt-6.3-astra",
+    "astra": "gpt-6.3-astra",
     "gpt-luna": "gpt-6-luna",
     "luna": "gpt-6-luna",
 }

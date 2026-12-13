@@ -52,6 +52,7 @@ def authored_test_rate_document() -> dict[str, dict[str, Any]]:
         "claude-haiku-4-5": _litellm_entry(1, 5, 0.1, 1.25),
         "gpt-6.2-astra": _litellm_entry(8, 40, 0.4, 10, above=(272, 16, 60, 0.8, 10)),
         "gpt-6-astra": _litellm_entry(10, 50, 1, 12.5, above=(272, 20, 75, 1, 12.5)),
+        "gpt-6.3-astra": _litellm_entry(8, 40, 0.8, 10),
         "gpt-6.2-sol": _litellm_entry(2, 10, 0.1, 2.5, above=(272, 4, 15, 0.2, 5)),
         "gpt-6.1-sol": _litellm_entry(2, 10, 0.1, 2.5, above=(272, 4, 15, 0.2, 5)),
         "gpt-6.1-terra": _litellm_entry(1, 5, 0.05, 1.25, above=(272, 2, 7.5, 0.05, 1.25)),

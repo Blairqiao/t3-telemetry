@@ -265,9 +265,13 @@ def test_imprecise_weekly_buckets_quantized_deltas_and_prunes_outlier_models():
     fit = fit_pool(intervals, instance_id="codex", pool="all", win="weekly", lag_seconds=0, now=NOW)
     assert fit is not None
     assert fit.r2 > 0.9
-    fitted_names = [m.model for m in fit.models]
-    assert "gpt-6.1-sol" in fitted_names and "gpt-6.2-sol" in fitted_names
-    assert "gpt-6.1-terra" not in fitted_names and "gpt-6.2-astra" not in fitted_names
+    by_model = {m.model: m for m in fit.models}
+    assert "gpt-6.1-sol" in by_model and "gpt-6.2-sol" in by_model
+    assert by_model["gpt-6.1-sol"].solo_rows >= 3 and by_model["gpt-6.2-sol"].solo_rows >= 3
+    # Low-solo models are kept out of the primary fit (R² stays high) but still
+    # surfaced as low-confidence estimates so new models are visible under M/all.
+    assert by_model["gpt-6.1-terra"].confidence == "low"
+    assert by_model["gpt-6.2-astra"].confidence == "low"
 
 
 

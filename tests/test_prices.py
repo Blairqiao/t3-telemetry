@@ -58,7 +58,7 @@ from t3_telemetry.prices import (
     ("gemini-3.1-pro-preview", "gemini-3.1-pro-preview"),
     ("sol", "gpt-6.1-sol"),
     ("terra", "gpt-6.1-terra"),
-    ("astra", "gpt-6-astra"),
+    ("astra", "gpt-6.3-astra"),
     ("luna", "gpt-6-luna"),
     ("gemini-argon", "gemini-4-argon"),
     ("gemini argon", "gemini-4-argon"),

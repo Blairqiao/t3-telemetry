@@ -234,6 +234,10 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
 
     initial_rows = rows
     initial_cost_rows = cost_rows
+    initial_priced = priced
+    initial_totals = totals
+    initial_support = support
+    initial_model_totals = model_totals
     supported_models = {
         model for model in (model_totals.keys() | priced)
         if (model in extra_models
@@ -246,7 +250,8 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
         row for row in rows
         if (set(row.cost) | {model for model, _ in row.tokens}) <= supported_models
     ]
-    if len(filtered_rows) >= 5 and fsum(row.delta for row in filtered_rows) > 0:
+    pruned = len(filtered_rows) >= 5 and fsum(row.delta for row in filtered_rows) > 0
+    if pruned:
         rows = filtered_rows
         cost_rows = [row for row in rows if not row.unpriced]
         priced = {model for row in rows for model in row.cost}
@@ -278,13 +283,43 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
 
     dollars = dict(zip(cost_models, cost_estimates))
     weights = dict(zip(token_keys, token_estimates))
+    pruned_models = (initial_model_totals.keys() | initial_priced) - (model_totals.keys() | priced)
+    if pruned and pruned_models:
+        # Estimate low-support/new models in a secondary pass over all rows so they
+        # still appear as low-confidence entries without perturbing primary fits or R².
+        all_cost_models = sorted({model for row in initial_cost_rows for model in row.cost})
+        if all_cost_models and any(model in initial_priced for model in pruned_models):
+            full_cost_design = _cost_design(
+                initial_cost_rows, all_cost_models, recency_weights(initial_cost_rows, now, half_life_days),
+            )
+            for model, est in zip(all_cost_models, full_cost_design.estimates(seed)):
+                if model in pruned_models:
+                    dollars[model] = est
+        all_token_keys = sorted(
+            key for key, count in initial_totals.items()
+            if (initial_support[key] >= (1 if key[0] in pruned_models else 3)
+                and count >= 0.01 * initial_model_totals[key[0]])
+        )
+        if any(key[0] in pruned_models for key in all_token_keys):
+            full_token_design = _Design(
+                [[*(row.tokens[key] for key in all_token_keys), row.hours] for row in initial_rows],
+                [row.delta for row in initial_rows],
+                recency_weights(initial_rows, now, half_life_days),
+            )
+            for key, est in zip(all_token_keys, full_token_design.estimates(seed)):
+                if key[0] in pruned_models:
+                    weights[key] = est
+
     total = kind_totals.total()
     mix = {kind: kind_totals[kind] / total if total else 0.0 for kind in KINDS}
     precise = all(interval.precise for interval in intervals)
 
     unpriced_models = {model for row in rows for model in row.unpriced}
+    initial_unpriced = {model for row in initial_rows for model in row.unpriced}
     models = []
-    for model in sorted(model_totals.keys() | priced):
+    for model in sorted(initial_model_totals.keys() | initial_priced):
+        is_pruned = model in pruned_models
+        is_priced = model in initial_priced
         dollar = dollars.get(model)
         per_mtok = {kind: Estimate(weight.value * 1e6, weight.low * 1e6, weight.high * 1e6)
                     for kind in KINDS if (weight := weights.get((model, kind))) is not None}
@@ -292,15 +327,16 @@ def fit_pool(intervals: list[Interval], *, instance_id: str, pool: str, win: str
         mix_weight = None
         if dollar is not None and rate is not None and total:
             mix_weight = dollar.value * sum(mix[kind] * getattr(rate, kind) for kind in KINDS)
-        elif per_mtok and model not in priced:
+        elif per_mtok and not is_priced:
             mix_weight = sum(mix[kind] * estimate.value for kind, estimate in per_mtok.items())
-        solo = _solo_rows(model, initial_cost_rows if model in priced else initial_rows, priced=model in priced)
+        solo = _solo_rows(model, initial_cost_rows if is_priced else initial_rows, priced=is_priced)
         estimate = dollar or max(per_mtok.values(), key=lambda e: e.value, default=None)
-        model_tokens = model_totals[model]
-        is_unpriced = model in unpriced_models or (dollar is None and rate is None)
+        model_tokens = initial_model_totals[model] if is_pruned else model_totals[model]
+        is_unpriced = (model in (initial_unpriced if is_pruned else unpriced_models)
+                       or (dollar is None and rate is None))
+        confidence = "low" if is_pruned else _confidence(precise, solo, estimate, model_tokens)
         models.append(ModelFit(model, dollar, per_mtok, mix_weight, None, None, solo,
-                               model_tokens, _confidence(precise, solo, estimate, model_tokens),
-                               unpriced=is_unpriced))
+                               model_tokens, confidence, unpriced=is_unpriced))
 
     comparable = [m for m in models if m.confidence != "low" and m.model not in extra_models]
     comparable_dollars = [m.per_dollar for m in comparable if m.per_dollar is not None and not m.unpriced]
