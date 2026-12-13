@@ -55,7 +55,7 @@ from t3_telemetry.usage import (
     stats_for_node,
 )
 from t3_telemetry.collector import Collector, default_roots
-from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, is_display_asleep, offline_mode
+from t3_telemetry.agy_quota import AgyQuotaPoller, default_poller, is_display_asleep
 from t3_telemetry.limits import LimitRow, LimitsReader, Observation
 from t3_telemetry.live_activity import LiveActivity, build_live_index
 from t3_telemetry.quota_log import (
@@ -316,19 +316,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Baseline reasoning level for --reasoning multipliers (default: medium).")
     parser.add_argument("--provider", choices=("all", "claude", "codex", "antigravity"), default="all",
                         help="Filter --reasoning to a single provider (default: all).")
-    parser.add_argument("--quota-poll", action="store_true",
-                        help="Record 5h and weekly quota readings every 60 seconds until Ctrl-C, without the TUI.")
     parser.add_argument("--headless", action="store_true",
                         help="Track without the TUI until Ctrl-C: sync session files every 5 seconds while "
                              "sessions are active (30 when idle) and record quota readings every 60. "
                              "A dashboard opened meanwhile only renders.")
-    parser.add_argument("--view-only", action="store_true",
-                        help="Open the dashboard without tracking: no session sync and no quota polls. "
-                             "Pair with a --headless process that keeps the store current.")
     parser.add_argument("--cache-ttl", action="store_true",
                         help="Print empirical prompt-cache TTL calibration by provider and model, then exit. "
                              "With --json, print JSON.")
-    parser.add_argument("--offline", action="store_true", help="Make no network requests: no live 5h or weekly limits from agy, claude or codex. Env: T3_TELEMETRY_OFFLINE=1.")
     parser.add_argument(
         "--push",
         type=str,
@@ -548,14 +542,11 @@ def run_live_loop(
 
     store_path = paths.store_path(args.store)
     store = TelemetryStore(store_path)
-    view_only = getattr(args, "view_only", False)
     collector = (
         None
-        if args.no_store or view_only
+        if args.no_store
         else (_collector or Collector(store, default_roots(t3_dir), host=paths.local_host(getattr(args, "host", None))))
     )
-    if view_only and not tracker_running(store):
-        browser.navigation.notice = "View-only and no t3-top --headless is updating the store"
     if (_adapter is None and collector is not None and store.get_meta("last_sync_at") is None
             and not tracker_running(store)):
         # First run: backfill before the full-screen view opens, with visible progress,
@@ -599,8 +590,7 @@ def run_live_loop(
     last_sync = None
     poller = _agy_poller
     # Test-driven loops (_adapter or _max_iterations) never start the real CLIs.
-    if (poller is None and _adapter is None and _max_iterations is None and not offline_mode(args.offline)
-            and not view_only):
+    if poller is None and _adapter is None and _max_iterations is None:
         if args.no_store:
             poller = default_poller(t3_dir)
         else:
@@ -2033,24 +2023,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.headless:
         store = TelemetryStore(paths.store_path(args.store))
         collector = Collector(store, default_roots(t3_dir), host=paths.local_host(args.host))
-        poller = None if offline_mode(args.offline) else default_poller(t3_dir)
+        poller = default_poller(t3_dir)
         out = lambda line: print(line, flush=True)  # noqa: E731
-        out(f"{datetime.now():%H:%M:%S} tracking {paths.store_path(args.store)}"
-            + (" (offline: no quota polls)" if poller is None else ""))
+        out(f"{datetime.now():%H:%M:%S} tracking {paths.store_path(args.store)}")
         try:
             return run_headless(store, collector, poller, t3_dir, out=out)
-        except KeyboardInterrupt:
-            return 0
-        finally:
-            store.close()
-
-    if args.quota_poll:
-        if offline_mode(args.offline):
-            print("t3-top: --quota-poll needs network access (drop --offline)", file=sys.stderr)
-            return 2
-        store = TelemetryStore(paths.store_path(args.store))
-        try:
-            return run_quota_poll(store, None, t3_dir, out=lambda line: print(line, flush=True))
         except KeyboardInterrupt:
             return 0
         finally:
@@ -2063,16 +2040,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.limits:
         now = datetime.now().astimezone()
-        offline = offline_mode(args.offline)
-        store = None if offline or args.no_store else TelemetryStore(paths.store_path(args.store))
+        store = None if args.no_store else TelemetryStore(paths.store_path(args.store))
         try:
-            poller = None
             if store is not None:
                 poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
-            elif not offline:
+            else:
                 poller = default_poller(t3_dir)
-            # The hub's --quota-poll keeps the store at most a minute behind; don't run every CLI again.
-            if poller is not None and not quota_poll_running(store):
+            # The hub's --headless keeps the store at most a minute behind; don't run every CLI again.
+            if not quota_poll_running(store):
                 poller.poll_once()
             rows = LimitsReader(t3_dir, agy=poller, store=store).read(now)
             if args.json:
@@ -2089,7 +2064,7 @@ def main(argv: list[str] | None = None) -> int:
         configure_rate_catalog(t3_dir)
         store, _ = _synced_store(args, t3_dir)
         try:
-            if not offline_mode(args.offline) and not quota_poll_running(store):
+            if not args.no_store and not quota_poll_running(store):
                 poller = default_poller(t3_dir, on_result=lambda instance, obs: record_observation(store, instance, obs))
                 poller.poll_once()
             report = build_quota_report(store, t3_dir, datetime.now(timezone.utc))

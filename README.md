@@ -44,7 +44,7 @@ Each location resolves in this order: CLI flag, then environment variable, then 
 | Codex sessions | `~/.codex/{sessions,archived_sessions}/**/rollout-*.jsonl` | `CODEX_HOME` |
 | Antigravity (via T3) | `<t3-dir>/providers/antigravity/*/antigravity-acp/conversations/*.db` | follows `--t3-dir` |
 | Antigravity CLI | `~/.gemini/antigravity-cli/{conversations,brain}` | `ANTIGRAVITY_CLI_DIR` |
-| 5-hour and weekly limits | `<t3-dir>/logs/provider/events.*.log`, Codex rollouts, Claude transcripts, live CLIs (`agy`, `claude`, `codex`) | `--offline`, `T3_TELEMETRY_OFFLINE` |
+| 5-hour and weekly limits | `<t3-dir>/logs/provider/events.*.log`, Codex rollouts, Claude transcripts, live CLIs (`agy`, `claude`, `codex`) | — |
 
 If `statev2.sqlite` is missing or unreadable, `t3-top` prints the path it checked (live mode shows it in the footer) and carries on with usage from the session files.
 
@@ -55,7 +55,7 @@ If `statev2.sqlite` is missing or unreadable, `t3-top` prints the path it checke
   - Antigravity: `agy -p /usage --output-format json` per configured account (authenticating via that account's keychain).
   - Claude Code: `claude -p /usage --no-session-persistence --output-format stream-json --verbose` (reads rate limits without creating session transcripts or running models).
   - Codex: `codex app-server` over stdio JSON-RPC (`account/rateLimits/read`, matching T3's internal query).
-  These checks run once every 60 s in live mode, once for `--limits`, and never otherwise. `--offline` or `T3_TELEMETRY_OFFLINE=1` disables all background CLI queries and live limits fetches.
+  These checks run once every 60 s in live and `--headless` mode, once for `--limits`, and never otherwise.
 - **Store contents:** The store keeps token counts, model names, timestamps, session titles and working directories. It also keeps short excerpts for the activity screens: each prompt and reply is cut to 2,000 characters, and each tool-call description to 300. Delete `~/.t3-telemetry/` to remove all of it.
 
 ## Supported harnesses
@@ -110,11 +110,9 @@ Readings are also polled live in parallel, every 60 s in live mode and once for 
 
 These calls run no models and leave no session transcripts. This matters because the window runs on the provider's clock even when you are idle, so local files can go quiet while a window keeps counting down. The newer of a file reading and a live reading is shown.
 
-With no reading at all (for example when `--offline` is set or when a CLI cannot be reached), the row shows `--% ░░░░░░░░░░  reset time unknown` (and the header strip shows `Provider --%`). While an initial fetch is in progress, the strip displays `…`; if an error occurs, it displays `?`.
+With no reading at all (for example when a CLI cannot be reached), the row shows `--% ░░░░░░░░░░  reset time unknown` (and the header strip shows `Provider --%`). While an initial fetch is in progress, the strip displays `…`; if an error occurs, it displays `?`.
 
 Session and weekly usage include pace arrows: red `↑` means usage exceeds the elapsed share of the five-hour or seven-day window, green `↓` means it is below pace, and `→` means it is within half a percentage point of pace. Header countdowns use compact times such as `2h05m`.
-
-Passing `--offline` or setting `T3_TELEMETRY_OFFLINE=1` disables all live polling and CLI limits queries.
 
 ### Antigravity configuration
 
@@ -139,7 +137,6 @@ When multiple Antigravity accounts are configured, any unmapped account reports 
 Rows without a reading show an unknown reset time or a short status note:
 
 - **General:**
-  - `off (--offline)`: Live polling disabled via `--offline` or `T3_TELEMETRY_OFFLINE=1`.
   - `fetching…`: Initial background check in progress.
   - `reset time unknown`: No reading available.
 - **Antigravity:** `no agy HOME configured`, `agy HOME missing`, `agy not installed`, `agy timed out`, `agy failed to start`, `not signed in`, `agy failed (exit n)`, `unexpected agy output`, `no 5h window reported`, or `quota fetch failed`.
@@ -152,7 +149,7 @@ Run `t3-top --quota` to estimate subscription quota used per model, compare it w
 API pricing, and see how much quota is left before a reset. 5h limits are fit on the last
 7 days of stored telemetry. Weekly limits use the last 14 days, with older data counting
 less (a row's weight halves every 7 days) so the estimate follows limit changes. Add `--json` for per-token-kind estimates and machine-readable
-output, or `--offline` to use stored quota readings and file history.
+output, or `--no-store` to use stored quota readings without polling or syncing.
 
 Antigravity quota history starts when you first run t3-top with live polling enabled.
 Leave the dashboard open or run `t3-top --headless` to keep recording readings
@@ -218,9 +215,6 @@ an unavailable comparison, such as a model without baseline samples.
 | `--baseline LEVEL` | Set the reasoning level used for comparison. Defaults to `medium`. |
 | `--provider PROVIDER` | Filter the reasoning report by provider. Defaults to `all`. |
 | `--headless` | Track without the dashboard until Ctrl-C: sync session files every 5 seconds while sessions are active (every 30 when idle) and record quota readings every 60. See [Headless tracking](#headless-tracking). |
-| `--view-only` | Open the dashboard without syncing or polling, reading a store that a `--headless` process keeps current. |
-| `--quota-poll` | Record quota readings every 60 seconds without the dashboard or session sync. |
-| `--offline` | Run offline: disable live 5h and weekly limits from `agy`, `claude`, or `codex` (env: `T3_TELEMETRY_OFFLINE=1`). |
 | `--sync` | Sync the store once, print counts, and exit. |
 | `--push TARGET` | Push local telemetry deltas over SSH to `TARGET` (env: `T3_TELEMETRY_PUSH_TARGET`). |
 | `--push-full` | Ignore the saved push cursor and send all local host telemetry. |
@@ -246,8 +240,7 @@ t3-top --headless        # or load it as a launchd agent: see Mac Mini hub setup
 
 While a `--headless` process is running, a dashboard opened against the same store
 only renders: it leaves syncing and quota polls to the tracker, so closing it, or a
-dropped SSH connection, loses no tracking. `--view-only` forces that behavior and never
-writes to the store.
+dropped SSH connection, loses no tracking.
 
 ## Multi-Machine Setup (Mac Mini Hub + MacBook Shipper)
 
@@ -322,9 +315,6 @@ t3-top "feature implementation"
 
 # Print provider 5-hour and weekly rate limits
 t3-top --limits
-
-# Run in offline mode (no live CLI quota polling)
-t3-top --offline
 
 # Adjust polling interval (default: 0.5s)
 t3-top --interval 1.0

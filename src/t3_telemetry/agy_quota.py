@@ -353,10 +353,6 @@ class AgyQuotaClient:
         return f"agy failed (exit {code})" if code else "unexpected agy output"
 
 
-def offline_mode(flag: bool) -> bool:
-    return flag or os.environ.get("T3_TELEMETRY_OFFLINE", "").lower() in {"1", "true", "yes"}
-
-
 @dataclass(frozen=True, slots=True)
 class AgyResult:
     observation: Observation | None
@@ -389,7 +385,7 @@ class AgyQuotaPoller:
         self.idle_interval = idle_interval
         self.battery_multiplier = battery_multiplier
         self._on_battery = on_battery
-        # True while another process (the hub's --quota-poll) already polls into the shared store.
+        # True while another process (the hub's --headless) already polls into the shared store.
         self._defer = defer
         self._focused = True
         self._active = True

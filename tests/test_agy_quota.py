@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from t3_telemetry.agy_quota import AgyQuotaClient, USAGE_ARGS, load_agy_config, offline_mode, parse_quota_summary
+from t3_telemetry.agy_quota import AgyQuotaClient, USAGE_ARGS, load_agy_config, parse_quota_summary
 from t3_telemetry.limits import Observation
 
 NOW = datetime(2026, 11, 9, 18, tzinfo=timezone.utc)
@@ -144,17 +144,6 @@ def test_load_agy_config(tmp_path, monkeypatch):
     assert binary == "~/bin/agy"  # Expanded later by find_agy.
     cfg.write_text("not = [toml")
     assert load_agy_config() == ({}, None)
-
-
-def test_offline_mode(monkeypatch):
-    monkeypatch.delenv("T3_TELEMETRY_OFFLINE", raising=False)
-    assert offline_mode(True)
-    assert not offline_mode(False)
-    for value in ("1", "TRUE", "Yes"):
-        monkeypatch.setenv("T3_TELEMETRY_OFFLINE", value)
-        assert offline_mode(False)
-    monkeypatch.setenv("T3_TELEMETRY_OFFLINE", "0")
-    assert not offline_mode(False)
 
 
 def test_poller_results_and_failures(tmp_path):

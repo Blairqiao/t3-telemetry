@@ -655,7 +655,7 @@ def _quota_body(
         return visible
 
     if report is None:
-        msg = "Loading quota…" if refreshing else "No quota data yet — keep t3-top open or run t3-top --quota-poll."
+        msg = "Loading quota…" if refreshing else "No quota data yet — keep t3-top open or run t3-top --headless."
         return finish([Text(msg, style="italic" if refreshing else "dim italic")])
 
     if not body:

@@ -157,7 +157,7 @@ def test_rows_label_accounts_from_t3_settings(tmp_path):
         ("antigravity_gemini_secondary", "Gemini - Secondary"),
     ]
     agy = rows[-1]
-    assert agy.state(NOW) == "unavailable" and agy.note == "off (--offline)"
+    assert agy.state(NOW) == "unavailable" and agy.note == "no live poll"
 
 
 def test_limit_lines_states():
@@ -253,19 +253,15 @@ def test_limits_command_polls_and_offline_skips(tmp_path, monkeypatch, capsys):
         calls.append(instance)
         return Observation(.43, now + timedelta(hours=2), now)
     monkeypatch.setattr(AgyQuotaClient, "fetch", fetch)
-    monkeypatch.delenv("T3_TELEMETRY_OFFLINE", raising=False)
     assert main(["--limits", "--json", "--t3-dir", str(t3)]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert next(row for row in rows if row["instance_id"] == "agy")["state"] == "current"
     assert calls == ["agy"]
     def forbidden(*args):
-        raise AssertionError("offline fetch")
+        raise AssertionError("should use hub readings instead of polling again")
     monkeypatch.setattr(AgyQuotaClient, "fetch", forbidden)
-    assert main(["--limits", "--json", "--offline", "--t3-dir", str(t3)]) == 0
-    rows = json.loads(capsys.readouterr().out)
-    assert next(row for row in rows if row["instance_id"] == "agy")["note"] == "off (--offline)"
 
-    # With the hub's --quota-poll stamping the store, read its readings instead of polling again.
+    # With the hub's --headless stamping the store, read its readings instead of polling again.
     from t3_telemetry import paths
     from t3_telemetry.quota_log import mark_quota_poll
     from t3_telemetry.store import TelemetryStore

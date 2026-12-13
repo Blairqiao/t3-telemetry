@@ -16,7 +16,7 @@ from t3_telemetry.store import TelemetryStore, utc_iso
 POOL_ALL = "all"
 WINDOWS = ("5h", "weekly")
 SOURCES = ("agy_poll", "live", "t3_log", "codex_rollout")
-# --quota-poll stamps this each round; other processes reading the same store skip their
+# --headless stamps this each round; other processes reading the same store skip their
 # own CLI polls while it is fresh instead of running every CLI twice a minute.
 POLL_HEARTBEAT_KEY = "quota_poll_heartbeat"
 POLL_HEARTBEAT_MAX_AGE = timedelta(minutes=3)
@@ -118,7 +118,7 @@ def mark_quota_poll(store: TelemetryStore, now: datetime | None = None) -> None:
 
 
 def quota_poll_running(store: TelemetryStore | None, now: datetime | None = None) -> bool:
-    """Whether a --quota-poll or --headless process stamped this store within ``POLL_HEARTBEAT_MAX_AGE``."""
+    """Whether a --headless process stamped this store within ``POLL_HEARTBEAT_MAX_AGE``."""
     return _heartbeat_fresh(store, POLL_HEARTBEAT_KEY, POLL_HEARTBEAT_MAX_AGE, now)
 
 

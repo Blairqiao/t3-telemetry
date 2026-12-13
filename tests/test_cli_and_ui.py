@@ -2803,14 +2803,7 @@ def test_run_quota_poll_keeps_polling_when_history_ingest_fails(tmp_path, monkey
     store.close()
 
 
-def test_quota_poll_rejects_offline(tmp_path, capsys):
-    db = tmp_path / "store.db"
-    assert main(["--quota-poll", "--offline", "--t3-dir", str(tmp_path), "--store", str(db)]) == 2
-    assert capsys.readouterr().err == "t3-top: --quota-poll needs network access (drop --offline)\n"
-    assert not db.exists()
-
-
-@pytest.mark.parametrize("flags,record", [([], True), (["--no-store"], False), (["--offline"], False)])
+@pytest.mark.parametrize("flags,record", [([], True), (["--no-store"], False)])
 def test_limits_records_live_readings_when_store_enabled(tmp_path, monkeypatch, flags, record):
     from datetime import timedelta
 
@@ -2827,11 +2820,10 @@ def test_limits_records_live_readings_when_store_enabled(tmp_path, monkeypatch, 
     def fake_poller(t3_dir, on_result=None):
         return AgyQuotaPoller(t3_dir, live={"codex": Client()}, on_result=on_result)
 
-    monkeypatch.setenv("T3_TELEMETRY_OFFLINE", "0")
     monkeypatch.setattr("t3_telemetry.cli.default_poller", fake_poller)
     db = tmp_path / "store.db"
     assert main(["--limits", "--json", "--t3-dir", str(tmp_path), "--store", str(db), *flags]) == 0
-    assert calls == ([] if "--offline" in flags else ["codex"])
+    assert calls == ["codex"]
     assert db.exists() == record
     if record:
         with sqlite3.connect(db) as conn:
@@ -2840,13 +2832,13 @@ def test_limits_records_live_readings_when_store_enabled(tmp_path, monkeypatch, 
             ]
 
 
-def test_quota_cli_prints_offline_json(tmp_path, capsys, monkeypatch):
+def test_quota_cli_prints_no_store_json(tmp_path, capsys, monkeypatch):
     def unexpected_poll(*args, **kwargs):
-        pytest.fail("offline quota report must not poll")
+        pytest.fail("--quota --no-store must not poll")
 
     monkeypatch.setattr("t3_telemetry.cli.default_poller", unexpected_poll)
     db = tmp_path / "store.db"
-    assert main(["--quota", "--json", "--no-store", "--offline", "--store", str(db),
+    assert main(["--quota", "--json", "--no-store", "--store", str(db),
                  "--t3-dir", str(tmp_path)]) == 0
     output = capsys.readouterr()
     payload = json.loads(output.out)
@@ -3365,7 +3357,7 @@ def test_footer_reflects_fetched_at_ms_and_handles_invalid_and_missing(tmp_path:
     conn.close()
     assert isinstance(configure_rate_catalog(missing_dir), RateCatalog)
     assert "no T3 rate cache" in _footer_line(nav_usd, None, 160).plain
-    assert main(["--list", "--offline", "--no-store", "--store", str(tmp_path / "s.sqlite"), "--t3-dir", str(missing_dir)]) == 0
+    assert main(["--list", "--no-store", "--store", str(tmp_path / "s.sqlite"), "--t3-dir", str(missing_dir)]) == 0
     capsys.readouterr()
 
 

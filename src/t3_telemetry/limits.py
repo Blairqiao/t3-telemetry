@@ -54,7 +54,7 @@ WEEK_MINUTES = 7 * 24 * 60
 HOLD = timedelta(minutes=15)
 # Sources report the same window reset a few seconds or milliseconds apart.
 SAME_RESET = timedelta(seconds=120)
-OFFLINE_NOTE = "off (--offline)"
+NO_POLL_NOTE = "no live poll"
 FETCHING_NOTE = "fetching…"
 
 # Cheap substring checks before a line is parsed as JSON.
@@ -537,7 +537,7 @@ class LimitsReader:
                     rows.append(LimitRow(instance, provider, label, obs.used, obs.resets_at, obs.observed_at,
                                          weekly_used=obs.weekly_used, weekly_resets_at=obs.weekly_resets_at))
                 elif self.agy is None:
-                    rows.append(LimitRow(instance, provider, label, note=OFFLINE_NOTE))
+                    rows.append(LimitRow(instance, provider, label, note=NO_POLL_NOTE))
                 elif result is None:
                     rows.append(LimitRow(instance, provider, label, note=FETCHING_NOTE))
                 else:

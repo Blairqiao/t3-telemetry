@@ -2119,25 +2119,3 @@ def test_live_loop_leaves_syncing_to_a_running_headless_tracker(tmp_path, monkey
     while not headless and not calls and time.monotonic() < deadline:
         time.sleep(0.01)
     assert bool(calls) is not headless
-
-
-def test_view_only_never_syncs_or_polls(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    import t3_telemetry.cli as cli
-
-    snapshot = SimpleNamespace(threads={}, provider_turns_by_thread={}, subagents_by_parent={},
-                               provider_threads={}, get_provider_thread=lambda _: None)
-    monkeypatch.setattr(cli, "read_t3_state", lambda _: snapshot)
-
-    class Collector:
-        def sync(self, _snapshot):
-            raise AssertionError("view-only must not sync")
-
-    monkeypatch.setattr(cli, "Collector", lambda *a, **k: Collector())
-    monkeypatch.setattr(cli, "default_poller", lambda *a, **k: (_ for _ in ()).throw(AssertionError("polled")))
-    ticks = iter(range(1000))
-    args = build_parser().parse_args(["--store", str(tmp_path / "store.sqlite"), "--t3-dir", str(tmp_path),
-                                      "--interval", "0.01", "--view-only"])
-    assert args.view_only
-    assert run_live_loop(args, _adapter=ScriptedAdapter([None, "q"]), _clock=lambda: next(ticks),
-                         _live_cls=lambda **kw: CaptureLive()) == 0
